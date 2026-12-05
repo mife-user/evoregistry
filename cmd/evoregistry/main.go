@@ -30,7 +30,7 @@ func main() {
 	case "server":
 		runServer(os.Args[2:])
 	case "mcp-stdio":
-		runMCPStdio()
+		runMCPStdio(os.Args[2:])
 	case "core", "runtime", "gateway", "sandbox", "telemetry", "worker":
 		runSplitComponentPlaceholder(cmd, os.Args[2:])
 	default:
@@ -76,6 +76,7 @@ func runServer(args []string) {
 	go func() {
 		slog.Info("EvoRegistry 服务已启动",
 			"mode", cfg.Mode,
+			"executor_mode", cfg.ExecutorMode,
 			"version", app.Version,
 			"console_url", "http://"+cfg.ListenAddr+"/",
 			"mcp_endpoint", "http://"+cfg.ListenAddr+"/mcp",
@@ -93,8 +94,16 @@ func runServer(args []string) {
 	slog.Info("EvoRegistry 已安全退出")
 }
 
-func runMCPStdio() {
-	application, err := app.NewAllInOne(config.DefaultDevConfig())
+func runMCPStdio(args []string) {
+	fs := flag.NewFlagSet("mcp-stdio", flag.ExitOnError)
+	executorMode := fs.String("executor", "mock", "工具执行驱动模式：mock 或 subprocess")
+	_ = fs.Parse(args)
+
+	cfg := config.DefaultDevConfig()
+	if *executorMode != "" {
+		cfg.ExecutorMode = *executorMode
+	}
+	application, err := app.NewAllInOne(cfg)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "init error: %v\n", err)
 		os.Exit(1)
@@ -122,8 +131,9 @@ func printUsage() {
   evoregistry <command> [flags]
 
 可用子命令:
-  server --dev [--addr 127.0.0.1:8080]   模式 A：单进程拉起四平面全组件与内嵌可视化控制台
-  mcp-stdio                              以标准 MCP Stdio JSON-RPC 模式启动（可直接挂载至 Agent）
+  server --dev [--addr 127.0.0.1:8080] [--executor mock|subprocess]
+                                         模式 A：单进程拉起四平面全组件与内嵌可视化控制台
+  mcp-stdio [--executor mock|subprocess] 以标准 MCP Stdio JSON-RPC 模式启动（可直接挂载至 Agent）
   core | runtime | gateway | sandbox | telemetry | worker
                                          模式 B：生产微服务拆分入口（同一二进制按职责独立部署）
   version                                打印构建版本信息`)

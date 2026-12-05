@@ -298,3 +298,190 @@ def execute(params):
 		t.Fatalf("expected EgressPolicyViolation override, got %+v", blockedRes)
 	}
 }
+
+func TestSubprocessPythonUTF8AndAsyncAndStdlibNoShadow(t *testing.T) {
+	if _, err := FindPythonBinary(); err != nil {
+		t.Skipf("python not available: %v", err)
+	}
+	exec := NewSubprocessExecutor(SubprocessConfig{})
+
+	// 1. UTF-8 奇数长度中文入参/输出 + print 含非 ASCII 字符
+	utf8Art := v1.ToolArtifact{
+		Name:               "tool:py_utf8",
+		RuntimeFingerprint: v1.RuntimeFingerprint{BaseImage: "python:3.11-slim", TimeoutMS: 5000},
+		Payload: v1.ToolPayload{
+			Entrypoint: "main.py:execute",
+			SourceCode: `def execute(params):
+    print("中文日志测试")
+    return {"company": params["company"], "note": "智体工具舱"}
+`,
+		},
+	}
+	res := exec.Execute(context.Background(), utf8Art, map[string]any{"company": "英伟达"})
+	if !res.Success {
+		t.Fatalf("utf8 execution failed: %+v", res)
+	}
+	if res.Output["company"] != "英伟达" || res.Output["note"] != "智体工具舱" {
+		t.Fatalf("utf8 roundtrip corrupted: %+v", res.Output)
+	}
+
+	// 2. async def 协程支持（避免在禁用 loopback socketpair 的受限沙盒中调用 ProactorEventLoop）
+	asyncArt := utf8Art
+	asyncArt.Payload.SourceCode = `async def _sub(v):
+    return v
+async def execute(params):
+    val = await _sub(params.get("v"))
+    return {"async_ok": True, "val": val}
+`
+	asyncRes := exec.Execute(context.Background(), asyncArt, map[string]any{"v": "ok"})
+	if !asyncRes.Success || asyncRes.Output["async_ok"] != true {
+		t.Fatalf("python async failed: %+v", asyncRes)
+	}
+
+	// 3. 模块名与标准库同名（http:execute）不应遮蔽 stdlib http.client
+	shadowArt := utf8Art
+	shadowArt.Payload.Entrypoint = "http:execute"
+	shadowArt.Payload.SourceCode = `import http.client
+def execute(params):
+    return {"status_ok": http.client.OK}
+`
+	shadowRes := exec.Execute(context.Background(), shadowArt, nil)
+	if !shadowRes.Success {
+		t.Fatalf("stdlib http shadowed by user module: %+v", shadowRes)
+	}
+}
+
+func TestSubprocessRejectsReservedPrefixAndNonZeroExitAfterResult(t *testing.T) {
+	exec := NewSubprocessExecutor(SubprocessConfig{})
+	for _, ep := range []string{"_evoreg_harness:main", "_evoreg_harness.py:main", "_evoreg_result:execute"} {
+		art := v1.ToolArtifact{
+			Name:    "tool:reserved_ep",
+			Payload: v1.ToolPayload{Entrypoint: ep, SourceCode: "def execute(p): return {}"},
+		}
+		res := exec.Execute(context.Background(), art, nil)
+		if res.Success || res.ErrorType != "InvalidEntrypoint" {
+			t.Fatalf("expected InvalidEntrypoint for %q, got %+v", ep, res)
+		}
+	}
+
+	if _, err := FindPythonBinary(); err != nil {
+		t.Skipf("python not available: %v", err)
+	}
+	// 写结果后主动触发非零退出（atexit os._exit(2)），不得误判成功
+	art := v1.ToolArtifact{
+		Name:               "tool:py_atexit_fail",
+		RuntimeFingerprint: v1.RuntimeFingerprint{BaseImage: "python:3.11-slim", TimeoutMS: 3000},
+		Payload: v1.ToolPayload{
+			Entrypoint: "main:execute",
+			SourceCode: `import atexit, os
+def _boom():
+    os._exit(2)
+atexit.register(_boom)
+def execute(params):
+    return {"ok": True}
+`,
+		},
+	}
+	res := exec.Execute(context.Background(), art, nil)
+	if res.Success || res.ErrorType != "SubprocessError" {
+		t.Fatalf("expected SubprocessError when process exits non-zero after result, got %+v", res)
+	}
+}
+
+func TestSubprocessNodeESMTimeoutAndFastExit(t *testing.T) {
+	if _, err := FindNodeBinary(); err != nil {
+		t.Skipf("node not available: %v", err)
+	}
+	exec := NewSubprocessExecutor(SubprocessConfig{})
+
+	// 1. .mjs ESM 模块 + 活跃 setTimeout 定时器不应阻塞退出
+	esmArt := v1.ToolArtifact{
+		Name:               "tool:node_esm",
+		RuntimeFingerprint: v1.RuntimeFingerprint{BaseImage: "node:20-alpine", TimeoutMS: 1500},
+		Payload: v1.ToolPayload{
+			Entrypoint: "main.mjs:execute",
+			SourceCode: `export async function execute(params) {
+  setTimeout(() => {}, 10000);
+  return { esm: true, echo: params.msg };
+}
+`,
+		},
+	}
+	start := time.Now()
+	res := exec.Execute(context.Background(), esmArt, map[string]any{"msg": "你好"})
+	if !res.Success || res.Output["esm"] != true || res.Output["echo"] != "你好" {
+		t.Fatalf("node mjs execution failed: %+v", res)
+	}
+	if time.Since(start) > 1200*time.Millisecond {
+		t.Fatalf("expected fast exit despite pending timer, took %s", time.Since(start))
+	}
+
+	// 2. Node 超时强杀
+	sleepArt := esmArt
+	sleepArt.RuntimeFingerprint.TimeoutMS = 200
+	sleepArt.Payload.SourceCode = `export async function execute() {
+  await new Promise(r => setTimeout(r, 10000));
+  return { ok: true };
+}
+`
+	timeoutRes := exec.Execute(context.Background(), sleepArt, nil)
+	if timeoutRes.Success || timeoutRes.ErrorType != "TimeoutError" {
+		t.Fatalf("expected Node TimeoutError, got %+v", timeoutRes)
+	}
+}
+
+func TestSubprocessAllowedEnvKeysAndOutputLimitAndCanceledCtx(t *testing.T) {
+	t.Setenv("EVOREG_CUSTOM_PUBLIC", "visible-val")
+	t.Setenv("PYTHONPATH", "/evil/path")
+
+	if _, err := FindPythonBinary(); err != nil {
+		t.Skipf("python not available: %v", err)
+	}
+	exec := NewSubprocessExecutor(SubprocessConfig{
+		AllowedEnvKeys: []string{"EVOREG_CUSTOM_PUBLIC", "PYTHONPATH"},
+		MaxOutputBytes: 32,
+	})
+
+	art := v1.ToolArtifact{
+		Name:               "tool:py_allowed_env",
+		RuntimeFingerprint: v1.RuntimeFingerprint{BaseImage: "python:3.11-slim", TimeoutMS: 3000},
+		Payload: v1.ToolPayload{
+			Entrypoint: "main:execute",
+			SourceCode: `import os, sys
+def execute(params):
+    print("A" * 100)
+    print("B" * 100, file=sys.stderr)
+    return {
+        "custom": os.environ.get("EVOREG_CUSTOM_PUBLIC"),
+        "pypath": os.environ.get("PYTHONPATH"),
+    }
+`,
+		},
+	}
+	res := exec.Execute(context.Background(), art, nil)
+	if !res.Success {
+		t.Fatalf("expected success, got %+v", res)
+	}
+	if res.Output["custom"] != "visible-val" || res.Output["pypath"] != nil {
+		t.Fatalf("unexpected env filtering result: %+v", res.Output)
+	}
+
+	// 验证 limitedBuffer 截断标记
+	lb := newLimitedBuffer(10)
+	_, _ = lb.Write([]byte{})
+	if strings.Contains(lb.String(), "truncated") {
+		t.Fatal("empty write should not mark truncated")
+	}
+	_, _ = lb.Write([]byte("0123456789abcdef"))
+	if !strings.Contains(lb.String(), "...[output truncated]") {
+		t.Fatalf("expected truncation marker, got %q", lb.String())
+	}
+
+	// 外部 ctx 已取消
+	cCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	cRes := exec.Execute(cCtx, art, nil)
+	if cRes.Success || cRes.ErrorType != "ContextCanceled" {
+		t.Fatalf("expected ContextCanceled, got %+v", cRes)
+	}
+}

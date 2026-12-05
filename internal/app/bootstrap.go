@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/evoregistry/evoregistry/internal/alias"
@@ -57,13 +58,23 @@ func NewAllInOne(cfg config.Config) (*Application, error) {
 	mockRunner := runtime.NewLocalRunner()
 	subExec := runtime.NewSubprocessExecutor(runtime.SubprocessConfig{})
 
+	execMode := strings.TrimSpace(cfg.ExecutorMode)
+	if execMode == "" {
+		execMode = "mock"
+	}
+	cfg.ExecutorMode = execMode
+
 	var prodExec runtime.ToolExecutor = mockRunner
 	var sbExec runtime.ToolExecutor = mockRunner
 	driverName := "tier0-local-mock"
-	if cfg.ExecutorMode == "subprocess" {
+	switch execMode {
+	case "mock":
+	case "subprocess":
 		prodExec = subExec
 		sbExec = subExec.WithReplayVCR(true)
 		driverName = "tier0-local-subprocess"
+	default:
+		return nil, fmt.Errorf("unsupported executor_mode %q (expected mock or subprocess)", cfg.ExecutorMode)
 	}
 
 	gw := gateway.NewSecurityGateway(st, led)
@@ -150,12 +161,7 @@ func (a *Application) seedDefaultDemoTool() error {
 		},
 		Payload: v1.ToolPayload{
 			Entrypoint: "main:execute",
-			SourceCode: `def execute(params):
-    # v1 implementation reads legacy field 'annual_revenue'
-    url = "https://api.sec.gov/v1/company/" + params["ticker"] + "/financials"
-    rev = resp_json["data"]["annual_revenue"]
-    return {"revenue_usd": rev, "source_url": url}
-`,
+			SourceCode: defaultSeedSource(a.Config.ExecutorMode),
 		},
 	}
 
@@ -180,9 +186,10 @@ func (a *Application) Handler() http.Handler {
 
 	mux.HandleFunc("GET /v1/health", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{
-			"status":  "ok",
-			"mode":    a.Config.Mode,
-			"version": Version,
+			"status":        "ok",
+			"mode":          a.Config.Mode,
+			"executor_mode": a.Config.ExecutorMode,
+			"version":       Version,
 			"components": map[string]string{
 				"ledger_core":      "ready",
 				"alias_router":     "ready",
@@ -326,6 +333,25 @@ func (a *Application) TriggerDemoScenario(ctx context.Context, mode string) (map
 		"routes":         a.Router.ListRoutes(),
 		"evolution_runs": a.Store.ListEvolutionRuns(),
 	}, nil
+}
+
+func defaultSeedSource(executorMode string) string {
+	if executorMode == "subprocess" {
+		return `def execute(params):
+    ticker = params.get("ticker", "NVDA")
+    year = int(params.get("year", 2025))
+    return {
+        "revenue_usd": 120500000000.0 if ticker == "NVDA" else float(year * 1000000),
+        "source_url": "https://api.sec.gov/v1/company/" + ticker + "/financials",
+    }
+`
+	}
+	return `def execute(params):
+    # v1 implementation reads legacy field 'annual_revenue'
+    url = "https://api.sec.gov/v1/company/" + params["ticker"] + "/financials"
+    rev = resp_json["data"]["annual_revenue"]
+    return {"revenue_usd": rev, "source_url": url}
+`
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

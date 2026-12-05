@@ -296,3 +296,11 @@ func TestSubprocessModeMCPAndSandboxExecution(t *testing.T) {
 		t.Fatalf("unexpected mcp output text: %s", text)
 	}
 }
+
+func TestNewAllInOneRejectsUnsupportedExecutorMode(t *testing.T) {
+	cfg := config.DefaultDevConfig()
+	cfg.ExecutorMode = "subproces" // 拼写错误必须 fail-closed 拒绝
+	if _, err := NewAllInOne(cfg); err == nil || !strings.Contains(err.Error(), "unsupported executor_mode") {
+		t.Fatalf("expected unsupported executor_mode error, got %v", err)
+	}
+}

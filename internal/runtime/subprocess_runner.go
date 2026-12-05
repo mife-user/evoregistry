@@ -6,11 +6,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	goruntime "runtime"
+	"slices"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -19,13 +22,14 @@ import (
 )
 
 const (
-	defaultSubprocessTimeout  = 5 * time.Second
-	defaultMaxOutputBytes     = 64 * 1024
-	binaryProbeTimeout        = 2 * time.Second
-	subprocessWaitDelay       = 500 * time.Millisecond
-	resultFileName            = "_evoreg_result.json"
-	pythonHarnessFileName     = "_evoreg_harness.py"
-	nodeHarnessFileName       = "_evoreg_harness.js"
+	defaultSubprocessTimeout = 5 * time.Second
+	defaultMaxOutputBytes    = 64 * 1024
+	maxResultFileBytes       = 1 << 20 // 1MB 结构化结果文件读取上限
+	binaryProbeTimeout       = 2 * time.Second
+	subprocessWaitDelay      = 500 * time.Millisecond
+	resultFileName           = "_evoreg_result.json"
+	pythonHarnessFileName    = "_evoreg_harness.py"
+	nodeHarnessFileName      = "_evoreg_harness.js"
 )
 
 var identPattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
@@ -73,6 +77,7 @@ func NewSubprocessExecutor(cfg SubprocessConfig) *SubprocessExecutor {
 	if cfg.MaxOutputBytes <= 0 {
 		cfg.MaxOutputBytes = defaultMaxOutputBytes
 	}
+	cfg.AllowedEnvKeys = slices.Clone(cfg.AllowedEnvKeys)
 	return &SubprocessExecutor{cfg: cfg}
 }
 
@@ -151,24 +156,32 @@ func probeBinary(bin string, args ...string) bool {
 	defer cancel()
 	cmd := exec.CommandContext(ctx, bin, args...)
 	cmd.WaitDelay = subprocessWaitDelay
-	var out bytes.Buffer
-	cmd.Stdout = &out
-	cmd.Stderr = &out
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
 		return false
 	}
-	return strings.TrimSpace(out.String()) != ""
+	return strings.TrimSpace(stdout.String()) != ""
 }
 
 // Execute 在隔离临时目录中拉起真实 Python / Node.js 子进程执行工具代码。
 func (e *SubprocessExecutor) Execute(ctx context.Context, artifact v1.ToolArtifact, input map[string]any) ExecutionResult {
-	start := time.Now()
+	defaultTimeout := e.cfg.DefaultTimeout
+	if defaultTimeout <= 0 {
+		defaultTimeout = defaultSubprocessTimeout
+	}
+	maxOutput := e.cfg.MaxOutputBytes
+	if maxOutput <= 0 {
+		maxOutput = defaultMaxOutputBytes
+	}
+
 	if err := ctx.Err(); err != nil {
 		return ExecutionResult{
 			Success:      false,
 			ErrorType:    "ContextCanceled",
 			ErrorMessage: err.Error(),
-			DurationMS:   MeasureExecution(start),
+			DurationMS:   1,
 		}
 	}
 
@@ -178,20 +191,23 @@ func (e *SubprocessExecutor) Execute(ctx context.Context, artifact v1.ToolArtifa
 			Success:      false,
 			ErrorType:    "InvalidEntrypoint",
 			ErrorMessage: err.Error(),
-			DurationMS:   MeasureExecution(start),
+			DurationMS:   1,
 		}
 	}
 
-	lang := detectRuntimeLanguage(artifact.RuntimeFingerprint.BaseImage, artifact.Payload.Entrypoint, extHint)
+	lang := detectRuntimeLanguage(artifact.RuntimeFingerprint.BaseImage, extHint)
 	binPath, err := e.resolveBinary(lang)
 	if err != nil {
 		return ExecutionResult{
 			Success:      false,
 			ErrorType:    "RuntimeUnavailable",
 			ErrorMessage: err.Error(),
-			DurationMS:   MeasureExecution(start),
+			DurationMS:   1,
 		}
 	}
+
+	// 将实际执行与临时沙盒准备起点放在冷二进制探测之后，避免首次探测计入工具超时阈值。
+	start := time.Now()
 
 	if e.cfg.WorkBaseDir != "" {
 		if err := os.MkdirAll(e.cfg.WorkBaseDir, 0o700); err != nil {
@@ -228,12 +244,20 @@ func (e *SubprocessExecutor) Execute(ctx context.Context, artifact v1.ToolArtifa
 		}
 		egressSess = sess
 	}
+	var finishOnce sync.Once
+	var egressSummary EgressSummary
+	finishEgress := func() EgressSummary {
+		finishOnce.Do(func() {
+			if egressSess != nil && egressSess.Finish != nil {
+				egressSummary = egressSess.Finish()
+			}
+		})
+		return egressSummary
+	}
+	defer finishEgress()
 
-	userFile, harnessFile, args, err := prepareRuntimeFiles(tmpDir, lang, modName, funcName, artifact.Payload.SourceCode)
+	args, err := prepareRuntimeFiles(tmpDir, lang, modName, funcName, extHint, artifact.Payload.SourceCode)
 	if err != nil {
-		if egressSess != nil && egressSess.Finish != nil {
-			_ = egressSess.Finish()
-		}
 		return ExecutionResult{
 			Success:      false,
 			ErrorType:    "SandboxSetupError",
@@ -241,10 +265,21 @@ func (e *SubprocessExecutor) Execute(ctx context.Context, artifact v1.ToolArtifa
 			DurationMS:   MeasureExecution(start),
 		}
 	}
-	_ = userFile
-	_ = harnessFile
 
-	timeout := e.cfg.DefaultTimeout
+	if input == nil {
+		input = map[string]any{}
+	}
+	inBytes, err := json.Marshal(input)
+	if err != nil {
+		return ExecutionResult{
+			Success:      false,
+			ErrorType:    "InvalidInput",
+			ErrorMessage: fmt.Sprintf("marshal input payload: %v", err),
+			DurationMS:   MeasureExecution(start),
+		}
+	}
+
+	timeout := defaultTimeout
 	if artifact.RuntimeFingerprint.TimeoutMS > 0 {
 		timeout = time.Duration(artifact.RuntimeFingerprint.TimeoutMS) * time.Millisecond
 	}
@@ -254,47 +289,27 @@ func (e *SubprocessExecutor) Execute(ctx context.Context, artifact v1.ToolArtifa
 	cmd := exec.CommandContext(runCtx, binPath, args...)
 	cmd.Dir = tmpDir
 	cmd.WaitDelay = subprocessWaitDelay
-	cmd.Env = e.buildSanitizedEnv(tmpDir, filepath.Dir(binPath), egressSess)
-
-	if input == nil {
-		input = map[string]any{}
-	}
-	inBytes, err := json.Marshal(input)
-	if err != nil {
-		if egressSess != nil && egressSess.Finish != nil {
-			_ = egressSess.Finish()
-		}
-		return ExecutionResult{
-			Success:      false,
-			ErrorType:    "InvalidInput",
-			ErrorMessage: fmt.Sprintf("marshal input payload: %v", err),
-			DurationMS:   MeasureExecution(start),
-		}
-	}
+	cmd.Env = e.buildSanitizedEnv(tmpDir, resolveBinDir(binPath), egressSess)
 	cmd.Stdin = bytes.NewReader(inBytes)
 
-	stdoutBuf := newLimitedBuffer(e.cfg.MaxOutputBytes)
-	stderrBuf := newLimitedBuffer(e.cfg.MaxOutputBytes)
+	stdoutBuf := newLimitedBuffer(maxOutput)
+	stderrBuf := newLimitedBuffer(maxOutput)
 	cmd.Stdout = stdoutBuf
 	cmd.Stderr = stderrBuf
 
 	runErr := cmd.Run()
 	durationMS := MeasureExecution(start)
-
-	var egressSummary EgressSummary
-	if egressSess != nil && egressSess.Finish != nil {
-		egressSummary = egressSess.Finish()
-	}
+	summary := finishEgress()
 
 	// 强安全门禁：即使脚本在内部 try/except 吞掉了 403 响应，只要代理记录到越权阻断即判定执行失败。
-	if egressSummary.BlockedError != "" {
+	if summary.BlockedError != "" {
 		return ExecutionResult{
 			Success:      false,
 			ErrorType:    "EgressPolicyViolation",
-			ErrorMessage: egressSummary.BlockedError,
+			ErrorMessage: summary.BlockedError,
 			StackTrace:   strings.TrimSpace(stderrBuf.String()),
 			DurationMS:   durationMS,
-			HTTPExchange: egressSummary.LastExchange,
+			HTTPExchange: summary.LastExchange,
 		}
 	}
 
@@ -305,7 +320,7 @@ func (e *SubprocessExecutor) Execute(ctx context.Context, artifact v1.ToolArtifa
 			ErrorMessage: fmt.Sprintf("execution exceeded timeout %s", timeout),
 			StackTrace:   strings.TrimSpace(stderrBuf.String()),
 			DurationMS:   durationMS,
-			HTTPExchange: egressSummary.LastExchange,
+			HTTPExchange: summary.LastExchange,
 		}
 	}
 	if errors.Is(runCtx.Err(), context.Canceled) {
@@ -315,21 +330,31 @@ func (e *SubprocessExecutor) Execute(ctx context.Context, artifact v1.ToolArtifa
 			ErrorMessage: runCtx.Err().Error(),
 			StackTrace:   strings.TrimSpace(stderrBuf.String()),
 			DurationMS:   durationMS,
-			HTTPExchange: egressSummary.LastExchange,
+			HTTPExchange: summary.LastExchange,
 		}
 	}
 
 	resPath := filepath.Join(tmpDir, resultFileName)
-	rawRes, readErr := os.ReadFile(resPath)
+	rawRes, readErr := readLimitedFile(resPath, maxResultFileBytes)
 	if readErr == nil && len(rawRes) > 0 {
 		var parsed harnessResult
 		if jsonErr := json.Unmarshal(rawRes, &parsed); jsonErr == nil {
 			if parsed.Success {
+				if runErr != nil {
+					return ExecutionResult{
+						Success:      false,
+						ErrorType:    "SubprocessError",
+						ErrorMessage: fmt.Sprintf("subprocess exited with error after writing result: %v", runErr),
+						StackTrace:   strings.TrimSpace(stderrBuf.String()),
+						DurationMS:   durationMS,
+						HTTPExchange: summary.LastExchange,
+					}
+				}
 				return ExecutionResult{
 					Success:      true,
 					Output:       parsed.Output,
 					DurationMS:   durationMS,
-					HTTPExchange: egressSummary.LastExchange,
+					HTTPExchange: summary.LastExchange,
 				}
 			}
 			stack := parsed.StackTrace
@@ -346,19 +371,23 @@ func (e *SubprocessExecutor) Execute(ctx context.Context, artifact v1.ToolArtifa
 				ErrorMessage: parsed.ErrorMessage,
 				StackTrace:   stack,
 				DurationMS:   durationMS,
-				HTTPExchange: egressSummary.LastExchange,
+				HTTPExchange: summary.LastExchange,
 			}
 		}
 	}
 
-	// Harness 未能落盘结构化结果（例如语法错误在加载前或进程被外部信号终止）
+	// Harness 未能落盘合法结构化结果（例如语法错误、结果过大或进程被异常终止）
 	errMsg := "subprocess failed without structured output"
-	if runErr != nil {
+	if readErr != nil && !errors.Is(readErr, os.ErrNotExist) {
+		errMsg = readErr.Error()
+	} else if runErr != nil {
 		errMsg = runErr.Error()
 	}
 	stderrText := strings.TrimSpace(stderrBuf.String())
 	if stderrText != "" {
 		errMsg = stderrText
+	} else if stdoutText := strings.TrimSpace(stdoutBuf.String()); stdoutText != "" {
+		stderrText = stdoutText
 	}
 	return ExecutionResult{
 		Success:      false,
@@ -366,21 +395,42 @@ func (e *SubprocessExecutor) Execute(ctx context.Context, artifact v1.ToolArtifa
 		ErrorMessage: errMsg,
 		StackTrace:   stderrText,
 		DurationMS:   durationMS,
-		HTTPExchange: egressSummary.LastExchange,
+		HTTPExchange: summary.LastExchange,
 	}
 }
 
 func (e *SubprocessExecutor) resolveBinary(lang string) (string, error) {
 	if lang == "node" {
 		if e.cfg.NodeBin != "" {
+			if !filepath.IsAbs(e.cfg.NodeBin) && !strings.ContainsAny(e.cfg.NodeBin, `/\`) {
+				if p, err := exec.LookPath(e.cfg.NodeBin); err == nil {
+					return p, nil
+				}
+			}
 			return e.cfg.NodeBin, nil
 		}
 		return FindNodeBinary()
 	}
 	if e.cfg.PythonBin != "" {
+		if !filepath.IsAbs(e.cfg.PythonBin) && !strings.ContainsAny(e.cfg.PythonBin, `/\`) {
+			if p, err := exec.LookPath(e.cfg.PythonBin); err == nil {
+				return p, nil
+			}
+		}
 		return e.cfg.PythonBin, nil
 	}
 	return FindPythonBinary()
+}
+
+func resolveBinDir(binPath string) string {
+	dir := filepath.Dir(binPath)
+	if dir == "" || dir == "." {
+		return ""
+	}
+	if abs, err := filepath.Abs(dir); err == nil {
+		return abs
+	}
+	return dir
 }
 
 func (e *SubprocessExecutor) buildSanitizedEnv(tmpDir, binDir string, sess *EgressSession) []string {
@@ -403,16 +453,17 @@ func (e *SubprocessExecutor) buildSanitizedEnv(tmpDir, binDir string, sess *Egre
 		pathParts = append(pathParts, filepath.Join(sysRoot, "System32"))
 		envMap["PATH"] = strings.Join(pathParts, string(os.PathListSeparator))
 	} else {
-		pathParts := []string{"/usr/bin", "/bin"}
+		pathParts := []string{}
 		if binDir != "" {
 			pathParts = append(pathParts, binDir)
 		}
+		pathParts = append(pathParts, "/usr/bin", "/bin")
 		envMap["PATH"] = strings.Join(pathParts, string(os.PathListSeparator))
 		envMap["LANG"] = "C.UTF-8"
 		envMap["LC_ALL"] = "C.UTF-8"
 	}
 
-	// 允许列表显式指定的额外键（不得覆盖隔离目录/代理/解释器安全变量）
+	// 允许列表显式指定的额外键（不得覆盖隔离目录/代理/解释器注入安全变量）
 	for _, k := range e.cfg.AllowedEnvKeys {
 		k = strings.TrimSpace(k)
 		if k == "" || isReservedEnvKey(k) {
@@ -445,9 +496,15 @@ func (e *SubprocessExecutor) buildSanitizedEnv(tmpDir, binDir string, sess *Egre
 		envMap["no_proxy"] = sess.NoProxy
 	}
 
-	env := make([]string, 0, len(envMap))
-	for k, v := range envMap {
-		env = append(env, k+"="+v)
+	keys := make([]string, 0, len(envMap))
+	for k := range envMap {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	env := make([]string, 0, len(keys))
+	for _, k := range keys {
+		env = append(env, k+"="+envMap[k])
 	}
 	return env
 }
@@ -455,8 +512,12 @@ func (e *SubprocessExecutor) buildSanitizedEnv(tmpDir, binDir string, sess *Egre
 func isReservedEnvKey(k string) bool {
 	switch strings.ToUpper(k) {
 	case "PATH", "HOME", "USERPROFILE", "TMPDIR", "TEMP", "TMP",
-		"HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY",
-		"PYTHONDONTWRITEBYTECODE", "PYTHONNOUSERSITE", "PYTHONUTF8", "PYTHONPATH", "NODE_OPTIONS":
+		"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+		"PYTHONDONTWRITEBYTECODE", "PYTHONNOUSERSITE", "PYTHONUTF8",
+		"PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP",
+		"NODE_OPTIONS", "NODE_PATH",
+		"LD_PRELOAD", "LD_LIBRARY_PATH", "DYLD_INSERT_LIBRARIES", "DYLD_LIBRARY_PATH",
+		"BASH_ENV", "ENV":
 		return true
 	default:
 		return false
@@ -489,47 +550,73 @@ func parseEntrypoint(ep string) (modName, funcName, extHint string, err error) {
 	if !identPattern.MatchString(rawMod) {
 		return "", "", "", fmt.Errorf("invalid entrypoint module %q", parts[0])
 	}
+	if strings.HasPrefix(strings.ToLower(rawMod), "_evoreg_") {
+		return "", "", "", fmt.Errorf("invalid entrypoint module %q: reserved _evoreg_ prefix", parts[0])
+	}
 	if !identPattern.MatchString(funcName) {
 		return "", "", "", fmt.Errorf("invalid entrypoint function %q", funcName)
 	}
 	return rawMod, funcName, extHint, nil
 }
 
-func detectRuntimeLanguage(baseImage, entrypoint, extHint string) string {
+func detectRuntimeLanguage(baseImage, extHint string) string {
+	switch extHint {
+	case ".py":
+		return "python"
+	case ".js", ".mjs", ".cjs":
+		return "node"
+	}
 	lowerImg := strings.ToLower(baseImage)
-	lowerEP := strings.ToLower(entrypoint)
-	if extHint == ".js" || extHint == ".mjs" || extHint == ".cjs" ||
-		strings.Contains(lowerImg, "node") || strings.Contains(lowerImg, "javascript") ||
-		strings.HasSuffix(lowerEP, ".js") || strings.HasSuffix(lowerEP, ".mjs") {
+	if strings.Contains(lowerImg, "node") || strings.Contains(lowerImg, "javascript") {
 		return "node"
 	}
 	return "python"
 }
 
-func prepareRuntimeFiles(tmpDir, lang, modName, funcName, sourceCode string) (userFile, harnessFile string, args []string, err error) {
+func prepareRuntimeFiles(tmpDir, lang, modName, funcName, extHint, sourceCode string) ([]string, error) {
 	resPath := filepath.Join(tmpDir, resultFileName)
 	if lang == "node" {
 		ext := ".js"
-		userFile = filepath.Join(tmpDir, modName+ext)
-		harnessFile = filepath.Join(tmpDir, nodeHarnessFileName)
+		if extHint == ".mjs" || extHint == ".cjs" || extHint == ".js" {
+			ext = extHint
+		}
+		userFile := filepath.Join(tmpDir, modName+ext)
+		harnessFile := filepath.Join(tmpDir, nodeHarnessFileName)
 		if err := os.WriteFile(userFile, []byte(sourceCode), 0o600); err != nil {
-			return "", "", nil, fmt.Errorf("write node module: %w", err)
+			return nil, fmt.Errorf("write node module: %w", err)
 		}
 		if err := os.WriteFile(harnessFile, []byte(nodeHarnessScript), 0o600); err != nil {
-			return "", "", nil, fmt.Errorf("write node harness: %w", err)
+			return nil, fmt.Errorf("write node harness: %w", err)
 		}
-		return userFile, harnessFile, []string{harnessFile, userFile, funcName, resPath}, nil
+		return []string{harnessFile, userFile, funcName, resPath}, nil
 	}
 
-	userFile = filepath.Join(tmpDir, modName+".py")
-	harnessFile = filepath.Join(tmpDir, pythonHarnessFileName)
+	userFile := filepath.Join(tmpDir, modName+".py")
+	harnessFile := filepath.Join(tmpDir, pythonHarnessFileName)
 	if err := os.WriteFile(userFile, []byte(sourceCode), 0o600); err != nil {
-		return "", "", nil, fmt.Errorf("write python module: %w", err)
+		return nil, fmt.Errorf("write python module: %w", err)
 	}
 	if err := os.WriteFile(harnessFile, []byte(pythonHarnessScript), 0o600); err != nil {
-		return "", "", nil, fmt.Errorf("write python harness: %w", err)
+		return nil, fmt.Errorf("write python harness: %w", err)
 	}
-	return userFile, harnessFile, []string{"-I", "-B", harnessFile, userFile, funcName, resPath}, nil
+	// 显式使用 -X utf8 绕过 -I/-E 对 PYTHONUTF8 环境变量的忽略，防止 Windows 代码页破坏非 ASCII 入参。
+	return []string{"-I", "-X", "utf8", "-B", harnessFile, userFile, funcName, resPath}, nil
+}
+
+func readLimitedFile(path string, maxBytes int64) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("result file exceeds limit (%d bytes)", maxBytes)
+	}
+	return data, nil
 }
 
 type harnessResult struct {
@@ -552,6 +639,9 @@ func newLimitedBuffer(maxBytes int) *limitedBuffer {
 }
 
 func (b *limitedBuffer) Write(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	origLen := len(p)
@@ -588,21 +678,44 @@ import traceback
 
 def write_result(path, payload):
     with open(path, "w", encoding="utf-8") as f:
-        json.dump(payload, f, ensure_ascii=False)
+        json.dump(payload, f, ensure_ascii=False, allow_nan=False)
+
+def _run_coroutine(coro):
+    try:
+        yielded = coro.send(None)
+    except StopIteration as stop:
+        return stop.value
+    async def _cont():
+        val = yielded
+        while True:
+            try:
+                if val is None:
+                    await asyncio.sleep(0)
+                    val = coro.send(None)
+                else:
+                    val = coro.send(await val)
+            except StopIteration as stop:
+                return stop.value
+    return asyncio.run(_cont())
 
 def main():
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    if hasattr(sys.stderr, "reconfigure"):
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+
     user_file = sys.argv[1]
     func_name = sys.argv[2]
     result_file = sys.argv[3]
     try:
-        raw_in = sys.stdin.read()
+        raw_in = sys.stdin.buffer.read().decode("utf-8")
         params = json.loads(raw_in) if raw_in.strip() else {}
         if not isinstance(params, dict):
             raise TypeError("input payload must be a JSON object")
 
         user_dir = os.path.dirname(os.path.abspath(user_file))
         if user_dir not in sys.path:
-            sys.path.insert(0, user_dir)
+            sys.path.append(user_dir)
 
         spec = importlib.util.spec_from_file_location("evoreg_user_tool", user_file)
         if spec is None or spec.loader is None:
@@ -616,7 +729,7 @@ def main():
 
         out = fn(params)
         if inspect.iscoroutine(out):
-            out = asyncio.run(out)
+            out = _run_coroutine(out)
         if not isinstance(out, dict):
             raise TypeError(f"tool output must be a dict, got {type(out).__name__}")
 
@@ -636,23 +749,29 @@ if __name__ == "__main__":
 
 const nodeHarnessScript = `const fs = require("fs");
 const path = require("path");
+const { pathToFileURL } = require("url");
 
 function writeResult(resultPath, payload) {
   fs.writeFileSync(resultPath, JSON.stringify(payload), "utf8");
 }
 
+function isPlainObject(v) {
+  return Object.prototype.toString.call(v) === "[object Object]";
+}
+
 async function main() {
-  const userFile = sysArg(2);
-  const funcName = sysArg(3);
-  const resultFile = sysArg(4);
+  const userFile = process.argv[2] || "";
+  const funcName = process.argv[3] || "";
+  const resultFile = process.argv[4] || "";
   try {
     const rawIn = fs.readFileSync(0, "utf8");
     const params = rawIn.trim() ? JSON.parse(rawIn) : {};
-    if (params === null || typeof params !== "object" || Array.isArray(params)) {
+    if (!isPlainObject(params)) {
       throw new TypeError("input payload must be a JSON object");
     }
 
-    const loaded = require(path.resolve(userFile));
+    const absUserFile = path.resolve(userFile);
+    const loaded = await import(pathToFileURL(absUserFile).href);
     let fn = loaded && typeof loaded[funcName] === "function" ? loaded[funcName] : null;
     if (!fn && loaded && loaded.default && typeof loaded.default[funcName] === "function") {
       fn = loaded.default[funcName];
@@ -662,23 +781,20 @@ async function main() {
     }
 
     const out = await fn(params);
-    if (out === null || typeof out !== "object" || Array.isArray(out)) {
+    if (!isPlainObject(out)) {
       throw new TypeError("tool output must be a plain JSON object");
     }
     writeResult(resultFile, { success: true, output: out });
+    process.exit(0);
   } catch (err) {
     writeResult(resultFile, {
       success: false,
-      error_type: (err && err.name) || "Error",
-      error_message: (err && err.message) || String(err),
-      stack_trace: (err && err.stack) || String(err),
+      error_type: String((err && err.name) || "Error"),
+      error_message: String((err && err.message) || err),
+      stack_trace: String((err && err.stack) || err),
     });
-    process.exitCode = 1;
+    process.exit(1);
   }
-}
-
-function sysArg(idx) {
-  return process.argv[idx] || "";
 }
 
 main();

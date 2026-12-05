@@ -42,9 +42,10 @@ type Application struct {
 	EgressProxy *egress.TransparentProxy
 	Gateway     *gateway.SecurityGateway
 	Sandbox     *sandbox.Runner
-	Telemetry   *telemetry.Collector
-	Provider    *darwin.DeterministicRepairProvider
-	Darwin      *darwin.Worker
+	Telemetry      *telemetry.Collector
+	Provider       *darwin.DeterministicRepairProvider
+	ActiveProvider darwin.LLMProvider
+	Darwin         *darwin.Worker
 	Policy      *policy.Engine
 	MCP         *mcp.Server
 }
@@ -143,10 +144,7 @@ func NewAllInOne(cfg config.Config) (*Application, error) {
 		}
 		return nil, err
 	}
-	prov, ok := activeProvider.(*darwin.DeterministicRepairProvider)
-	if !ok {
-		prov = darwin.NewDeterministicRepairProvider()
-	}
+	prov, _ := activeProvider.(*darwin.DeterministicRepairProvider)
 	dw := darwin.NewWorker(activeProvider, st, led, rt, bus)
 	pol := policy.NewEngine([]policy.Rule{
 		{
@@ -178,9 +176,10 @@ func NewAllInOne(cfg config.Config) (*Application, error) {
 		EgressProxy: egressProxy,
 		Gateway:     gw,
 		Sandbox:     sb,
-		Telemetry:   tel,
-		Provider:    prov,
-		Darwin:      dw,
+		Telemetry:      tel,
+		Provider:       prov,
+		ActiveProvider: activeProvider,
+		Darwin:         dw,
 		Policy:      pol,
 		MCP:         mcpSrv,
 	}
@@ -390,7 +389,9 @@ func (a *Application) Handler() http.Handler {
 // TriggerDemoScenario 在本地 --dev 模式下通过真实 MCP 调用驱动全链路故障注入、脱敏自愈或 3 次熔断演示。
 func (a *Application) TriggerDemoScenario(ctx context.Context, mode string) (map[string]any, error) {
 	a.Runner.SetUpstreamSchemaV2Mode(true)
-	a.Provider.SetForceUnsafe(mode == "quarantine")
+	if a.Provider != nil {
+		a.Provider.SetForceUnsafe(mode == "quarantine")
+	}
 
 	aliasURI := "tool:search_financial_report@stable"
 	// 连续通过 MCP 发起调用触发 SLA 跌破与演化闭环

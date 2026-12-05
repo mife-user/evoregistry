@@ -111,12 +111,20 @@ func runServer(args []string) {
 func runMCPStdio(args []string) {
 	fs := flag.NewFlagSet("mcp-stdio", flag.ExitOnError)
 	executorMode := fs.String("executor", "mock", "工具执行驱动模式：mock 或 subprocess")
+	llmProvider := fs.String("llm-provider", "deterministic_local", "Darwin 修复模型提供方：deterministic_local | openai | openai_compatible | anthropic")
+	llmModel := fs.String("llm-model", "", "Darwin 修复使用的模型名称")
+	llmBaseURL := fs.String("llm-base-url", "", "Darwin OpenAI 兼容或 Anthropic 自定义 API BaseURL")
 	_ = fs.Parse(args)
 
 	cfg := config.DefaultDevConfig()
 	if *executorMode != "" {
 		cfg.ExecutorMode = *executorMode
 	}
+	if *llmProvider != "" {
+		cfg.LLMProvider = *llmProvider
+	}
+	cfg.LLMModel = *llmModel
+	cfg.LLMBaseURL = *llmBaseURL
 	application, err := app.NewAllInOne(cfg)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "init error: %v\n", err)
@@ -147,9 +155,10 @@ func printUsage() {
   evoregistry <command> [flags]
 
 可用子命令:
-  server --dev [--addr 127.0.0.1:8080] [--executor mock|subprocess]
+  server --dev [--addr 127.0.0.1:8080] [--executor mock|subprocess] [--llm-provider deterministic_local|openai|anthropic]
                                          模式 A：单进程拉起四平面全组件与内嵌可视化控制台
-  mcp-stdio [--executor mock|subprocess] 以标准 MCP Stdio JSON-RPC 模式启动（可直接挂载至 Agent）
+  mcp-stdio [--executor mock|subprocess] [--llm-provider deterministic_local|openai|anthropic]
+                                         以标准 MCP Stdio JSON-RPC 模式启动（可直接挂载至 Agent）
   core | runtime | gateway | sandbox | telemetry | worker
                                          模式 B：生产微服务拆分入口（同一二进制按职责独立部署）
   version                                打印构建版本信息`)

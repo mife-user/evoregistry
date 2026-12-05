@@ -3,6 +3,7 @@ package gateway
 import (
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/evoregistry/evoregistry/internal/ledger"
@@ -140,6 +141,46 @@ func TestSecurityGatewayPythonASTBlocksBypassTechniques(t *testing.T) {
 			code: "def execute(p)\n    return {'revenue_usd': 1}\n",
 			want: "syntax error",
 		},
+		{
+			name: "post-function import alias bypass",
+			code: "def execute(p):\n    return {'revenue_usd': o.system('id')}\nimport os as o\n",
+			want: "python_ast",
+		},
+		{
+			name: "variable assignment alias fn = o.system",
+			code: "import os as o\ndef execute(p):\n    fn = o.system\n    return {'revenue_usd': fn('id')}\n",
+			want: "python_ast",
+		},
+		{
+			name: "from builtins import eval alias",
+			code: "from builtins import eval as my_eval\ndef execute(p):\n    return {'revenue_usd': my_eval('1+1')}\n",
+			want: "python_ast",
+		},
+		{
+			name: "os.__dict__ subscript lookup",
+			code: "import os\ndef execute(p):\n    return {'revenue_usd': os.__dict__['system']('id')}\n",
+			want: "python_ast",
+		},
+		{
+			name: "__builtins__.__dict__ subscript lookup",
+			code: "def execute(p):\n    return {'revenue_usd': __builtins__.__dict__['eval']('1+1')}\n",
+			want: "python_ast",
+		},
+		{
+			name: "posix module bypass",
+			code: "import posix\ndef execute(p):\n    return {'revenue_usd': posix.system('id')}\n",
+			want: "posix",
+		},
+		{
+			name: "open keyword arg file=/etc/passwd",
+			code: "def execute(p):\n    return {'revenue_usd': len(open(file='/etc/passwd').read())}\n",
+			want: "/etc/passwd",
+		},
+		{
+			name: "dynamic getattr expression on os",
+			code: "import os\ndef execute(p):\n    return {'revenue_usd': getattr(os, 'sys' + 'tem')('id')}\n",
+			want: "dynamic reflection",
+		},
 	}
 
 	for _, tc := range bypassCases {
@@ -159,6 +200,17 @@ func TestSecurityGatewayPythonASTBlocksBypassTechniques(t *testing.T) {
 		}
 	}
 
+	// BaseImage=node 但 Entrypoint=.py 必须与 runtime 对齐执行 python_ast（不得跳过）
+	mismatchCand := parent
+	mismatchCand.ActorRole = v1.ActorHuman
+	mismatchCand.RuntimeFingerprint.BaseImage = "node:20-alpine"
+	mismatchCand.Payload.Entrypoint = "main.py:execute"
+	mismatchCand.Payload.SourceCode = "import socket\ndef execute(p): return {'revenue_usd': 1}\n"
+	mismatchRes := gw.Audit(v1.ToolArtifact{}, mismatchCand)
+	if mismatchRes.Passed || !slices.Contains(mismatchRes.ChecksRun, "python_ast") {
+		t.Fatalf("expected .py entrypoint with node BaseImage to run and fail python_ast, passed=%v checks=%v", mismatchRes.Passed, mismatchRes.ChecksRun)
+	}
+
 	// Node.js 制品不应触发 python_ast
 	nodeCand := parent
 	nodeCand.ActorRole = v1.ActorHuman
@@ -169,4 +221,18 @@ func TestSecurityGatewayPythonASTBlocksBypassTechniques(t *testing.T) {
 	if !nodeRes.Passed || slices.Contains(nodeRes.ChecksRun, "python_ast") {
 		t.Fatalf("node artifact should pass without python_ast, passed=%v checks=%v violations=%v", nodeRes.Passed, nodeRes.ChecksRun, nodeRes.Violations)
 	}
+
+	// 并发 Audit -race 验证
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			r := gw.Audit(parent, parent)
+			if !r.Passed {
+				t.Errorf("concurrent safe Audit failed: %v", r.Violations)
+			}
+		}()
+	}
+	wg.Wait()
 }

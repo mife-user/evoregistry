@@ -86,7 +86,7 @@ flowchart LR
 **待推进的 MVP 硬化任务**：
 - [x] **P1-09** `✅ 已完成 (2026-12-05)`：实现跨平台真实 Python/Node 受限子进程执行驱动（环境变量白名单清洗、临时目录隔离、超时强杀与 `stdout/stderr` 采集），替换演示模拟执行器 → [subprocess_runner.go](file:///D:/vscode/AI/Evoregistry/internal/runtime/subprocess_runner.go)
 - [x] **P1-10** `✅ 已完成 (2026-12-05)`：将 [proxy.go](file:///D:/vscode/AI/Evoregistry/internal/egress/proxy.go) 升级为本地独立监听的 HTTP/HTTPS CONNECT 透明出向代理，通过 `HTTP_PROXY` 注入沙盒与生产子进程实现 L2 运行时拦截与真实抓包 → [proxy.go](file:///D:/vscode/AI/Evoregistry/internal/egress/proxy.go)
-- [-] **P1-11** `🚧 进行中`：实现真实 OpenAI / Anthropic 兼容 HTTP `LLMProvider`（支持环境变量配置 API Key、结构化 JSON Patch 提取与超时重试），并补充安全网关调用隔离态 `python -I` AST 解析增强
+- [x] **P1-11** `✅ 已完成 (2026-12-05)`：实现真实 OpenAI / Anthropic 兼容 HTTP `LLMProvider`（支持环境变量配置 API Key、结构化 JSON Patch 提取与超时重试），并补充安全网关调用隔离态 `python -I` AST 解析增强 → [llm_provider.go](file:///D:/vscode/AI/Evoregistry/internal/darwin/llm_provider.go)、[python_ast.go](file:///D:/vscode/AI/Evoregistry/internal/gateway/python_ast.go)
 - [ ] **P1-12** `⏳ 待启动`：补充 Go Benchmark 性能压测套件（验证路由解析 `P99 < 1ms`、回滚 `< 50ms`、常驻内存 `< 64MB`）及宿主本地浏览器 `--dev` 完整验收
 
 ---
@@ -133,3 +133,4 @@ flowchart LR
 | `2026-12-05` | `Git 基线建仓` | 初始化 Git 仓库（`main` 分支）并提交 `v0.0.1-skeleton` 完整架构文档与可测试骨架基线 | `✅ 已完成` |
 | `2026-12-05` | `P1-09` | 实现跨平台 Python/Node.js 受限子进程执行器（含 `-I -X utf8` 隔离、`.mjs` ESM、最小白名单 env、强超时与 `EgressHook` 衔接）并通过独立子 agent 审查与修复 | `✅ 已完成` |
 | `2026-12-05` | `P1-10` | 升级 [proxy.go](file:///D:/vscode/AI/Evoregistry/internal/egress/proxy.go) 为独立监听 HTTP/HTTPS CONNECT 透明出向代理（Per-Session 鉴权、VCR 完整头体回放、CONNECT 哨兵防绕过、隧道回收）并通过子 agent 审查与修复 | `✅ 已完成` |
+| `2026-12-05` | `P1-11` | 交付 OpenAI/Anthropic HTTP `LLMProvider`（纵深脱敏、重试、Worker 失败推进熔断）与隔离态 `python -I -X utf8` 两遍 AST 安全扫描（拦截后置/别名/反射/`__dict__` 绕过）并通过子 agent 审查与修复 | `✅ 已完成` |

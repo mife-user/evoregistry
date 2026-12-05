@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -229,7 +230,11 @@ func (w *Worker) executeNextAttempt(ctx context.Context, runID, feedback string)
 		PreviousErrors: feedback,
 	})
 	if err != nil {
-		return err
+		if errors.Is(err, context.Canceled) {
+			return err
+		}
+		// HTTP LLM 失败/解析失败同样必须推进有界重试状态机直至满 3 次刚性熔断 quarantined，绝不将工单卡死在 mutating
+		return w.executeNextAttempt(ctx, runID, fmt.Sprintf("llm_error: %v", err))
 	}
 
 	// 严格遵守双锁规范：仅复制父版本的安全清单、契约、副作用等级与运行时指纹，只更新源码

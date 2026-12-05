@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -212,16 +213,80 @@ func TestExtractPatchedSourceAndProviderFactory(t *testing.T) {
 		t.Fatalf("fence fallback failed: %q err=%v", c2, err)
 	}
 
-	// 3. 空内容/空 source_code 拒绝
+	// 3. 空内容/空 source_code 拒绝（不得把空 source_code 的 json 围栏当成源码）
 	if _, err := ExtractPatchedSource(`{"source_code":"   "}`); err == nil {
 		t.Fatal("expected empty source_code to fail")
 	}
+	if _, err := ExtractPatchedSource("```json\n{\"source_code\":\"\",\"explanation\":\"cannot fix\"}\n```"); err == nil {
+		t.Fatal("expected json fence with empty source_code to fail")
+	}
 
-	// 4. 工厂模式与未知 provider fail-closed
+	// 4. OpenAI []any 多段文本 content 与 BuildForensicPrompt 纵深脱敏
+	multiContent := extractOpenAIContent([]any{
+		map[string]any{"type": "text", "text": `{"source_code":`},
+		map[string]any{"type": "text", "text": `"def execute(p): return {}"}`},
+	})
+	if c3, err := ExtractPatchedSource(multiContent); err != nil || c3 != "def execute(p): return {}" {
+		t.Fatalf("multi-part OpenAI content extract failed: %q err=%v", c3, err)
+	}
+
+	rawReq := sampleRepairRequest()
+	rawReq.Snapshot.InputPayload = map[string]any{"api_key": "sk-raw-leak-99999999", "email": "alice@corp.example"}
+	rawReq.Snapshot.StackTrace = "Bearer eyJrawtoken12345"
+	_, userPrompt := BuildForensicPrompt(rawReq)
+	if strings.Contains(userPrompt, "sk-raw-leak") || strings.Contains(userPrompt, "alice@corp.example") || strings.Contains(userPrompt, "eyJrawtoken12345") {
+		t.Fatalf("BuildForensicPrompt leaked unredacted secrets/PII: %s", userPrompt)
+	}
+
+	// 5. 工厂模式与未知 provider / 缺 Key fail-closed
+	t.Setenv("OPENAI_API_KEY", "")
+	t.Setenv("ANTHROPIC_API_KEY", "")
 	if p, err := NewLLMProvider(HTTPProviderConfig{Provider: "deterministic_local"}); err != nil || p == nil {
 		t.Fatalf("expected deterministic_local factory success, err=%v", err)
+	}
+	if _, err := NewLLMProvider(HTTPProviderConfig{Provider: "openai"}); err == nil {
+		t.Fatal("expected openai without key to fail-closed")
+	}
+	if _, err := NewLLMProvider(HTTPProviderConfig{Provider: "anthropic"}); err == nil {
+		t.Fatal("expected anthropic without key to fail-closed")
+	}
+	if p, err := NewLLMProvider(HTTPProviderConfig{Provider: "openai_compatible", APIKey: "sk-ok"}); err != nil || p == nil {
+		t.Fatalf("expected openai_compatible with key to succeed, err=%v", err)
+	}
+	if p, err := NewLLMProvider(HTTPProviderConfig{Provider: "anthropic", APIKey: "sk-ant-ok"}); err != nil || p == nil {
+		t.Fatalf("expected anthropic with key to succeed, err=%v", err)
 	}
 	if _, err := NewLLMProvider(HTTPProviderConfig{Provider: "unknown_llm"}); err == nil {
 		t.Fatal("expected unknown provider to be rejected")
 	}
+}
+
+func TestAnthropicRetryAndConcurrentProviders(t *testing.T) {
+	var hits atomic.Int32
+	client := &http.Client{
+		Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+			if hits.Add(1) == 1 {
+				return jsonResponse(http.StatusTooManyRequests, "rate limited"), nil
+			}
+			return jsonResponse(http.StatusOK, `{"content":[{"type":"text","text":"{\"source_code\":\"def execute(p): return {'ok': True}\"}"}]}`), nil
+		}),
+	}
+	prov := NewAnthropicProvider(HTTPProviderConfig{
+		APIKey:     "sk-ant-conc",
+		HTTPClient: client,
+		MaxRetries: 2,
+		RetryDelay: time.Millisecond,
+	})
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			code, err := prov.GeneratePatch(context.Background(), sampleRepairRequest())
+			if err != nil || !strings.Contains(code, "return {'ok': True}") {
+				t.Errorf("concurrent GeneratePatch failed: code=%q err=%v", code, err)
+			}
+		}()
+	}
+	wg.Wait()
 }

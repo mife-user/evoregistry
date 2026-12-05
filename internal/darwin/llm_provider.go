@@ -24,6 +24,7 @@ const (
 	defaultHTTPTimeout      = 30 * time.Second
 	defaultMaxRetries       = 2
 	defaultRetryDelay       = 200 * time.Millisecond
+	maxRetryBackoff         = 10 * time.Second
 )
 
 // HTTPProviderConfig 配置真实 OpenAI 兼容或 Anthropic LLM 修复提供方。
@@ -38,16 +39,24 @@ type HTTPProviderConfig struct {
 	RetryDelay time.Duration
 }
 
-// NewLLMProvider 根据配置工厂化创建可插拔的 LLMProvider，对未知 provider 严格 fail-closed 报错。
+// NewLLMProvider 根据配置工厂化创建可插拔的 LLMProvider，对未知 provider 或缺失凭据严格 fail-closed 报错。
 func NewLLMProvider(cfg HTTPProviderConfig) (LLMProvider, error) {
 	name := strings.ToLower(strings.TrimSpace(cfg.Provider))
 	switch name {
 	case "", "deterministic_local":
 		return NewDeterministicRepairProvider(), nil
 	case "openai", "openai_compatible":
-		return NewOpenAICompatibleProvider(cfg), nil
+		p := NewOpenAICompatibleProvider(cfg)
+		if p.cfg.APIKey == "" {
+			return nil, fmt.Errorf("%s provider: missing API key (set OPENAI_API_KEY)", name)
+		}
+		return p, nil
 	case "anthropic":
-		return NewAnthropicProvider(cfg), nil
+		p := NewAnthropicProvider(cfg)
+		if p.cfg.APIKey == "" {
+			return nil, errors.New("anthropic provider: missing API key (set ANTHROPIC_API_KEY)")
+		}
+		return p, nil
 	default:
 		return nil, fmt.Errorf("unsupported llm provider %q (expected deterministic_local, openai, openai_compatible, or anthropic)", cfg.Provider)
 	}
@@ -63,7 +72,12 @@ Strict rules (Dual-Lock & Security Gateway):
 4. Respond ONLY with a valid JSON object: {"source_code": "<complete updated source code>", "explanation": "<brief root cause fix>"}.`
 
 	red := telemetry.NewRedactor()
-	snapJSON, _ := json.MarshalIndent(req.Snapshot, "", "  ")
+	redactedSnap := req.Snapshot
+	redactedSnap.InputPayload = red.RedactMap(req.Snapshot.InputPayload)
+	redactedSnap.StackTrace = red.RedactString(req.Snapshot.StackTrace)
+	redactedSnap.HTTPExchange = red.RedactHTTPExchange(req.Snapshot.HTTPExchange)
+
+	snapJSON, _ := json.MarshalIndent(redactedSnap, "", "  ")
 	prevErr := red.RedactString(strings.TrimSpace(req.PreviousErrors))
 	if prevErr == "" {
 		prevErr = "(none)"
@@ -91,7 +105,7 @@ Generate the fixed complete source_code in JSON format.`,
 	return systemPrompt, userPrompt
 }
 
-var codeFencePattern = regexp.MustCompile("(?s)```(?:[a-zA-Z0-9_-]+)?\\s*\\n?(.*?)\\n?```")
+var codeFencePattern = regexp.MustCompile("(?s)```([a-zA-Z0-9_-]*)(?:[ \\t]*\\r?\\n|\\s+)(.*?)\\r?\\n?```")
 
 type patchEnvelope struct {
 	SourceCode  string `json:"source_code"`
@@ -110,10 +124,10 @@ func ExtractPatchedSource(raw string) (string, error) {
 		return code, nil
 	}
 
-	// 2. 尝试解析 Markdown 围栏中的 JSON 或代码
+	// 2. 尝试解析 Markdown 围栏中的 JSON 对象
 	matches := codeFencePattern.FindAllStringSubmatch(trimmed, -1)
 	for _, m := range matches {
-		inner := strings.TrimSpace(m[1])
+		inner := strings.TrimSpace(m[2])
 		if inner == "" {
 			continue
 		}
@@ -122,21 +136,29 @@ func ExtractPatchedSource(raw string) (string, error) {
 		}
 	}
 
-	// 3. 尝试提取文本中嵌入的 JSON 对象 {...}
-	if start := strings.IndexByte(trimmed, '{'); start >= 0 {
-		if end := strings.LastIndexByte(trimmed, '}'); end > start {
-			if code, ok := tryParsePatchJSON(trimmed[start : end+1]); ok {
-				return code, nil
-			}
+	// 3. 使用 json.NewDecoder 从每个 '{' 偏移尝试提取嵌入式 JSON 对象
+	for i := 0; i < len(trimmed); i++ {
+		if trimmed[i] != '{' {
+			continue
+		}
+		var env patchEnvelope
+		dec := json.NewDecoder(strings.NewReader(trimmed[i:]))
+		if err := dec.Decode(&env); err == nil && strings.TrimSpace(env.SourceCode) != "" {
+			return env.SourceCode, nil
 		}
 	}
 
-	// 4. 兜底提取首个非空代码围栏作为源码（仅当模型未按 JSON 包装时）
+	// 4. 兜底提取首个非 JSON 代码围栏作为源码（排除 json/json5/jsonc 及 '{' 开头的 JSON 信封）
 	for _, m := range matches {
-		inner := strings.TrimSpace(m[1])
-		if inner != "" {
-			return inner, nil
+		lang := strings.ToLower(strings.TrimSpace(m[1]))
+		inner := strings.TrimSpace(m[2])
+		if inner == "" {
+			continue
 		}
+		if lang == "json" || lang == "json5" || lang == "jsonc" || strings.HasPrefix(inner, "{") {
+			continue
+		}
+		return inner, nil
 	}
 
 	return "", errors.New("unable to extract non-empty source_code from llm response")
@@ -160,14 +182,17 @@ type OpenAICompatibleProvider struct {
 
 // NewOpenAICompatibleProvider 创建 OpenAI 兼容 HTTP Provider（默认读取 OPENAI_API_KEY）。
 func NewOpenAICompatibleProvider(cfg HTTPProviderConfig) *OpenAICompatibleProvider {
-	if strings.TrimSpace(cfg.BaseURL) == "" {
+	cfg.BaseURL = strings.TrimSpace(cfg.BaseURL)
+	if cfg.BaseURL == "" {
 		cfg.BaseURL = defaultOpenAIBaseURL
 	}
-	if strings.TrimSpace(cfg.Model) == "" {
+	cfg.Model = strings.TrimSpace(cfg.Model)
+	if cfg.Model == "" {
 		cfg.Model = defaultOpenAIModel
 	}
-	if strings.TrimSpace(cfg.APIKey) == "" {
-		cfg.APIKey = os.Getenv("OPENAI_API_KEY")
+	cfg.APIKey = strings.TrimSpace(cfg.APIKey)
+	if cfg.APIKey == "" {
+		cfg.APIKey = strings.TrimSpace(os.Getenv("OPENAI_API_KEY"))
 	}
 	normalizeHTTPProviderConfig(&cfg)
 	return &OpenAICompatibleProvider{cfg: cfg}
@@ -178,7 +203,7 @@ func (p *OpenAICompatibleProvider) Name() string {
 }
 
 func (p *OpenAICompatibleProvider) GeneratePatch(ctx context.Context, req RepairRequest) (string, error) {
-	if strings.TrimSpace(p.cfg.APIKey) == "" {
+	if p.cfg.APIKey == "" {
 		return "", errors.New("openai provider: missing API key (set OPENAI_API_KEY)")
 	}
 	sysPrompt, userPrompt := BuildForensicPrompt(req)
@@ -252,14 +277,17 @@ type AnthropicProvider struct {
 
 // NewAnthropicProvider 创建 Anthropic HTTP Provider（默认读取 ANTHROPIC_API_KEY）。
 func NewAnthropicProvider(cfg HTTPProviderConfig) *AnthropicProvider {
-	if strings.TrimSpace(cfg.BaseURL) == "" {
+	cfg.BaseURL = strings.TrimSpace(cfg.BaseURL)
+	if cfg.BaseURL == "" {
 		cfg.BaseURL = defaultAnthropicBaseURL
 	}
-	if strings.TrimSpace(cfg.Model) == "" {
+	cfg.Model = strings.TrimSpace(cfg.Model)
+	if cfg.Model == "" {
 		cfg.Model = defaultAnthropicModel
 	}
-	if strings.TrimSpace(cfg.APIKey) == "" {
-		cfg.APIKey = os.Getenv("ANTHROPIC_API_KEY")
+	cfg.APIKey = strings.TrimSpace(cfg.APIKey)
+	if cfg.APIKey == "" {
+		cfg.APIKey = strings.TrimSpace(os.Getenv("ANTHROPIC_API_KEY"))
 	}
 	normalizeHTTPProviderConfig(&cfg)
 	return &AnthropicProvider{cfg: cfg}
@@ -270,7 +298,7 @@ func (p *AnthropicProvider) Name() string {
 }
 
 func (p *AnthropicProvider) GeneratePatch(ctx context.Context, req RepairRequest) (string, error) {
-	if strings.TrimSpace(p.cfg.APIKey) == "" {
+	if p.cfg.APIKey == "" {
 		return "", errors.New("anthropic provider: missing API key (set ANTHROPIC_API_KEY)")
 	}
 	sysPrompt, userPrompt := BuildForensicPrompt(req)
@@ -338,6 +366,20 @@ func normalizeHTTPProviderConfig(cfg *HTTPProviderConfig) {
 	}
 }
 
+func computeRetryWait(base time.Duration, attempt int) time.Duration {
+	if attempt < 0 {
+		attempt = 0
+	}
+	if attempt > 6 {
+		attempt = 6
+	}
+	d := base << attempt
+	if d <= 0 || d > maxRetryBackoff {
+		return maxRetryBackoff
+	}
+	return d
+}
+
 func doLLMRequestWithRetry(ctx context.Context, cfg HTTPProviderConfig, buildReq func() (*http.Request, error)) ([]byte, error) {
 	var lastErr error
 	for attempt := 0; attempt <= cfg.MaxRetries; attempt++ {
@@ -356,7 +398,7 @@ func doLLMRequestWithRetry(ctx context.Context, cfg HTTPProviderConfig, buildReq
 			}
 			lastErr = err
 			if attempt < cfg.MaxRetries {
-				if sleepErr := sleepWithContext(ctx, cfg.RetryDelay<<attempt); sleepErr != nil {
+				if sleepErr := sleepWithContext(ctx, computeRetryWait(cfg.RetryDelay, attempt)); sleepErr != nil {
 					return nil, sleepErr
 				}
 				continue
@@ -369,7 +411,7 @@ func doLLMRequestWithRetry(ctx context.Context, cfg HTTPProviderConfig, buildReq
 		if readErr != nil {
 			lastErr = readErr
 			if attempt < cfg.MaxRetries {
-				if sleepErr := sleepWithContext(ctx, cfg.RetryDelay<<attempt); sleepErr != nil {
+				if sleepErr := sleepWithContext(ctx, computeRetryWait(cfg.RetryDelay, attempt)); sleepErr != nil {
 					return nil, sleepErr
 				}
 				continue
@@ -389,7 +431,7 @@ func doLLMRequestWithRetry(ctx context.Context, cfg HTTPProviderConfig, buildReq
 		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
 			lastErr = httpErr
 			if attempt < cfg.MaxRetries {
-				if sleepErr := sleepWithContext(ctx, cfg.RetryDelay<<attempt); sleepErr != nil {
+				if sleepErr := sleepWithContext(ctx, computeRetryWait(cfg.RetryDelay, attempt)); sleepErr != nil {
 					return nil, sleepErr
 				}
 				continue
@@ -417,8 +459,13 @@ func sanitizeError(err error, secret string) error {
 	if err == nil {
 		return nil
 	}
-	if secret == "" || !strings.Contains(err.Error(), secret) {
+	orig := err.Error()
+	cleaned := telemetry.NewRedactor().RedactString(orig)
+	if secret != "" {
+		cleaned = strings.ReplaceAll(cleaned, secret, "<REDACTED_API_KEY>")
+	}
+	if cleaned == orig {
 		return err
 	}
-	return errors.New(strings.ReplaceAll(err.Error(), secret, "<REDACTED_API_KEY>"))
+	return errors.New(cleaned)
 }

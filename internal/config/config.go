@@ -11,6 +11,9 @@ type Config struct {
 	ExecutorMode      string // "mock" | "subprocess"
 	EnableEgressProxy bool
 	EgressProxyAddr   string
+	LLMProvider       string // "deterministic_local" | "openai" | "openai_compatible" | "anthropic"
+	LLMModel          string
+	LLMBaseURL        string
 	Telemetry         telemetry.Config
 }
 
@@ -24,6 +27,7 @@ func DefaultDevConfig() Config {
 		ExecutorMode:      "mock",
 		EnableEgressProxy: false,
 		EgressProxyAddr:   "127.0.0.1:0",
+		LLMProvider:       "deterministic_local",
 		Telemetry:         telemetry.DefaultConfig(),
 	}
 }

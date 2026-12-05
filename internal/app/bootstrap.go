@@ -125,8 +125,29 @@ func NewAllInOne(cfg config.Config) (*Application, error) {
 	gw := gateway.NewSecurityGateway(st, led)
 	sb := sandbox.NewRunner(sandbox.NewLocalDriverWithName(sbExec, driverName), st, led, rt)
 	tel := telemetry.NewCollector(cfg.Telemetry, st, led, rt, bus)
-	prov := darwin.NewDeterministicRepairProvider()
-	dw := darwin.NewWorker(prov, st, led, rt, bus)
+
+	llmName := strings.TrimSpace(cfg.LLMProvider)
+	if llmName == "" {
+		llmName = "deterministic_local"
+	}
+	cfg.LLMProvider = llmName
+
+	activeProvider, err := darwin.NewLLMProvider(darwin.HTTPProviderConfig{
+		Provider: llmName,
+		Model:    cfg.LLMModel,
+		BaseURL:  cfg.LLMBaseURL,
+	})
+	if err != nil {
+		if egressProxy != nil {
+			_ = egressProxy.Close(context.Background())
+		}
+		return nil, err
+	}
+	prov, ok := activeProvider.(*darwin.DeterministicRepairProvider)
+	if !ok {
+		prov = darwin.NewDeterministicRepairProvider()
+	}
+	dw := darwin.NewWorker(activeProvider, st, led, rt, bus)
 	pol := policy.NewEngine([]policy.Rule{
 		{
 			NamespacePattern: "*",
@@ -249,6 +270,7 @@ func (a *Application) Handler() http.Handler {
 			"status":        "ok",
 			"mode":          a.Config.Mode,
 			"executor_mode": a.Config.ExecutorMode,
+			"llm_provider":  a.Config.LLMProvider,
 			"version":       Version,
 			"components": map[string]string{
 				"ledger_core":      "ready",

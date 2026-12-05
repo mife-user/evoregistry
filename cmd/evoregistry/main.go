@@ -47,6 +47,9 @@ func runServer(args []string) {
 	walPath := fs.String("wal", "", "可选本地 JSONL WAL 持久化路径（留空则纯内存运行）")
 	executorMode := fs.String("executor", "mock", "工具执行驱动模式：mock（内置演示模拟）或 subprocess（真实 Python/Node 子进程）")
 	egressAddr := fs.String("egress-addr", "127.0.0.1:0", "透明出向代理监听地址（subprocess 模式自动启用）")
+	llmProvider := fs.String("llm-provider", "deterministic_local", "Darwin 修复模型提供方：deterministic_local | openai | openai_compatible | anthropic")
+	llmModel := fs.String("llm-model", "", "Darwin 修复使用的模型名称（留空使用对应提供方默认模型）")
+	llmBaseURL := fs.String("llm-base-url", "", "Darwin OpenAI 兼容或 Anthropic 自定义 API BaseURL")
 	_ = fs.Parse(args)
 
 	cfg := config.DefaultDevConfig()
@@ -61,6 +64,11 @@ func runServer(args []string) {
 	if *egressAddr != "" {
 		cfg.EgressProxyAddr = *egressAddr
 	}
+	if *llmProvider != "" {
+		cfg.LLMProvider = *llmProvider
+	}
+	cfg.LLMModel = *llmModel
+	cfg.LLMBaseURL = *llmBaseURL
 
 	application, err := app.NewAllInOne(cfg)
 	if err != nil {
@@ -81,6 +89,7 @@ func runServer(args []string) {
 		slog.Info("EvoRegistry 服务已启动",
 			"mode", cfg.Mode,
 			"executor_mode", cfg.ExecutorMode,
+			"llm_provider", cfg.LLMProvider,
 			"version", app.Version,
 			"console_url", "http://"+cfg.ListenAddr+"/",
 			"mcp_endpoint", "http://"+cfg.ListenAddr+"/mcp",

@@ -37,12 +37,17 @@ type AuditResult struct {
 
 // SecurityGateway 作为验证面第一道防线（L1 快速门禁），执行权限契约双锁与分层静态扫描。
 type SecurityGateway struct {
-	store  store.Store
-	ledger *ledger.Service
+	store     store.Store
+	ledger    *ledger.Service
+	pythonAST *PythonASTAnalyzer
 }
 
 func NewSecurityGateway(st store.Store, led *ledger.Service) *SecurityGateway {
-	return &SecurityGateway{store: st, ledger: led}
+	return &SecurityGateway{
+		store:     st,
+		ledger:    led,
+		pythonAST: NewPythonASTAnalyzer(),
+	}
 }
 
 // RegisterSubscriptions 挂载事件总线监听新提交的 draft 制品。
@@ -170,6 +175,18 @@ func (g *SecurityGateway) Audit(parent, candidate v1.ToolArtifact) AuditResult {
 			if !allowed {
 				res.Passed = false
 				res.Violations = append(res.Violations, fmt.Sprintf("unauthorized egress URL literal %q not in egress_allowlist", u))
+			}
+		}
+	}
+
+	// 4. 隔离态 Python AST 深度静态扫描（拦截别名导入、反射绕过、原始 socket 与语法错误）
+	if g.pythonAST != nil {
+		astViolations, ran := g.pythonAST.Inspect(candidate)
+		if ran {
+			res.ChecksRun = append(res.ChecksRun, "python_ast")
+			if len(astViolations) > 0 {
+				res.Passed = false
+				res.Violations = append(res.Violations, astViolations...)
 			}
 		}
 	}

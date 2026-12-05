@@ -307,4 +307,10 @@ func TestNewAllInOneRejectsUnsupportedExecutorMode(t *testing.T) {
 	if _, err := NewAllInOne(cfg); err == nil || !strings.Contains(err.Error(), "unsupported executor_mode") {
 		t.Fatalf("expected unsupported executor_mode error, got %v", err)
 	}
+
+	cfg2 := config.DefaultDevConfig()
+	cfg2.LLMProvider = "invalid_llm"
+	if _, err := NewAllInOne(cfg2); err == nil || !strings.Contains(err.Error(), "unsupported llm provider") {
+		t.Fatalf("expected unsupported llm provider error, got %v", err)
+	}
 }

@@ -19,7 +19,7 @@
 > 实时细粒度任务状态与变更记录请以 [roadmap.md](file:///D:/vscode/AI/Evoregistry/docs/roadmap.md) 为准。
 
 - [x] **Phase 0 (`v0.0.1-skeleton`)**：PRD 深度评估、v4.0 四平面架构重构、Go 单二进制骨架、全量单测与端到端自愈/3 次熔断闭环验证 —— **`✅ 已完成 (100%)`**
-- [-] **Phase 1 (`v0.1.0-mvp`)**：MVP 生产硬化（待推进：真实 Python/Node 子进程隔离执行、独立 HTTP CONNECT 透明 Egress 代理、真实 LLM HTTP Provider 与基准压测） —— **`🚧 进行中 (65%)`**
+- [x] **Phase 1 (`v0.1.0-mvp`)**：MVP 生产硬化（跨平台 Python/Node 受限子进程执行器、HTTP/HTTPS CONNECT 透明 Egress 代理、OpenAI/Anthropic HTTP LLMProvider、隔离态 Python AST 审计、WAL/Outbox 重放与 SLO 压测） —— **`✅ 已完成 (100%)`**
 - [ ] **Phase 2 (`v0.2.0`)**：SQLite/PostgreSQL 持久化、Tier 1 Docker 容器沙盒与完整 Skill DAG 并行编排 —— **`⏳ 待启动`**
 - [ ] **Phase 3 ~ 4 (`v0.3.0 ~ v1.0.0`)**：NATS 分布式云原生拆分布署、Firecracker MicroVM 与企业级 GA —— **`⏳ 待启动`**
 
@@ -83,14 +83,17 @@ Evoregistry/
 # 1. 静态检查
 go vet ./...
 
-# 2. 运行全部单元测试与端到端自愈/熔断闭环集成测试
-go test -v ./...
+# 2. 运行全部单元测试、竞态检测与端到端闭环集成测试
+go test -race -v -count=1 ./...
 
 # 3. 编译单一静态二进制
 go build -o bin/evoregistry.exe ./cmd/evoregistry
 
-# 4. 启动本地 --dev 一体化研发模式（含可视化控制台与 MCP 端点）
+# 4. 启动本地 --dev 一体化研发模式（默认演示模式）
 .\bin\evoregistry.exe server --dev --addr 127.0.0.1:8080
+
+# 5. 启动真实子进程 + 透明 Egress 代理 + 真实大模型自愈模式（可选）
+.\bin\evoregistry.exe server --dev --addr 127.0.0.1:8080 --executor subprocess --egress-addr 127.0.0.1:0 --llm-provider openai --llm-model gpt-4o-mini
 ```
 
 启动后访问：

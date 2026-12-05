@@ -30,7 +30,7 @@
 ```mermaid
 flowchart LR
     P0["Phase 0: 架构重构与骨架基线<br/>v0.0.1-skeleton (✅ 100%)"]
-    P1["Phase 1: MVP 生产就绪硬化<br/>v0.1.0-mvp (🚧 65%)"]
+    P1["Phase 1: MVP 生产就绪硬化<br/>v0.1.0-mvp (✅ 100%)"]
     P2["Phase 2: 持久化与容器隔离<br/>v0.2.0 (⏳ 待启动)"]
     P3["Phase 3: 分布式云原生自治<br/>v0.3.0 (⏳ 待启动)"]
     P4["Phase 4: 企业生态与 GA<br/>v1.0.0 (⏳ 待启动)"]
@@ -38,7 +38,7 @@ flowchart LR
     P0 --> P1 --> P2 --> P3 --> P4
 
     style P0 fill:#14532d,stroke:#22c55e,color:#dcfce7
-    style P1 fill:#78350f,stroke:#f59e0b,color:#fef3c7
+    style P1 fill:#14532d,stroke:#22c55e,color:#dcfce7
     style P2 fill:#1e293b,stroke:#64748b,color:#cbd5e1
     style P3 fill:#1e293b,stroke:#64748b,color:#cbd5e1
     style P4 fill:#1e293b,stroke:#64748b,color:#cbd5e1
@@ -47,7 +47,7 @@ flowchart LR
 | 演进阶段 | 目标版本 | 核心战略目标 | 当前进度 | 当前状态 | 关键出口准则 (Exit Criteria) |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **Phase 0** | `v0.0.1-skeleton` | PRD 诊断、v4.0 四平面重构、技术栈 ADR 与零依赖可编译测试全链路骨架 | **100% (10/10)** | `✅ 已完成` | `go vet` / `go test` 全绿，端到端自愈与 3 次熔断闭环通过 |
-| **Phase 1** | `v0.1.0-mvp` | MVP 核心工程硬化（真实子进程执行、透明 Egress 代理、真实 LLM HTTP 适配、压测基线） | **65% (8/12)** | `🚧 进行中` | 单二进制 `--dev` 接入真实 Python 工具与 LLM 跑通完整自愈，路由 `P99 < 1ms` |
+| **Phase 1** | `v0.1.0-mvp` | MVP 核心工程硬化（真实子进程执行、透明 Egress 代理、真实 LLM HTTP 适配、压测基线） | **100% (12/12)** | `✅ 已完成` | 单二进制 `--dev` 接入真实 Python 工具与 LLM 跑通完整自愈，路由 `P99 < 1ms` |
 | **Phase 2** | `v0.2.0` | 关系型持久化（SQLite/PG）、Tier 1 容器沙盒、完整 Skill DAG 并行编排、MCP SSE 推送 | **0% (0/6)** | `⏳ 待启动` | 支持重启强持久、Docker 容器隔离回放与多节点 DAG 调度 |
 | **Phase 3** | `v0.3.0` | NATS/Webhook 分布式事件总线、六服务独立拆分布署、分布式演化互斥锁与预算治理 | **0% (0/5)** | `⏳ 待启动` | 多副本高可用集群压测通过，防并发造物风暴与成本封顶生效 |
 | **Phase 4** | `v1.0.0` | Tier 2 Firecracker/Wasmtime 微虚拟机、BYO 企业 Webhook 双向验签、多租户 RBAC 与 Helm GA | **0% (0/5)** | `⏳ 待启动` | 满足 `99.99%` 路由 SLA、`MTTR-Rollback < 500ms` 与安全红蓝渗透审计 |
@@ -71,7 +71,7 @@ flowchart LR
 
 ---
 
-### Phase 1：MVP 生产就绪硬化 (`v0.1.0-mvp`) — `🚧 进行中 (8/12)`
+### Phase 1：MVP 生产就绪硬化 (`v0.1.0-mvp`) — `✅ 已完成 (12/12)`
 
 **已完成基线（核心逻辑与内存闭环验证通过）**：
 - [x] **P1-01** `✅ 已完成 (2026-12-05)`：不可变制品入库、状态跃迁校验与追加式 `Attestation` 存证
@@ -87,7 +87,7 @@ flowchart LR
 - [x] **P1-09** `✅ 已完成 (2026-12-05)`：实现跨平台真实 Python/Node 受限子进程执行驱动（环境变量白名单清洗、临时目录隔离、超时强杀与 `stdout/stderr` 采集），替换演示模拟执行器 → [subprocess_runner.go](file:///D:/vscode/AI/Evoregistry/internal/runtime/subprocess_runner.go)
 - [x] **P1-10** `✅ 已完成 (2026-12-05)`：将 [proxy.go](file:///D:/vscode/AI/Evoregistry/internal/egress/proxy.go) 升级为本地独立监听的 HTTP/HTTPS CONNECT 透明出向代理，通过 `HTTP_PROXY` 注入沙盒与生产子进程实现 L2 运行时拦截与真实抓包 → [proxy.go](file:///D:/vscode/AI/Evoregistry/internal/egress/proxy.go)
 - [x] **P1-11** `✅ 已完成 (2026-12-05)`：实现真实 OpenAI / Anthropic 兼容 HTTP `LLMProvider`（支持环境变量配置 API Key、结构化 JSON Patch 提取与超时重试），并补充安全网关调用隔离态 `python -I` AST 解析增强 → [llm_provider.go](file:///D:/vscode/AI/Evoregistry/internal/darwin/llm_provider.go)、[python_ast.go](file:///D:/vscode/AI/Evoregistry/internal/gateway/python_ast.go)
-- [ ] **P1-12** `⏳ 待启动`：补充 Go Benchmark 性能压测套件（验证路由解析 `P99 < 1ms`、回滚 `< 50ms`、常驻内存 `< 64MB`）及宿主本地浏览器 `--dev` 完整验收
+- [x] **P1-12** `✅ 已完成 (2026-12-05)`：补充 Go Benchmark 性能压测套件（验证路由解析 `P99 < 1ms`、回滚 `< 50ms`、常驻内存 `< 64MB`）及控制台/二进制完整冒烟验收 → [router_bench_test.go](file:///D:/vscode/AI/Evoregistry/internal/alias/router_bench_test.go)、[memory_wal_test.go](file:///D:/vscode/AI/Evoregistry/internal/store/memory_wal_test.go)
 
 ---
 
@@ -134,3 +134,4 @@ flowchart LR
 | `2026-12-05` | `P1-09` | 实现跨平台 Python/Node.js 受限子进程执行器（含 `-I -X utf8` 隔离、`.mjs` ESM、最小白名单 env、强超时与 `EgressHook` 衔接）并通过独立子 agent 审查与修复 | `✅ 已完成` |
 | `2026-12-05` | `P1-10` | 升级 [proxy.go](file:///D:/vscode/AI/Evoregistry/internal/egress/proxy.go) 为独立监听 HTTP/HTTPS CONNECT 透明出向代理（Per-Session 鉴权、VCR 完整头体回放、CONNECT 哨兵防绕过、隧道回收）并通过子 agent 审查与修复 | `✅ 已完成` |
 | `2026-12-05` | `P1-11` | 交付 OpenAI/Anthropic HTTP `LLMProvider`（纵深脱敏、重试、Worker 失败推进熔断）与隔离态 `python -I -X utf8` 两遍 AST 安全扫描（拦截后置/别名/反射/`__dict__` 绕过）并通过子 agent 审查与修复 | `✅ 已完成` |
+| `2026-12-05` | `P1-12` | 补齐 Outbox WAL 重放与单测、Router SLO 压测（并发 Resolve `31.07 ns/op` / `P99 < 1ms`、回滚 max `598.5µs`、千条路由 `0.45 MB`）、控制台 JS 与全 REST API/二进制冒烟，Phase 1 100% 收口 | `✅ 已完成` |

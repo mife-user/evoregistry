@@ -119,6 +119,11 @@ func (s *MemoryWALStore) replayWAL() error {
 			if json.Unmarshal(e.Data, &run) == nil {
 				s.runs[run.RunID] = run
 			}
+		case "outbox":
+			var ob OutboxRecord
+			if json.Unmarshal(e.Data, &ob) == nil && ob.Event.ID != "" {
+				s.outbox[ob.Event.ID] = ob
+			}
 		}
 	}
 	return scanner.Err()
@@ -133,10 +138,14 @@ func (s *MemoryWALStore) PutArtifact(rec ArtifactRecord, outbox *cloudevents.Eve
 	rec.UpdatedAt = time.Now().UTC()
 	s.artifacts[rec.Artifact.ContentHash] = rec
 	if outbox != nil {
-		s.outbox[outbox.ID] = OutboxRecord{
+		ob := OutboxRecord{
 			Event:     *outbox,
 			Status:    "pending",
 			CreatedAt: time.Now().UTC(),
+		}
+		s.outbox[outbox.ID] = ob
+		if err := s.appendWAL("outbox", ob); err != nil {
+			return err
 		}
 	}
 	return s.appendWAL("artifact", rec)
@@ -180,10 +189,14 @@ func (s *MemoryWALStore) UpdateArtifactState(contentHash string, to model.Artifa
 		_ = s.appendWAL("attestation", *att)
 	}
 	if outbox != nil {
-		s.outbox[outbox.ID] = OutboxRecord{
+		ob := OutboxRecord{
 			Event:     *outbox,
 			Status:    "pending",
 			CreatedAt: time.Now().UTC(),
+		}
+		s.outbox[outbox.ID] = ob
+		if err := s.appendWAL("outbox", ob); err != nil {
+			return rec, err
 		}
 	}
 	return rec, s.appendWAL("artifact", rec)
@@ -304,6 +317,12 @@ func (s *MemoryWALStore) ListOutbox() []OutboxRecord {
 	for _, o := range s.outbox {
 		out = append(out, o)
 	}
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].CreatedAt.Before(out[j].CreatedAt)
+		}
+		return out[i].Event.ID < out[j].Event.ID
+	})
 	return out
 }
 
@@ -318,5 +337,5 @@ func (s *MemoryWALStore) MarkOutboxDispatched(eventID string) error {
 	rec.Status = "dispatched"
 	rec.DispatchedAt = &now
 	s.outbox[eventID] = rec
-	return nil
+	return s.appendWAL("outbox", rec)
 }

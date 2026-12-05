@@ -6,6 +6,9 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -15,6 +18,7 @@ import (
 	"github.com/evoregistry/evoregistry/internal/runtime"
 	v1 "github.com/evoregistry/evoregistry/pkg/api/v1"
 	"github.com/evoregistry/evoregistry/pkg/cloudevents"
+	"github.com/evoregistry/evoregistry/web/console"
 )
 
 // TestEndToEndSelfHealingLoop 验证完整黄金闭环：
@@ -312,5 +316,124 @@ func TestNewAllInOneRejectsUnsupportedExecutorMode(t *testing.T) {
 	cfg2.LLMProvider = "invalid_llm"
 	if _, err := NewAllInOne(cfg2); err == nil || !strings.Contains(err.Error(), "unsupported llm provider") {
 		t.Fatalf("expected unsupported llm provider error, got %v", err)
+	}
+}
+
+func TestConsoleEmbeddedScriptAndAllRESTEndpoints(t *testing.T) {
+	// 1. 提取内嵌控制台 <script> 校验 JS 语法零错误
+	html := string(console.IndexHTML)
+	start := strings.Index(html, "<script>")
+	end := strings.LastIndex(html, "</script>")
+	if start < 0 || end <= start {
+		t.Fatal("missing <script> block in embedded console HTML")
+	}
+	scriptBody := html[start+len("<script>") : end]
+	if nodeBin, err := runtime.FindNodeBinary(); err == nil {
+		jsPath := filepath.Join(t.TempDir(), "console_check.js")
+		if err := os.WriteFile(jsPath, []byte(scriptBody), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command(nodeBin, "--check", jsPath)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("console embedded JS syntax check failed: %v\n%s", err, string(out))
+		}
+	}
+
+	// 2. 覆盖控制台依赖的全部控制面 REST API 与状态流转
+	application, err := NewAllInOne(config.DefaultDevConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := application.Handler()
+
+	doReq := func(method, path, body string) *httptest.ResponseRecorder {
+		var rBody *bytes.Buffer
+		if body != "" {
+			rBody = bytes.NewBufferString(body)
+		} else {
+			rBody = &bytes.Buffer{}
+		}
+		req := httptest.NewRequest(method, path, rBody)
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// GET /v1/tools & /v1/routes
+	rTools := doReq(http.MethodGet, "/v1/tools", "")
+	if rTools.Code != http.StatusOK || !strings.Contains(rTools.Body.String(), "search_financial_report") {
+		t.Fatalf("GET /v1/tools unexpected: %d %s", rTools.Code, rTools.Body.String())
+	}
+	rRoutes := doReq(http.MethodGet, "/v1/routes", "")
+	if rRoutes.Code != http.StatusOK || !strings.Contains(rRoutes.Body.String(), "tool:search_financial_report@stable") {
+		t.Fatalf("GET /v1/routes unexpected: %d %s", rRoutes.Code, rRoutes.Body.String())
+	}
+
+	// POST /v1/tools 提交新版本并通过 GET /v1/tools/{hash} 查询证明链
+	newArt := v1.ToolArtifact{
+		Name:            "tool:search_financial_report",
+		CreatedBy:       "human:rest-test",
+		ActorRole:       v1.ActorHuman,
+		SideEffectLevel: v1.SideEffectReadOnly,
+		RuntimeFingerprint: v1.RuntimeFingerprint{
+			BaseImage: "python:3.11-slim",
+			TimeoutMS: 5000,
+		},
+		SecurityManifest: v1.SecurityManifest{
+			EgressAllowlist: []string{`^https://api\.sec\.gov/v1/.*`},
+		},
+		Contract: v1.ContractSpec{
+			InputSchema:  map[string]any{"type": "object", "required": []string{"ticker"}},
+			OutputSchema: map[string]any{"type": "object", "required": []string{"revenue_usd", "source_url"}},
+		},
+		Payload: v1.ToolPayload{
+			Entrypoint: "main:execute",
+			SourceCode: `def execute(params):
+    return {"revenue_usd": 999, "source_url": "https://api.sec.gov/v1/company/NVDA/financials"}
+`,
+		},
+	}
+	artJSON, _ := json.Marshal(newArt)
+	rPostArt := doReq(http.MethodPost, "/v1/tools", string(artJSON))
+	if rPostArt.Code != http.StatusCreated {
+		t.Fatalf("POST /v1/tools failed: %d %s", rPostArt.Code, rPostArt.Body.String())
+	}
+	var created struct {
+		Artifact v1.ToolArtifact `json:"artifact"`
+		State    string          `json:"state"`
+	}
+	_ = json.Unmarshal(rPostArt.Body.Bytes(), &created)
+	if created.Artifact.ContentHash == "" || created.State != string(model.ArtifactActive) {
+		t.Fatalf("unexpected created tool record: %+v", created)
+	}
+
+	rGetArt := doReq(http.MethodGet, "/v1/tools/"+created.Artifact.ContentHash, "")
+	if rGetArt.Code != http.StatusOK || !strings.Contains(rGetArt.Body.String(), "attestations") {
+		t.Fatalf("GET /v1/tools/{hash} failed: %d %s", rGetArt.Code, rGetArt.Body.String())
+	}
+
+	// POST /v1/routes/promote & POST /v1/routes/rollback
+	rPromote := doReq(http.MethodPost, "/v1/routes/promote", `{"alias_uri":"tool:search_financial_report@stable"}`)
+	if rPromote.Code != http.StatusOK || !strings.Contains(rPromote.Body.String(), created.Artifact.ContentHash) {
+		t.Fatalf("POST /v1/routes/promote failed: %d %s", rPromote.Code, rPromote.Body.String())
+	}
+	rRollback := doReq(http.MethodPost, "/v1/routes/rollback", `{"alias_uri":"tool:search_financial_report@stable","reason":"rest smoke"}`)
+	if rRollback.Code != http.StatusOK {
+		t.Fatalf("POST /v1/routes/rollback failed: %d %s", rRollback.Code, rRollback.Body.String())
+	}
+
+	// POST /v1/demo/trigger-evolution + GET /v1/incidents + GET /v1/events
+	rDemo := doReq(http.MethodPost, "/v1/demo/trigger-evolution", `{"mode":"heal"}`)
+	if rDemo.Code != http.StatusOK || !strings.Contains(rDemo.Body.String(), "evolution_runs") {
+		t.Fatalf("POST /v1/demo/trigger-evolution failed: %d %s", rDemo.Code, rDemo.Body.String())
+	}
+	if rInc := doReq(http.MethodGet, "/v1/incidents", ""); rInc.Code != http.StatusOK || !strings.Contains(rInc.Body.String(), "snapshots") {
+		t.Fatalf("GET /v1/incidents failed: %d %s", rInc.Code, rInc.Body.String())
+	}
+	if rEvt := doReq(http.MethodGet, "/v1/events", ""); rEvt.Code != http.StatusOK || !strings.Contains(rEvt.Body.String(), "io.evoregistry.") {
+		t.Fatalf("GET /v1/events failed: %d %s", rEvt.Code, rEvt.Body.String())
 	}
 }

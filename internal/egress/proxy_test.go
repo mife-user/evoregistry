@@ -435,3 +435,210 @@ func TestTransparentProxyConnectAuthorityAndTunneling(t *testing.T) {
 		t.Fatalf("expected only 1 successful upstream dial, got %d", dialCount.Load())
 	}
 }
+
+func TestValidateConnectAuthorityAndEgressURLSecurity(t *testing.T) {
+	cases := []struct {
+		name      string
+		hostPort  string
+		allowlist []string
+		wantAllow bool
+	}{
+		{"group alternation port 443", "api.sec.gov:443", []string{`^https://(?:api|data)\.sec\.gov.*`}, true},
+		{"group alternation blocks ssh port 22", "api.sec.gov:22", []string{`^https://(?:api|data)\.sec\.gov.*`}, false},
+		{"char class negated slash allowed 443", "sub.sec.gov:443", []string{`^https://[^/]+\.sec\.gov/.*`}, true},
+		{"char class negated slash blocks port 22", "sub.sec.gov:22", []string{`^https://[^/]+\.sec\.gov/.*`}, false},
+		{"optional path group allowed 443", "api.sec.gov:443", []string{`^https://api\.sec\.gov(?:/v1/.*)?$`}, true},
+		{"explicit custom port 8443 allowed", "api.sec.gov:8443", []string{`^https://api\.sec\.gov:8443/.*`}, true},
+		{"explicit custom port 8443 blocks 22", "api.sec.gov:22", []string{`^https://api\.sec\.gov:8443/.*`}, false},
+		{"wildcard port bypass blocked", "api.sec.gov:22", []string{`^https://api\.sec\.gov(?::\d+)?/.*`}, false},
+		{"ipv6 bracketed allowed 443", "[::1]:443", []string{`^https://\[::1\]/v1/.*`}, true},
+		{"top level alternation rejected", "a.com:443", []string{`^https://a\.com|http://evil\.com/.*`}, false},
+	}
+	for _, tc := range cases {
+		err := ValidateConnectAuthority(tc.hostPort, tc.allowlist)
+		if tc.wantAllow && err != nil {
+			t.Errorf("%s: expected allow, got %v", tc.name, err)
+		}
+		if !tc.wantAllow && err == nil {
+			t.Errorf("%s: expected deny for %q with %v", tc.name, tc.hostPort, tc.allowlist)
+		}
+	}
+
+	// SSRF UserInfo 绕过必须拒绝
+	if err := ValidateEgressURL("http://api.sec.gov@169.254.169.254/latest/meta-data/", []string{`^https?://api\.sec\.gov`}); err == nil {
+		t.Fatal("expected UserInfo URL to be blocked")
+	}
+
+	// 通配监听地址规范化
+	if got := normalizeConnectAddr("0.0.0.0:18081"); got != "127.0.0.1:18081" {
+		t.Fatalf("unexpected normalize 0.0.0.0: %q", got)
+	}
+	if got := normalizeConnectAddr("[::]:18081"); got != "[::1]:18081" {
+		t.Fatalf("unexpected normalize [::]: %q", got)
+	}
+}
+
+func TestTransparentProxyRedirectNoFollowContentLengthVCRHeadersAndClose(t *testing.T) {
+	var seenBody string
+	var seenContentLen int64
+	upstreamLn, stopUpstream := startMemoryUpstreamHTTP(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/redirect":
+			w.Header().Set("Location", "http://evil.attacker.local/leak")
+			w.WriteHeader(http.StatusFound)
+		case "/post-text":
+			b, _ := io.ReadAll(r.Body)
+			seenBody = string(b)
+			seenContentLen = r.ContentLength
+			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+			w.WriteHeader(http.StatusAccepted)
+			_, _ = io.WriteString(w, "plain-ok")
+		}
+	}))
+	defer stopUpstream()
+
+	proxyLn := newPipeListener("127.0.0.1:18084")
+	vcr := NewVCRStore()
+	proxy := NewTransparentProxy(vcr, WithDialContext(func(_ context.Context, _, _ string) (net.Conn, error) {
+		return upstreamLn.Dial()
+	}))
+	if err := proxy.Serve(proxyLn); err != nil {
+		t.Fatal(err)
+	}
+
+	art := v1.ToolArtifact{
+		Name:            "tool:vcr_headers",
+		SideEffectLevel: v1.SideEffectIdempotentWrite,
+		SecurityManifest: v1.SecurityManifest{
+			EgressAllowlist: []string{`^http://api\.sec\.gov/.*`},
+		},
+	}
+
+	// 1. 3xx 重定向不得自动跟随到 evil.attacker.local
+	sess1, url1, err := proxy.StartSession(art, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c1, _ := newProxiedHTTPClient(proxyLn, url1)
+	c1.CheckRedirect = func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }
+	rRedir, err := c1.Get("http://api.sec.gov/redirect")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = rRedir.Body.Close()
+	if rRedir.StatusCode != http.StatusFound || rRedir.Header.Get("Location") != "http://evil.attacker.local/leak" {
+		t.Fatalf("expected raw 302 passthrough, got %d loc=%q", rRedir.StatusCode, rRedir.Header.Get("Location"))
+	}
+
+	// 2. POST Content-Length 透传与 text/plain 响应录制
+	payload := `{"hello":"world"}`
+	reqPost, _ := http.NewRequest(http.MethodPost, "http://api.sec.gov/post-text", strings.NewReader(payload))
+	reqPost.Header.Set("Content-Type", "application/json")
+	rPost, err := c1.Do(reqPost)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bPost, _ := io.ReadAll(rPost.Body)
+	_ = rPost.Body.Close()
+	if rPost.StatusCode != http.StatusAccepted || string(bPost) != "plain-ok" {
+		t.Fatalf("unexpected post response: %d %s", rPost.StatusCode, bPost)
+	}
+	if seenBody != payload || seenContentLen != int64(len(payload)) {
+		t.Fatalf("expected Content-Length=%d body=%q, got len=%d body=%q", len(payload), payload, seenContentLen, seenBody)
+	}
+	_ = proxy.EndSession(sess1)
+
+	// 3. VCR 回放应精确还原 Content-Type: text/plain 与状态码 202
+	sess2, url2, err := proxy.StartSession(art, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c2, _ := newProxiedHTTPClient(proxyLn, url2)
+	rVCR, err := c2.Post("http://api.sec.gov/post-text", "application/json", strings.NewReader(payload))
+	if err != nil {
+		t.Fatal(err)
+	}
+	bVCR, _ := io.ReadAll(rVCR.Body)
+	_ = rVCR.Body.Close()
+	if rVCR.StatusCode != http.StatusAccepted || !strings.Contains(rVCR.Header.Get("Content-Type"), "text/plain") || string(bVCR) != "plain-ok" {
+		t.Fatalf("expected VCR headers/status/body preserved, got %d ct=%q body=%s", rVCR.StatusCode, rVCR.Header.Get("Content-Type"), bVCR)
+	}
+	_ = proxy.EndSession(sess2)
+
+	// 4. Close() 后 Addr 清空且 StartSession fail-closed
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := proxy.Close(ctx); err != nil {
+		t.Fatalf("proxy close error: %v", err)
+	}
+	if proxy.Addr() != "" {
+		t.Fatalf("expected empty Addr after Close, got %q", proxy.Addr())
+	}
+	if _, _, err := proxy.StartSession(art, false); err == nil {
+		t.Fatal("expected StartSession to fail after Close")
+	}
+}
+
+func TestTransparentProxyConnectBufferedDrainAndTunnelClose(t *testing.T) {
+	proxyLn := newPipeListener("127.0.0.1:18085")
+	proxy := NewTransparentProxy(NewVCRStore(), WithDialContext(func(_ context.Context, _, addr string) (net.Conn, error) {
+		clientSide, serverSide := net.Pipe()
+		go func() {
+			defer serverSide.Close()
+			buf := make([]byte, 32)
+			n, err := serverSide.Read(buf)
+			if err != nil {
+				return
+			}
+			_, _ = serverSide.Write([]byte("DRAINED:" + string(buf[:n])))
+			// 保持服务端打开直到代理 Close() 强制中断，验证不会泄漏 goroutine
+			_, _ = io.ReadAll(serverSide)
+		}()
+		return clientSide, nil
+	}))
+	if err := proxy.Serve(proxyLn); err != nil {
+		t.Fatal(err)
+	}
+
+	art := v1.ToolArtifact{
+		Name:             "tool:connect_drain",
+		SideEffectLevel:  v1.SideEffectReadOnly,
+		SecurityManifest: v1.SecurityManifest{EgressAllowlist: []string{`^https://api\.sec\.gov/.*`}},
+	}
+	sessID, _, err := proxy.StartSession(art, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	conn, err := proxyLn.Dial()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	auth := base64.StdEncoding.EncodeToString([]byte("evoreg:" + sessID))
+	// 同一次 Write 发送 CONNECT 头 + 紧随的负载，验证 bufRW.Reader.Buffered() 排空
+	rawReq := fmt.Sprintf("CONNECT api.sec.gov:443 HTTP/1.1\r\nHost: api.sec.gov:443\r\nProxy-Authorization: Basic %s\r\n\r\nPIPELINED", auth)
+	if _, err := io.WriteString(conn, rawReq); err != nil {
+		t.Fatal(err)
+	}
+	br := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodConnect})
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 CONNECT, got resp=%+v err=%v", resp, err)
+	}
+	got := make([]byte, len("DRAINED:PIPELINED"))
+	if _, err := io.ReadFull(br, got); err != nil {
+		t.Fatalf("expected drained pipelined payload, got err=%v", err)
+	}
+	if string(got) != "DRAINED:PIPELINED" {
+		t.Fatalf("unexpected drained echo: %q", got)
+	}
+
+	// 在隧道仍活跃挂起时关闭代理，Close 必须快速收回并无泄漏
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := proxy.Close(ctx); err != nil {
+		t.Fatalf("proxy close with active tunnel failed: %v", err)
+	}
+}

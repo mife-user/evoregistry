@@ -22,32 +22,79 @@ import (
 	v1 "github.com/evoregistry/evoregistry/pkg/api/v1"
 )
 
-const defaultMaxBodyCapture = 16 * 1024
+const (
+	defaultMaxBodyCapture = 16 * 1024
+	maxVCRBodyBytes       = 1 << 20 // 1MB VCR 响应体录制上限
+)
+
+type vcrEntry struct {
+	exchange v1.HTTPExchange
+	headers  http.Header
+	body     []byte
+}
 
 // VCRStore 为 idempotent_write / non_idempotent 工具在沙盒回放时提供外部 HTTP 响应录制与桩化，避免产生真实写副作用。
 type VCRStore struct {
 	mu      sync.RWMutex
-	records map[string]v1.HTTPExchange
+	records map[string]vcrEntry
 }
 
 func NewVCRStore() *VCRStore {
-	return &VCRStore{records: make(map[string]v1.HTTPExchange)}
+	return &VCRStore{records: make(map[string]vcrEntry)}
 }
 
 func (v *VCRStore) Record(key string, ex v1.HTTPExchange) {
+	v.RecordFull(key, ex, nil, []byte(ex.ResponseBodySample))
+}
+
+// RecordFull 记录包含响应头与完整响应体的 VCR 桩条目（供透明代理精准还原非 JSON 响应）。
+func (v *VCRStore) RecordFull(key string, ex v1.HTTPExchange, headers http.Header, body []byte) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	v.records[key] = cloneHTTPExchange(ex)
+	var hdrCopy http.Header
+	if headers != nil {
+		hdrCopy = headers.Clone()
+	}
+	var bodyCopy []byte
+	if len(body) > 0 {
+		bodyCopy = make([]byte, len(body))
+		copy(bodyCopy, body)
+	}
+	v.records[key] = vcrEntry{
+		exchange: cloneHTTPExchange(ex),
+		headers:  hdrCopy,
+		body:     bodyCopy,
+	}
 }
 
 func (v *VCRStore) Lookup(key string) (v1.HTTPExchange, bool) {
 	v.mu.RLock()
 	defer v.mu.RUnlock()
-	ex, ok := v.records[key]
+	ent, ok := v.records[key]
 	if !ok {
 		return v1.HTTPExchange{}, false
 	}
-	return cloneHTTPExchange(ex), true
+	return cloneHTTPExchange(ent.exchange), true
+}
+
+func (v *VCRStore) lookupFull(key string) (vcrEntry, bool) {
+	v.mu.RLock()
+	defer v.mu.RUnlock()
+	ent, ok := v.records[key]
+	if !ok {
+		return vcrEntry{}, false
+	}
+	cp := vcrEntry{
+		exchange: cloneHTTPExchange(ent.exchange),
+	}
+	if ent.headers != nil {
+		cp.headers = ent.headers.Clone()
+	}
+	if len(ent.body) > 0 {
+		cp.body = make([]byte, len(ent.body))
+		copy(cp.body, ent.body)
+	}
+	return cp, true
 }
 
 func cloneHTTPExchange(ex v1.HTTPExchange) v1.HTTPExchange {
@@ -67,7 +114,7 @@ func ValidateEgressURL(rawURL string, allowlist []string) error {
 		return fmt.Errorf("egress denied: empty allowlist blocks %q", rawURL)
 	}
 	u, err := url.Parse(rawURL)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil {
 		return fmt.Errorf("egress denied: invalid url %q", rawURL)
 	}
 	for _, pattern := range allowlist {
@@ -84,8 +131,8 @@ func ValidateEgressURL(rawURL string, allowlist []string) error {
 
 // ValidateConnectAuthority 针对 HTTPS CONNECT 隧道校验目标 host:port：
 // 1. 拒绝纯 http:// 规则放行 CONNECT；
-// 2. 提取协议后的 authority 正则段并全锚定匹配；
-// 3. 若规则未显式声明端口，仅放行 443 端口，防止借 CONNECT 隧道穿透 SSH/内网任意端口。
+// 2. 结合括号深度与字符类状态安全提取协议后的 authority 正则段；
+// 3. 端口 443 默认允许匹配主机或 host:443；非 443 端口仅当规则显式约束端口且拒绝哨兵端口与裸主机时才放行。
 func ValidateConnectAuthority(hostPort string, allowlist []string) error {
 	if len(allowlist) == 0 {
 		return fmt.Errorf("egress denied: empty allowlist blocks CONNECT %q", hostPort)
@@ -94,6 +141,12 @@ func ValidateConnectAuthority(hostPort string, allowlist []string) error {
 	if err != nil {
 		return fmt.Errorf("egress denied: invalid CONNECT authority %q: %w", hostPort, err)
 	}
+
+	hostToken := host
+	if strings.Contains(host, ":") {
+		hostToken = "[" + host + "]"
+	}
+	hostWithPort := net.JoinHostPort(host, port)
 
 	for _, pattern := range allowlist {
 		if _, err := regexp.Compile(pattern); err != nil {
@@ -107,21 +160,21 @@ func ValidateConnectAuthority(hostPort string, allowlist []string) error {
 		if err != nil {
 			continue
 		}
-		if strings.Contains(authPat, ":") {
-			if authRe.MatchString(net.JoinHostPort(host, port)) {
-				return nil
-			}
-			// 兼容可选端口写法，如 api\.sec\.gov(?::443)?
-			if port == "443" && authRe.MatchString(host) {
+		if port == "443" {
+			if authRe.MatchString(hostToken) || authRe.MatchString(hostWithPort) {
 				return nil
 			}
 			continue
 		}
-		if port == "443" && authRe.MatchString(host) {
+		// 非 443 端口防绕过：规则必须显式匹配目标 host:port，且不得靠 .* / [^/]+ 等通配匹配哨兵端口或裸主机
+		if authRe.MatchString(hostWithPort) &&
+			!authRe.MatchString(hostToken) &&
+			!authRe.MatchString(net.JoinHostPort(host, "65534")) &&
+			!authRe.MatchString(net.JoinHostPort(host, "1")) {
 			return nil
 		}
 	}
-	return fmt.Errorf("egress denied: CONNECT authority %q does not match any https security_manifest allowlist rule", net.JoinHostPort(host, port))
+	return fmt.Errorf("egress denied: CONNECT authority %q does not match any https security_manifest allowlist rule", hostWithPort)
 }
 
 func splitHostPortDefault443(hostPort string) (string, string, error) {
@@ -163,9 +216,12 @@ func extractHTTPSAuthorityPattern(pattern string) (string, bool) {
 		return "", false
 	}
 
-	// 找到第一个未转义的路径斜杠 '/' 或结尾 '$'
+	// 追踪转义、字符类 [...] 与括号深度 (...)，避免被 [^/] 或 (?:/v1/.*)? 等正则截断破坏。
 	escaped := false
+	inClass := false
+	parenDepth := 0
 	cut := len(rest)
+
 	for i := 0; i < len(rest); i++ {
 		ch := rest[i]
 		if escaped {
@@ -176,11 +232,35 @@ func extractHTTPSAuthorityPattern(pattern string) (string, bool) {
 			escaped = true
 			continue
 		}
-		if ch == '/' || ch == '$' {
-			cut = i
-			break
+		if inClass {
+			if ch == ']' {
+				inClass = false
+			}
+			continue
+		}
+		switch ch {
+		case '[':
+			inClass = true
+		case '(':
+			parenDepth++
+		case ')':
+			if parenDepth > 0 {
+				parenDepth--
+			}
+		case '|':
+			if parenDepth == 0 {
+				// 拒绝未括起的顶层多分支（如 https://a.com|http://evil.com/）
+				return "", false
+			}
+		case '/', '$', '#':
+			if parenDepth == 0 {
+				cut = i
+				goto done
+			}
 		}
 	}
+
+done:
 	authPat := rest[:cut]
 	if authPat == "" {
 		return "", false
@@ -316,12 +396,14 @@ type TransparentProxy struct {
 	mu             sync.RWMutex
 	vcr            *VCRStore
 	sessions       map[string]*proxySession
+	activeConns    map[net.Conn]struct{}
 	dialContext    func(ctx context.Context, network, addr string) (net.Conn, error)
 	maxBodyCapture int
 	httpClient     *http.Client
 	server         *http.Server
-	listener       net.Listener
 	addr           string
+	serveDone      chan struct{}
+	tunnelWG       sync.WaitGroup
 }
 
 // NewTransparentProxy 创建透明出向代理实例。
@@ -333,6 +415,7 @@ func NewTransparentProxy(vcr *VCRStore, opts ...ProxyOption) *TransparentProxy {
 	p := &TransparentProxy{
 		vcr:            vcr,
 		sessions:       make(map[string]*proxySession),
+		activeConns:    make(map[net.Conn]struct{}),
 		dialContext:    dialer.DialContext,
 		maxBodyCapture: defaultMaxBodyCapture,
 	}
@@ -376,39 +459,107 @@ func (p *TransparentProxy) Serve(ln net.Listener) error {
 		Handler:           p,
 		ReadHeaderTimeout: 10 * time.Second,
 	}
+	done := make(chan struct{})
 	p.server = srv
-	p.listener = ln
-	p.addr = ln.Addr().String()
+	p.addr = normalizeConnectAddr(ln.Addr().String())
+	p.serveDone = done
 	p.mu.Unlock()
 
 	go func() {
+		defer close(done)
 		_ = srv.Serve(ln)
 	}()
 	return nil
 }
 
-// Addr 返回当前监听地址。
+func normalizeConnectAddr(addr string) string {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return addr
+	}
+	switch host {
+	case "", "0.0.0.0":
+		return net.JoinHostPort("127.0.0.1", port)
+	case "::", "[::]":
+		return net.JoinHostPort("::1", port)
+	default:
+		return addr
+	}
+}
+
+// Addr 返回可供本地客户端连接的规范化监听地址（未启动或已关闭时返回空串）。
 func (p *TransparentProxy) Addr() string {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 	return p.addr
 }
 
-// Close 优雅关闭代理服务与连接池。
+// Close 优雅关闭代理服务、活跃会话与已被 Hijack 的 CONNECT 隧道连接。
 func (p *TransparentProxy) Close(ctx context.Context) error {
 	p.mu.Lock()
 	srv := p.server
+	done := p.serveDone
 	p.server = nil
-	p.listener = nil
+	p.addr = ""
+	p.serveDone = nil
+	clear(p.sessions)
+
+	conns := make([]net.Conn, 0, len(p.activeConns))
+	for c := range p.activeConns {
+		conns = append(conns, c)
+	}
 	p.mu.Unlock()
+
+	for _, c := range conns {
+		_ = c.Close()
+	}
 
 	if tr, ok := p.httpClient.Transport.(*http.Transport); ok {
 		tr.CloseIdleConnections()
 	}
+
+	var err error
 	if srv != nil {
-		return srv.Shutdown(ctx)
+		if err = srv.Shutdown(ctx); err != nil {
+			_ = srv.Close()
+		}
 	}
-	return nil
+
+	if done != nil {
+		select {
+		case <-done:
+		case <-ctx.Done():
+		}
+	}
+
+	wgDone := make(chan struct{})
+	go func() {
+		p.tunnelWG.Wait()
+		close(wgDone)
+	}()
+	select {
+	case <-wgDone:
+	case <-ctx.Done():
+	}
+	return err
+}
+
+func (p *TransparentProxy) trackConns(cs ...net.Conn) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.server == nil {
+		return false
+	}
+	for _, c := range cs {
+		p.activeConns[c] = struct{}{}
+	}
+	return true
+}
+
+func (p *TransparentProxy) untrackConn(c net.Conn) {
+	p.mu.Lock()
+	delete(p.activeConns, c)
+	p.mu.Unlock()
 }
 
 // StartSession 为单次执行分配加密随机代理凭证并返回带 Basic 认证信息的代理 URL。
@@ -422,6 +573,10 @@ func (p *TransparentProxy) StartSession(artifact v1.ToolArtifact, replayVCR bool
 		return "", "", err
 	}
 	p.mu.Lock()
+	if p.addr == "" || p.server == nil {
+		p.mu.Unlock()
+		return "", "", errors.New("transparent proxy not started")
+	}
 	p.sessions[token] = &proxySession{
 		id:        token,
 		artifact:  artifact,
@@ -497,22 +652,32 @@ func (p *TransparentProxy) handleHTTP(w http.ResponseWriter, r *http.Request, se
 
 	vcrKey := r.Method + " " + rawURL
 	if sess.replayVCR && sess.artifact.SideEffectLevel != v1.SideEffectReadOnly {
-		stub, ok := p.vcr.Lookup(vcrKey)
+		ent, ok := p.vcr.lookupFull(vcrKey)
 		if !ok {
 			msg := fmt.Sprintf("vcr stub required for %s tool on %s (side-effect protection)", sess.artifact.SideEffectLevel, vcrKey)
 			sess.recordBlock(msg)
 			http.Error(w, msg, http.StatusForbidden)
 			return
 		}
-		sess.addExchange(stub)
-		status := stub.ResponseStatus
+		sess.addExchange(ent.exchange)
+		status := ent.exchange.ResponseStatus
 		if status <= 0 {
 			status = http.StatusOK
 		}
-		w.Header().Set("Content-Type", "application/json")
+		if ent.headers != nil {
+			copyHeadersWithoutHopByHop(w.Header(), ent.headers)
+		} else if status != http.StatusNoContent && status != http.StatusNotModified {
+			w.Header().Set("Content-Type", "application/json")
+		}
 		w.Header().Set("X-EvoRegistry-VCR", "replayed")
 		w.WriteHeader(status)
-		_, _ = io.WriteString(w, stub.ResponseBodySample)
+		if status != http.StatusNoContent && status != http.StatusNotModified {
+			if len(ent.body) > 0 {
+				_, _ = w.Write(ent.body)
+			} else if ent.exchange.ResponseBodySample != "" {
+				_, _ = io.WriteString(w, ent.exchange.ResponseBodySample)
+			}
+		}
 		return
 	}
 
@@ -521,11 +686,21 @@ func (p *TransparentProxy) handleHTTP(w http.ResponseWriter, r *http.Request, se
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
+	if r.ContentLength >= 0 && r.Body != http.NoBody {
+		outReq.ContentLength = r.ContentLength
+	}
 	copyHeadersWithoutHopByHop(outReq.Header, r.Header)
 	reqHeaderSnap := flattenHeaders(outReq.Header)
 
 	resp, err := p.httpClient.Do(outReq)
 	if err != nil {
+		sess.addExchange(v1.HTTPExchange{
+			RequestMethod:      r.Method,
+			RequestURL:         rawURL,
+			RequestHeaders:     reqHeaderSnap,
+			ResponseStatus:     http.StatusBadGateway,
+			ResponseBodySample: err.Error(),
+		})
 		http.Error(w, "upstream egress failed: "+err.Error(), http.StatusBadGateway)
 		return
 	}
@@ -536,7 +711,16 @@ func (p *TransparentProxy) handleHTTP(w http.ResponseWriter, r *http.Request, se
 
 	var sampleBuf bytes.Buffer
 	capWriter := &cappedWriter{buf: &sampleBuf, limit: p.maxBodyCapture}
-	_, _ = io.Copy(io.MultiWriter(w, capWriter), resp.Body)
+	needFullVCR := !sess.replayVCR && sess.artifact.SideEffectLevel != v1.SideEffectReadOnly
+	var vcrBuf bytes.Buffer
+	var vcrCap *cappedWriter
+
+	writers := []io.Writer{w, capWriter}
+	if needFullVCR {
+		vcrCap = &cappedWriter{buf: &vcrBuf, limit: maxVCRBodyBytes}
+		writers = append(writers, vcrCap)
+	}
+	_, copyErr := io.Copy(io.MultiWriter(writers...), resp.Body)
 
 	ex := v1.HTTPExchange{
 		RequestMethod:      r.Method,
@@ -547,13 +731,17 @@ func (p *TransparentProxy) handleHTTP(w http.ResponseWriter, r *http.Request, se
 	}
 	sess.addExchange(ex)
 
-	// 非只读工具在生产或录制执行期自动录制 VCR 响应供后续沙盒无副作用回放
-	if !sess.replayVCR && sess.artifact.SideEffectLevel != v1.SideEffectReadOnly {
-		p.vcr.Record(vcrKey, ex)
+	// 仅在完整读取成功且未超截断上限时录制 VCR 响应，防止残缺/截断体污染回放桩
+	if needFullVCR && copyErr == nil && vcrCap != nil && !vcrCap.truncated {
+		p.vcr.RecordFull(vcrKey, ex, resp.Header, vcrBuf.Bytes())
 	}
 }
 
 func (p *TransparentProxy) handleConnect(w http.ResponseWriter, r *http.Request, sess *proxySession) {
+	if strings.HasPrefix(r.RequestURI, "/") {
+		http.Error(w, "invalid CONNECT target", http.StatusBadRequest)
+		return
+	}
 	if sess.replayVCR && sess.artifact.SideEffectLevel != v1.SideEffectReadOnly {
 		msg := fmt.Sprintf("vcr replay blocks CONNECT tunnel for %s tool on %s (side-effect protection)", sess.artifact.SideEffectLevel, r.Host)
 		sess.recordBlock(msg)
@@ -575,6 +763,12 @@ func (p *TransparentProxy) handleConnect(w http.ResponseWriter, r *http.Request,
 
 	upstreamConn, err := p.dialContext(r.Context(), "tcp", targetAddr)
 	if err != nil {
+		sess.addExchange(v1.HTTPExchange{
+			RequestMethod:      http.MethodConnect,
+			RequestURL:         "https://" + targetAddr,
+			ResponseStatus:     http.StatusBadGateway,
+			ResponseBodySample: err.Error(),
+		})
 		http.Error(w, "connect upstream failed: "+err.Error(), http.StatusBadGateway)
 		return
 	}
@@ -603,33 +797,53 @@ func (p *TransparentProxy) handleConnect(w http.ResponseWriter, r *http.Request,
 		ResponseStatus: http.StatusOK,
 	})
 
-	var wg sync.WaitGroup
-	wg.Add(2)
+	if !p.trackConns(clientConn, upstreamConn) {
+		_ = upstreamConn.Close()
+		_ = clientConn.Close()
+		return
+	}
+	p.tunnelWG.Add(1)
 
-	// 客户端 -> 上游（先排空 Hijack 前可能已经读入 bufio.Reader 的数据）
 	go func() {
-		defer wg.Done()
-		if bufRW != nil && bufRW.Reader.Buffered() > 0 {
-			buffered := make([]byte, bufRW.Reader.Buffered())
-			n, _ := io.ReadFull(bufRW.Reader, buffered)
-			if n > 0 {
-				_, _ = upstreamConn.Write(buffered[:n])
+		defer p.tunnelWG.Done()
+		defer p.untrackConn(clientConn)
+		defer p.untrackConn(upstreamConn)
+		defer upstreamConn.Close()
+		defer clientConn.Close()
+
+		var wg sync.WaitGroup
+		wg.Add(2)
+
+		// 客户端 -> 上游（先排空 Hijack 前可能已缓冲的字节）
+		go func() {
+			defer wg.Done()
+			if bufRW != nil && bufRW.Reader.Buffered() > 0 {
+				buffered := make([]byte, bufRW.Reader.Buffered())
+				n, readErr := io.ReadFull(bufRW.Reader, buffered)
+				if n > 0 {
+					if _, writeErr := upstreamConn.Write(buffered[:n]); writeErr != nil {
+						closeWrite(upstreamConn)
+						return
+					}
+				}
+				if readErr != nil {
+					closeWrite(upstreamConn)
+					return
+				}
 			}
-		}
-		_, _ = io.Copy(upstreamConn, clientConn)
-		closeWrite(upstreamConn)
-	}()
+			_, _ = io.Copy(upstreamConn, clientConn)
+			closeWrite(upstreamConn)
+		}()
 
-	// 上游 -> 客户端
-	go func() {
-		defer wg.Done()
-		_, _ = io.Copy(clientConn, upstreamConn)
-		closeWrite(clientConn)
-	}()
+		// 上游 -> 客户端
+		go func() {
+			defer wg.Done()
+			_, _ = io.Copy(clientConn, upstreamConn)
+			closeWrite(clientConn)
+		}()
 
-	wg.Wait()
-	_ = upstreamConn.Close()
-	_ = clientConn.Close()
+		wg.Wait()
+	}()
 }
 
 func closeWrite(c net.Conn) {
@@ -684,18 +898,25 @@ func flattenHeaders(h http.Header) map[string]string {
 }
 
 type cappedWriter struct {
-	buf   *bytes.Buffer
-	limit int
+	buf       *bytes.Buffer
+	limit     int
+	truncated bool
 }
 
 func (c *cappedWriter) Write(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
 	if c.limit > c.buf.Len() {
 		remain := c.limit - c.buf.Len()
 		if len(p) <= remain {
 			c.buf.Write(p)
 		} else {
 			c.buf.Write(p[:remain])
+			c.truncated = true
 		}
+	} else {
+		c.truncated = true
 	}
 	return len(p), nil
 }

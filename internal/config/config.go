@@ -8,6 +8,7 @@ type Config struct {
 	ListenAddr    string
 	WALPath       string
 	EnableConsole bool
+	ExecutorMode  string // "mock" | "subprocess"
 	Telemetry     telemetry.Config
 }
 
@@ -18,6 +19,7 @@ func DefaultDevConfig() Config {
 		ListenAddr:    "127.0.0.1:8080",
 		WALPath:       "",
 		EnableConsole: true,
+		ExecutorMode:  "mock",
 		Telemetry:     telemetry.DefaultConfig(),
 	}
 }

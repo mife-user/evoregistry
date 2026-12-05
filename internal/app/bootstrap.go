@@ -28,19 +28,21 @@ const Version = "0.1.0-mvp (arch-v4.0)"
 
 // Application 聚合四平面六组件，支撑 --dev 单进程 All-in-One 模式与全链路端到端验证。
 type Application struct {
-	Config    config.Config
-	Store     store.Store
-	Bus       events.EventBus
-	Ledger    *ledger.Service
-	Router    *alias.Router
-	Runner    *runtime.LocalRunner
-	Gateway   *gateway.SecurityGateway
-	Sandbox   *sandbox.Runner
-	Telemetry *telemetry.Collector
-	Provider  *darwin.DeterministicRepairProvider
-	Darwin    *darwin.Worker
-	Policy    *policy.Engine
-	MCP       *mcp.Server
+	Config     config.Config
+	Store      store.Store
+	Bus        events.EventBus
+	Ledger     *ledger.Service
+	Router     *alias.Router
+	Runner     *runtime.LocalRunner
+	Subprocess *runtime.SubprocessExecutor
+	Executor   runtime.ToolExecutor
+	Gateway    *gateway.SecurityGateway
+	Sandbox    *sandbox.Runner
+	Telemetry  *telemetry.Collector
+	Provider   *darwin.DeterministicRepairProvider
+	Darwin     *darwin.Worker
+	Policy     *policy.Engine
+	MCP        *mcp.Server
 }
 
 // NewAllInOne 组装完整的本地多组件闭环实例，并预置一条示例财务查询工具基线。
@@ -52,9 +54,20 @@ func NewAllInOne(cfg config.Config) (*Application, error) {
 	bus := events.NewMemoryBus(200)
 	led := ledger.NewService(st, bus)
 	rt := alias.NewRouter(st, bus)
-	exec := runtime.NewLocalRunner()
+	mockRunner := runtime.NewLocalRunner()
+	subExec := runtime.NewSubprocessExecutor(runtime.SubprocessConfig{})
+
+	var prodExec runtime.ToolExecutor = mockRunner
+	var sbExec runtime.ToolExecutor = mockRunner
+	driverName := "tier0-local-mock"
+	if cfg.ExecutorMode == "subprocess" {
+		prodExec = subExec
+		sbExec = subExec.WithReplayVCR(true)
+		driverName = "tier0-local-subprocess"
+	}
+
 	gw := gateway.NewSecurityGateway(st, led)
-	sb := sandbox.NewRunner(sandbox.NewLocalDriver(exec), st, led, rt)
+	sb := sandbox.NewRunner(sandbox.NewLocalDriverWithName(sbExec, driverName), st, led, rt)
 	tel := telemetry.NewCollector(cfg.Telemetry, st, led, rt, bus)
 	prov := darwin.NewDeterministicRepairProvider()
 	dw := darwin.NewWorker(prov, st, led, rt, bus)
@@ -67,7 +80,7 @@ func NewAllInOne(cfg config.Config) (*Application, error) {
 			TimeoutMS:        3000,
 		},
 	})
-	mcpSrv := mcp.NewServer(st, rt, exec, tel)
+	mcpSrv := mcp.NewServer(st, rt, prodExec, tel)
 
 	// 挂载事件闭环订阅关系
 	gw.RegisterSubscriptions(bus)
@@ -76,19 +89,21 @@ func NewAllInOne(cfg config.Config) (*Application, error) {
 	pol.RegisterSubscriptions(bus)
 
 	app := &Application{
-		Config:    cfg,
-		Store:     st,
-		Bus:       bus,
-		Ledger:    led,
-		Router:    rt,
-		Runner:    exec,
-		Gateway:   gw,
-		Sandbox:   sb,
-		Telemetry: tel,
-		Provider:  prov,
-		Darwin:    dw,
-		Policy:    pol,
-		MCP:       mcpSrv,
+		Config:     cfg,
+		Store:      st,
+		Bus:        bus,
+		Ledger:     led,
+		Router:     rt,
+		Runner:     mockRunner,
+		Subprocess: subExec,
+		Executor:   prodExec,
+		Gateway:    gw,
+		Sandbox:    sb,
+		Telemetry:  tel,
+		Provider:   prov,
+		Darwin:     dw,
+		Policy:     pol,
+		MCP:        mcpSrv,
 	}
 
 	if err := app.seedDefaultDemoTool(); err != nil {

@@ -27,14 +27,28 @@ type SandboxDriver interface {
 
 // LocalDriver 基于受控本地执行器实现跨平台 Tier 0 回放驱动。
 type LocalDriver struct {
+	name     string
 	executor runtime.ToolExecutor
 }
 
 func NewLocalDriver(exec runtime.ToolExecutor) *LocalDriver {
-	return &LocalDriver{executor: exec}
+	return &LocalDriver{name: "tier0-local-subprocess", executor: exec}
 }
 
-func (d *LocalDriver) Name() string { return "tier0-local-subprocess" }
+// NewLocalDriverWithName 允许指定自定义 Tier 0 驱动名称（如 mock 与真实 subprocess 区分）。
+func NewLocalDriverWithName(exec runtime.ToolExecutor, name string) *LocalDriver {
+	if strings.TrimSpace(name) == "" {
+		name = "tier0-local-subprocess"
+	}
+	return &LocalDriver{name: name, executor: exec}
+}
+
+func (d *LocalDriver) Name() string {
+	if d.name != "" {
+		return d.name
+	}
+	return "tier0-local-subprocess"
+}
 
 func (d *LocalDriver) Replay(ctx context.Context, artifact v1.ToolArtifact, input map[string]any) runtime.ExecutionResult {
 	timeout := artifact.RuntimeFingerprint.TimeoutMS

@@ -45,6 +45,7 @@ func runServer(args []string) {
 	devMode := fs.Bool("dev", false, "启动模式 A：单进程 All-in-One 本地研发模式（内置控制台与全组件内存总线）")
 	addr := fs.String("addr", "127.0.0.1:8080", "HTTP 控制面与 MCP 监听地址")
 	walPath := fs.String("wal", "", "可选本地 JSONL WAL 持久化路径（留空则纯内存运行）")
+	executorMode := fs.String("executor", "mock", "工具执行驱动模式：mock（内置演示模拟）或 subprocess（真实 Python/Node 子进程）")
 	_ = fs.Parse(args)
 
 	cfg := config.DefaultDevConfig()
@@ -53,6 +54,9 @@ func runServer(args []string) {
 	}
 	cfg.ListenAddr = *addr
 	cfg.WALPath = *walPath
+	if *executorMode != "" {
+		cfg.ExecutorMode = *executorMode
+	}
 
 	application, err := app.NewAllInOne(cfg)
 	if err != nil {

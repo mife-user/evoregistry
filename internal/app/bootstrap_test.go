@@ -12,6 +12,8 @@ import (
 	"github.com/evoregistry/evoregistry/internal/config"
 	"github.com/evoregistry/evoregistry/internal/mcp"
 	"github.com/evoregistry/evoregistry/internal/model"
+	"github.com/evoregistry/evoregistry/internal/runtime"
+	v1 "github.com/evoregistry/evoregistry/pkg/api/v1"
 	"github.com/evoregistry/evoregistry/pkg/cloudevents"
 )
 
@@ -200,5 +202,97 @@ func TestHTTPConsoleAndMCPEndpoints(t *testing.T) {
 	raw, _ := json.Marshal(rpc.Result)
 	if !strings.Contains(string(raw), "tool:search_financial_report@stable") {
 		t.Fatalf("expected default alias in tools/list, got %s", string(raw))
+	}
+}
+
+// TestSubprocessModeMCPAndSandboxExecution 验证在真实 subprocess 执行模式下，
+// 提交真实 Python 工具通过 Gateway -> Sandbox(真实 python -I 回放) -> active -> MCP tools/call 全链路闭环。
+func TestSubprocessModeMCPAndSandboxExecution(t *testing.T) {
+	if _, err := runtime.FindPythonBinary(); err != nil {
+		t.Skipf("python not available: %v", err)
+	}
+	cfg := config.DefaultDevConfig()
+	cfg.ExecutorMode = "subprocess"
+	application, err := NewAllInOne(cfg)
+	if err != nil {
+		t.Fatalf("bootstrap subprocess mode failed: %v", err)
+	}
+	ctx := context.Background()
+
+	art := v1.ToolArtifact{
+		Name:            "tool:py_revenue_calc",
+		Description:     "真实 Python 子进程执行与沙盒回放测试工具",
+		CreatedBy:       "human:test",
+		ActorRole:       v1.ActorHuman,
+		SideEffectLevel: v1.SideEffectReadOnly,
+		RuntimeFingerprint: v1.RuntimeFingerprint{
+			BaseImage:     "python:3.11-slim",
+			LockfileType:  "Pipfile.lock",
+			LockfileHash:  "sha256:test",
+			TimeoutMS:     5000,
+			MemoryLimitMB: 128,
+		},
+		SecurityManifest: v1.SecurityManifest{
+			EgressAllowlist:   []string{`^https://api\.sec\.gov/.*`},
+			ForbiddenSyscalls: []string{"os.system", "eval"},
+		},
+		Contract: v1.ContractSpec{
+			InputSchema: map[string]any{
+				"type":     "object",
+				"required": []string{"ticker", "year"},
+			},
+			OutputSchema: map[string]any{
+				"type":     "object",
+				"required": []string{"revenue_usd", "source_url"},
+			},
+		},
+		Payload: v1.ToolPayload{
+			Entrypoint: "main:execute",
+			SourceCode: `def execute(params):
+    ticker = params.get("ticker", "NVDA")
+    year = int(params.get("year", 2025))
+    return {
+        "revenue_usd": year * 1000,
+        "source_url": "https://api.sec.gov/v1/company/" + ticker + "/financials",
+    }
+`,
+		},
+	}
+
+	rec, err := application.Ledger.SubmitArtifact(ctx, art, "")
+	if err != nil {
+		t.Fatalf("submit artifact failed: %v", err)
+	}
+	if rec.State != model.ArtifactActive {
+		atts := application.Ledger.ListAttestations(rec.Artifact.ContentHash)
+		t.Fatalf("expected artifact active after gateway+sandbox replay, got %s (attestations=%+v)", rec.State, atts)
+	}
+
+	aliasURI := "tool:py_revenue_calc@stable"
+	if _, err := application.Router.BindDirect(aliasURI, art.Name, rec.Artifact.ContentHash, art.SideEffectLevel); err != nil {
+		t.Fatalf("bind direct failed: %v", err)
+	}
+
+	params, _ := json.Marshal(map[string]any{
+		"name":      aliasURI,
+		"arguments": map[string]any{"ticker": "AAPL", "year": 2026},
+	})
+	resp := application.MCP.HandleRequest(ctx, mcp.RPCRequest{
+		JSONRPC: "2.0",
+		ID:      "sub-1",
+		Method:  "tools/call",
+		Params:  params,
+	})
+	if resp.Error != nil {
+		t.Fatalf("mcp tools/call error: %+v", resp.Error)
+	}
+	resMap := resp.Result.(map[string]any)
+	if isErr, _ := resMap["isError"].(bool); isErr {
+		t.Fatalf("expected mcp tool call success, got %+v", resMap)
+	}
+	content := resMap["content"].([]map[string]any)
+	text := content[0]["text"].(string)
+	if !strings.Contains(text, "2026000") || !strings.Contains(text, "AAPL") {
+		t.Fatalf("unexpected mcp output text: %s", text)
 	}
 }

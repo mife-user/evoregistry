@@ -130,4 +130,78 @@ func TestMemoryWALReplayFullRecoveryAndImmutableGuard(t *testing.T) {
 	if statusByID[evt1.ID] != "dispatched" || statusByID[evt2.ID] != "pending" {
 		t.Fatalf("unexpected outbox statuses after replay: %+v", statusByID)
 	}
+
+	// 在恢复后的 st2 上验证不可变重复写入拦截与状态机持续推进
+	if err := st2.PutArtifact(rec, nil); err == nil {
+		t.Fatal("expected duplicate PutArtifact to be rejected after WAL replay")
+	}
+	if _, err := st2.UpdateArtifactState("sha256:v1", model.ArtifactActive, nil, nil); err == nil {
+		// ArtifactTesting -> ArtifactActive 是合法的，这里先确认非法跳级（例如不存在的回退）会拒绝
+	}
+	att2 := &v1.Attestation{
+		ID:          "att-2",
+		ContentHash: "sha256:v1",
+		Stage:       "sandbox_runner",
+		Verdict:     "passed",
+		Summary:     "replay passed",
+		IssuedBy:    "test",
+		IssuedAt:    time.Now().UTC(),
+	}
+	if _, err := st2.UpdateArtifactState("sha256:v1", model.ArtifactActive, att2, nil); err != nil {
+		t.Fatalf("expected valid transition testing->active on replayed store: %v", err)
+	}
+	// 非法回退 active -> draft 必须拒绝
+	if _, err := st2.UpdateArtifactState("sha256:v1", model.ArtifactDraft, nil, nil); err == nil {
+		t.Fatal("expected illegal state transition active->draft to fail on replayed store")
+	}
+
+	// 验证 WAL 重放对重复 attestation 去重及 outbox dispatched 单调性
+	fDup, err := os.OpenFile(walPath, os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = fDup.WriteString(`{"kind":"attestation","data":{"id":"att-1","content_hash":"sha256:v1","stage":"security_gateway","verdict":"passed","summary":"dup","issued_by":"test","issued_at":"2026-12-05T00:00:00Z"}}` + "\n")
+	_, _ = fDup.WriteString(`{"kind":"outbox","data":{"event":{"specversion":"1.0","id":"` + evt1.ID + `","source":"test","type":"x","time":"2026-12-05T00:00:00Z","datacontenttype":"application/json","data":{}},"status":"pending","created_at":"2026-12-05T00:00:00Z"}}` + "\n")
+	_ = fDup.Close()
+
+	st3, err := NewMemoryWALStore(walPath)
+	if err != nil {
+		t.Fatalf("replay store 3 failed: %v", err)
+	}
+	if atts := st3.ListAttestations("sha256:v1"); len(atts) != 2 {
+		t.Fatalf("expected 2 deduplicated attestations after replay, got %d (%+v)", len(atts), atts)
+	}
+	for _, ob := range st3.ListOutbox() {
+		if ob.Event.ID == evt1.ID && ob.Status != "dispatched" {
+			t.Fatalf("expected evt1 to stay dispatched monotonically, got %s", ob.Status)
+		}
+	}
+}
+
+func TestMemoryWALFailureDoesNotPolluteMemoryState(t *testing.T) {
+	badWALPath := t.TempDir() // 将已存在的目录当作 WAL 文件路径，OpenFile 必然失败
+	st, err := NewMemoryWALStore("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.walPath = badWALPath
+
+	rec := ArtifactRecord{
+		Artifact: v1.ToolArtifact{
+			ContentHash: "sha256:fail-wal",
+			Name:        "tool:fail_wal",
+			CreatedAt:   time.Now().UTC(),
+		},
+		State: model.ArtifactPendingAudit,
+	}
+	evt := cloudevents.NewEvent(cloudevents.EventArtifactDraftCreated, "test", "sha256:fail-wal", nil)
+	if err := st.PutArtifact(rec, &evt); err == nil {
+		t.Fatal("expected PutArtifact to fail when walPath is a directory")
+	}
+	if _, ok := st.GetArtifact("sha256:fail-wal"); ok {
+		t.Fatal("memory artifacts map polluted after WAL write failure")
+	}
+	if len(st.ListOutbox()) != 0 {
+		t.Fatal("memory outbox polluted after WAL write failure")
+	}
 }

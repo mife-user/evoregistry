@@ -320,14 +320,18 @@ func TestNewAllInOneRejectsUnsupportedExecutorMode(t *testing.T) {
 }
 
 func TestConsoleEmbeddedScriptAndAllRESTEndpoints(t *testing.T) {
-	// 1. 提取内嵌控制台 <script> 校验 JS 语法零错误
+	// 1. 提取内嵌控制台首个 <script>...</script> 校验 JS 语法零错误
 	html := string(console.IndexHTML)
-	start := strings.Index(html, "<script>")
-	end := strings.LastIndex(html, "</script>")
-	if start < 0 || end <= start {
+	openTag := "<script>"
+	start := strings.Index(html, openTag)
+	endRel := -1
+	if start >= 0 {
+		endRel = strings.Index(html[start+len(openTag):], "</script>")
+	}
+	if start < 0 || endRel < 0 {
 		t.Fatal("missing <script> block in embedded console HTML")
 	}
-	scriptBody := html[start+len("<script>") : end]
+	scriptBody := html[start+len(openTag) : start+len(openTag)+endRel]
 	if nodeBin, err := runtime.FindNodeBinary(); err == nil {
 		jsPath := filepath.Join(t.TempDir(), "console_check.js")
 		if err := os.WriteFile(jsPath, []byte(scriptBody), 0o600); err != nil {
@@ -337,9 +341,11 @@ func TestConsoleEmbeddedScriptAndAllRESTEndpoints(t *testing.T) {
 		if out, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("console embedded JS syntax check failed: %v\n%s", err, string(out))
 		}
+	} else {
+		t.Logf("skipping node --check (node not found): %v", err)
 	}
 
-	// 2. 覆盖控制台依赖的全部控制面 REST API 与状态流转
+	// 2. 覆盖控制台依赖的全部控制面 REST API、结构化字段及错误边界
 	application, err := NewAllInOne(config.DefaultDevConfig())
 	if err != nil {
 		t.Fatal(err)
@@ -362,17 +368,29 @@ func TestConsoleEmbeddedScriptAndAllRESTEndpoints(t *testing.T) {
 		return rec
 	}
 
-	// GET /v1/tools & /v1/routes
-	rTools := doReq(http.MethodGet, "/v1/tools", "")
-	if rTools.Code != http.StatusOK || !strings.Contains(rTools.Body.String(), "search_financial_report") {
-		t.Fatalf("GET /v1/tools unexpected: %d %s", rTools.Code, rTools.Body.String())
+	// 404 & 400 边界校验
+	if r404 := doReq(http.MethodGet, "/v1/tools/sha256:notfound", ""); r404.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for unknown tool hash, got %d", r404.Code)
 	}
-	rRoutes := doReq(http.MethodGet, "/v1/routes", "")
-	if rRoutes.Code != http.StatusOK || !strings.Contains(rRoutes.Body.String(), "tool:search_financial_report@stable") {
-		t.Fatalf("GET /v1/routes unexpected: %d %s", rRoutes.Code, rRoutes.Body.String())
+	if r400 := doReq(http.MethodPost, "/v1/tools", "{bad-json"); r400.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid json, got %d", r400.Code)
 	}
 
-	// POST /v1/tools 提交新版本并通过 GET /v1/tools/{hash} 查询证明链
+	// GET /v1/tools & /v1/routes 记录基线 v1 哈希
+	rTools := doReq(http.MethodGet, "/v1/tools", "")
+	if rTools.Code != http.StatusOK {
+		t.Fatalf("GET /v1/tools failed: %d", rTools.Code)
+	}
+	var routesResp struct {
+		Routes []v1.AliasRoute `json:"routes"`
+	}
+	rRoutes := doReq(http.MethodGet, "/v1/routes", "")
+	if rRoutes.Code != http.StatusOK || json.Unmarshal(rRoutes.Body.Bytes(), &routesResp) != nil || len(routesResp.Routes) == 0 {
+		t.Fatalf("GET /v1/routes unexpected: %d %s", rRoutes.Code, rRoutes.Body.String())
+	}
+	seedV1Hash := routesResp.Routes[0].PrimaryHash
+
+	// POST /v1/tools 提交新版本并通过 GET /v1/tools/{hash} 校验完整证明链（gateway + sandbox = 2 条）
 	newArt := v1.ToolArtifact{
 		Name:            "tool:search_financial_report",
 		CreatedBy:       "human:rest-test",
@@ -411,29 +429,64 @@ func TestConsoleEmbeddedScriptAndAllRESTEndpoints(t *testing.T) {
 	}
 
 	rGetArt := doReq(http.MethodGet, "/v1/tools/"+created.Artifact.ContentHash, "")
-	if rGetArt.Code != http.StatusOK || !strings.Contains(rGetArt.Body.String(), "attestations") {
-		t.Fatalf("GET /v1/tools/{hash} failed: %d %s", rGetArt.Code, rGetArt.Body.String())
+	var artDetail struct {
+		Attestations []v1.Attestation `json:"attestations"`
+	}
+	if rGetArt.Code != http.StatusOK || json.Unmarshal(rGetArt.Body.Bytes(), &artDetail) != nil || len(artDetail.Attestations) != 2 {
+		t.Fatalf("GET /v1/tools/{hash} expected 2 attestations, got code=%d body=%s", rGetArt.Code, rGetArt.Body.String())
 	}
 
-	// POST /v1/routes/promote & POST /v1/routes/rollback
+	// POST /v1/routes/promote -> 验证晋升为新版本，再 POST /v1/routes/rollback -> 精确回退至 seedV1Hash 且 mode=direct
 	rPromote := doReq(http.MethodPost, "/v1/routes/promote", `{"alias_uri":"tool:search_financial_report@stable"}`)
-	if rPromote.Code != http.StatusOK || !strings.Contains(rPromote.Body.String(), created.Artifact.ContentHash) {
+	var promotedRoute v1.AliasRoute
+	if rPromote.Code != http.StatusOK || json.Unmarshal(rPromote.Body.Bytes(), &promotedRoute) != nil || promotedRoute.PrimaryHash != created.Artifact.ContentHash {
 		t.Fatalf("POST /v1/routes/promote failed: %d %s", rPromote.Code, rPromote.Body.String())
 	}
 	rRollback := doReq(http.MethodPost, "/v1/routes/rollback", `{"alias_uri":"tool:search_financial_report@stable","reason":"rest smoke"}`)
-	if rRollback.Code != http.StatusOK {
-		t.Fatalf("POST /v1/routes/rollback failed: %d %s", rRollback.Code, rRollback.Body.String())
+	var rolledRoute v1.AliasRoute
+	if rRollback.Code != http.StatusOK || json.Unmarshal(rRollback.Body.Bytes(), &rolledRoute) != nil || rolledRoute.PrimaryHash != seedV1Hash || rolledRoute.Mode != string(model.RouteModeDirect) {
+		t.Fatalf("POST /v1/routes/rollback failed: %d %s (want primary=%s)", rRollback.Code, rRollback.Body.String(), seedV1Hash)
 	}
 
-	// POST /v1/demo/trigger-evolution + GET /v1/incidents + GET /v1/events
+	// POST /v1/demo/trigger-evolution (heal) + GET /v1/incidents + GET /v1/events
 	rDemo := doReq(http.MethodPost, "/v1/demo/trigger-evolution", `{"mode":"heal"}`)
-	if rDemo.Code != http.StatusOK || !strings.Contains(rDemo.Body.String(), "evolution_runs") {
-		t.Fatalf("POST /v1/demo/trigger-evolution failed: %d %s", rDemo.Code, rDemo.Body.String())
+	var demoHeal struct {
+		Mode          string            `json:"mode"`
+		EvolutionRuns []v1.EvolutionRun `json:"evolution_runs"`
 	}
-	if rInc := doReq(http.MethodGet, "/v1/incidents", ""); rInc.Code != http.StatusOK || !strings.Contains(rInc.Body.String(), "snapshots") {
-		t.Fatalf("GET /v1/incidents failed: %d %s", rInc.Code, rInc.Body.String())
+	if rDemo.Code != http.StatusOK || json.Unmarshal(rDemo.Body.Bytes(), &demoHeal) != nil || len(demoHeal.EvolutionRuns) == 0 {
+		t.Fatalf("POST /v1/demo/trigger-evolution heal failed: %d %s", rDemo.Code, rDemo.Body.String())
 	}
-	if rEvt := doReq(http.MethodGet, "/v1/events", ""); rEvt.Code != http.StatusOK || !strings.Contains(rEvt.Body.String(), "io.evoregistry.") {
+	rInc := doReq(http.MethodGet, "/v1/incidents", "")
+	var incResp struct {
+		Snapshots     []v1.ForensicSnapshot `json:"snapshots"`
+		EvolutionRuns []v1.EvolutionRun     `json:"evolution_runs"`
+	}
+	if rInc.Code != http.StatusOK || json.Unmarshal(rInc.Body.Bytes(), &incResp) != nil || len(incResp.Snapshots) == 0 || incResp.Snapshots[0].InputPayload["api_key"] != "<REDACTED_SECRET>" {
+		t.Fatalf("GET /v1/incidents failed or unredacted: %d %s", rInc.Code, rInc.Body.String())
+	}
+	rEvt := doReq(http.MethodGet, "/v1/events", "")
+	var evtResp struct {
+		Events []cloudevents.Event `json:"events"`
+	}
+	if rEvt.Code != http.StatusOK || json.Unmarshal(rEvt.Body.Bytes(), &evtResp) != nil || len(evtResp.Events) == 0 {
 		t.Fatalf("GET /v1/events failed: %d %s", rEvt.Code, rEvt.Body.String())
+	}
+
+	// 在独立实例上验证 POST /v1/demo/trigger-evolution (quarantine) 分支
+	appQ, err := NewAllInOne(config.DefaultDevConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	recQ := httptest.NewRecorder()
+	reqQ := httptest.NewRequest(http.MethodPost, "/v1/demo/trigger-evolution", bytes.NewBufferString(`{"mode":"quarantine"}`))
+	reqQ.Header.Set("Content-Type", "application/json")
+	appQ.Handler().ServeHTTP(recQ, reqQ)
+	var demoQ struct {
+		Routes        []v1.AliasRoute   `json:"routes"`
+		EvolutionRuns []v1.EvolutionRun `json:"evolution_runs"`
+	}
+	if recQ.Code != http.StatusOK || json.Unmarshal(recQ.Body.Bytes(), &demoQ) != nil || len(demoQ.EvolutionRuns) != 1 || demoQ.EvolutionRuns[0].State != string(model.RunQuarantined) {
+		t.Fatalf("POST /v1/demo/trigger-evolution quarantine failed: %d %s", recQ.Code, recQ.Body.String())
 	}
 }

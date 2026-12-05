@@ -134,4 +134,4 @@ flowchart LR
 | `2026-12-05` | `P1-09` | 实现跨平台 Python/Node.js 受限子进程执行器（含 `-I -X utf8` 隔离、`.mjs` ESM、最小白名单 env、强超时与 `EgressHook` 衔接）并通过独立子 agent 审查与修复 | `✅ 已完成` |
 | `2026-12-05` | `P1-10` | 升级 [proxy.go](file:///D:/vscode/AI/Evoregistry/internal/egress/proxy.go) 为独立监听 HTTP/HTTPS CONNECT 透明出向代理（Per-Session 鉴权、VCR 完整头体回放、CONNECT 哨兵防绕过、隧道回收）并通过子 agent 审查与修复 | `✅ 已完成` |
 | `2026-12-05` | `P1-11` | 交付 OpenAI/Anthropic HTTP `LLMProvider`（纵深脱敏、重试、Worker 失败推进熔断）与隔离态 `python -I -X utf8` 两遍 AST 安全扫描（拦截后置/别名/反射/`__dict__` 绕过）并通过子 agent 审查与修复 | `✅ 已完成` |
-| `2026-12-05` | `P1-12` | 补齐 Outbox WAL 重放与单测、Router SLO 压测（并发 Resolve `31.07 ns/op` / `P99 < 1ms`、回滚 max `598.5µs`、千条路由 `0.45 MB`）、控制台 JS 与全 REST API/二进制冒烟，Phase 1 100% 收口 | `✅ 已完成` |
+| `2026-12-05` | `P1-12` | 补齐原子 WAL/Outbox 批量持久化与重放单测、Router SLO 压测（非 `-race` 并发 `Resolve` `34.21 ns/op` / 均摊 `P99=1.586µs`、千条路由回滚 max `571µs`、KeepAlive `HeapAlloc=0.97 MB`；`-race` 均摊 `P99=7.988µs`、回滚 `3.0761ms`、`HeapAlloc=0.98 MB`）、控制台 JS 与全 REST API/二进制冒烟，并通过独立子 agent 审查与修复，Phase 1 100% 收口 | `✅ 已完成` |

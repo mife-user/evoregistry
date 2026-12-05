@@ -2,6 +2,7 @@ package store
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -22,6 +23,7 @@ type walEntry struct {
 }
 
 // MemoryWALStore 提供并发安全的纯内存索引，并可选通过追加式 JSONL WAL 持久化至本地磁盘。
+// 所有写操作严格遵循“先批量序列化并写入 WAL，成功后才提交内存索引”的事务一致性契约。
 type MemoryWALStore struct {
 	mu           sync.RWMutex
 	walPath      string
@@ -55,25 +57,43 @@ func NewMemoryWALStore(walPath string) (*MemoryWALStore, error) {
 	return s, nil
 }
 
+type walRecord struct {
+	kind    string
+	payload any
+}
+
 func (s *MemoryWALStore) appendWAL(kind string, payload any) error {
-	if s.walPath == "" {
+	return s.appendWALBatch(walRecord{kind: kind, payload: payload})
+}
+
+// appendWALBatch 将同一事务内的多条 WAL 记录拼接为单一 buffer 原子写入，防止部分落盘导致分裂状态。
+func (s *MemoryWALStore) appendWALBatch(records ...walRecord) error {
+	if s.walPath == "" || len(records) == 0 {
 		return nil
 	}
-	raw, err := json.Marshal(payload)
-	if err != nil {
-		return err
-	}
-	line, err := json.Marshal(walEntry{Kind: kind, Data: raw})
-	if err != nil {
-		return err
+	var buf bytes.Buffer
+	for _, r := range records {
+		raw, err := json.Marshal(r.payload)
+		if err != nil {
+			return err
+		}
+		line, err := json.Marshal(walEntry{Kind: r.kind, Data: raw})
+		if err != nil {
+			return err
+		}
+		buf.Write(line)
+		buf.WriteByte('\n')
 	}
 	f, err := os.OpenFile(s.walPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
 	if err != nil {
 		return err
 	}
-	defer f.Close()
-	_, err = f.Write(append(line, '\n'))
-	return err
+	_, writeErr := f.Write(buf.Bytes())
+	closeErr := f.Close()
+	if writeErr != nil {
+		return writeErr
+	}
+	return closeErr
 }
 
 func (s *MemoryWALStore) replayWAL() error {
@@ -86,6 +106,7 @@ func (s *MemoryWALStore) replayWAL() error {
 	}
 	defer f.Close()
 
+	seenAttestations := make(map[string]bool)
 	scanner := bufio.NewScanner(f)
 	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
 	for scanner.Scan() {
@@ -102,6 +123,12 @@ func (s *MemoryWALStore) replayWAL() error {
 		case "attestation":
 			var att v1.Attestation
 			if json.Unmarshal(e.Data, &att) == nil {
+				if att.ID != "" {
+					if seenAttestations[att.ID] {
+						continue
+					}
+					seenAttestations[att.ID] = true
+				}
 				s.attestations[att.ContentHash] = append(s.attestations[att.ContentHash], att)
 			}
 		case "route":
@@ -122,6 +149,10 @@ func (s *MemoryWALStore) replayWAL() error {
 		case "outbox":
 			var ob OutboxRecord
 			if json.Unmarshal(e.Data, &ob) == nil && ob.Event.ID != "" {
+				// 保持单调性：已派发记录不被较旧的 pending 覆盖
+				if existing, ok := s.outbox[ob.Event.ID]; ok && existing.Status == "dispatched" && ob.Status != "dispatched" {
+					continue
+				}
 				s.outbox[ob.Event.ID] = ob
 			}
 		}
@@ -135,20 +166,29 @@ func (s *MemoryWALStore) PutArtifact(rec ArtifactRecord, outbox *cloudevents.Eve
 	if _, exists := s.artifacts[rec.Artifact.ContentHash]; exists {
 		return fmt.Errorf("artifact %s already exists (immutable ledger)", rec.Artifact.ContentHash)
 	}
-	rec.UpdatedAt = time.Now().UTC()
-	s.artifacts[rec.Artifact.ContentHash] = rec
+	now := time.Now().UTC()
+	rec.UpdatedAt = now
+
+	batch := []walRecord{{kind: "artifact", payload: rec}}
+	var ob *OutboxRecord
 	if outbox != nil {
-		ob := OutboxRecord{
+		recOb := OutboxRecord{
 			Event:     *outbox,
 			Status:    "pending",
-			CreatedAt: time.Now().UTC(),
+			CreatedAt: now,
 		}
-		s.outbox[outbox.ID] = ob
-		if err := s.appendWAL("outbox", ob); err != nil {
-			return err
-		}
+		ob = &recOb
+		batch = append(batch, walRecord{kind: "outbox", payload: recOb})
 	}
-	return s.appendWAL("artifact", rec)
+
+	if err := s.appendWALBatch(batch...); err != nil {
+		return err
+	}
+	s.artifacts[rec.Artifact.ContentHash] = rec
+	if ob != nil {
+		s.outbox[outbox.ID] = *ob
+	}
+	return nil
 }
 
 func (s *MemoryWALStore) GetArtifact(contentHash string) (ArtifactRecord, bool) {
@@ -181,25 +221,36 @@ func (s *MemoryWALStore) UpdateArtifactState(contentHash string, to model.Artifa
 	if err := model.ValidateArtifactTransition(rec.State, to); err != nil {
 		return ArtifactRecord{}, err
 	}
+	now := time.Now().UTC()
 	rec.State = to
-	rec.UpdatedAt = time.Now().UTC()
+	rec.UpdatedAt = now
+
+	batch := []walRecord{{kind: "artifact", payload: rec}}
+	if att != nil {
+		batch = append(batch, walRecord{kind: "attestation", payload: *att})
+	}
+	var ob *OutboxRecord
+	if outbox != nil {
+		recOb := OutboxRecord{
+			Event:     *outbox,
+			Status:    "pending",
+			CreatedAt: now,
+		}
+		ob = &recOb
+		batch = append(batch, walRecord{kind: "outbox", payload: recOb})
+	}
+
+	if err := s.appendWALBatch(batch...); err != nil {
+		return ArtifactRecord{}, err
+	}
 	s.artifacts[contentHash] = rec
 	if att != nil {
 		s.attestations[contentHash] = append(s.attestations[contentHash], *att)
-		_ = s.appendWAL("attestation", *att)
 	}
-	if outbox != nil {
-		ob := OutboxRecord{
-			Event:     *outbox,
-			Status:    "pending",
-			CreatedAt: time.Now().UTC(),
-		}
-		s.outbox[outbox.ID] = ob
-		if err := s.appendWAL("outbox", ob); err != nil {
-			return rec, err
-		}
+	if ob != nil {
+		s.outbox[outbox.ID] = *ob
 	}
-	return rec, s.appendWAL("artifact", rec)
+	return rec, nil
 }
 
 func (s *MemoryWALStore) ListAttestations(contentHash string) []v1.Attestation {
@@ -215,8 +266,11 @@ func (s *MemoryWALStore) PutRoute(route v1.AliasRoute) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	route.UpdatedAt = time.Now().UTC()
+	if err := s.appendWAL("route", route); err != nil {
+		return err
+	}
 	s.routes[route.AliasURI] = route
-	return s.appendWAL("route", route)
+	return nil
 }
 
 func (s *MemoryWALStore) GetRoute(aliasURI string) (v1.AliasRoute, bool) {
@@ -242,8 +296,11 @@ func (s *MemoryWALStore) ListRoutes() []v1.AliasRoute {
 func (s *MemoryWALStore) PutSnapshot(snap v1.ForensicSnapshot) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.appendWAL("snapshot", snap); err != nil {
+		return err
+	}
 	s.snapshots[snap.IncidentID] = snap
-	return s.appendWAL("snapshot", snap)
+	return nil
 }
 
 func (s *MemoryWALStore) GetSnapshot(incidentID string) (v1.ForensicSnapshot, bool) {
@@ -286,8 +343,11 @@ func (s *MemoryWALStore) PutEvolutionRun(run v1.EvolutionRun) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	run.UpdatedAt = time.Now().UTC()
+	if err := s.appendWAL("run", run); err != nil {
+		return err
+	}
 	s.runs[run.RunID] = run
-	return s.appendWAL("run", run)
+	return nil
 }
 
 func (s *MemoryWALStore) GetEvolutionRun(runID string) (v1.EvolutionRun, bool) {
@@ -336,6 +396,9 @@ func (s *MemoryWALStore) MarkOutboxDispatched(eventID string) error {
 	now := time.Now().UTC()
 	rec.Status = "dispatched"
 	rec.DispatchedAt = &now
+	if err := s.appendWAL("outbox", rec); err != nil {
+		return err
+	}
 	s.outbox[eventID] = rec
-	return s.appendWAL("outbox", rec)
+	return nil
 }

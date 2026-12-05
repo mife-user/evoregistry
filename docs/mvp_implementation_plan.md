@@ -40,7 +40,7 @@ MVP 版本聚焦于端到端证明 **“双层寻址 + 零信任双锁 + 真实�
 | M1-01 | `pkg/api/v1`, `internal/hash` | 固化核心契约 DTO 与递归排序 Canonical JSON SHA-256 哈希算法 | 单元测试验证键序无关性与任意字符变更敏感性 100% 通过 | `✅ 已完成 (2026-12-05)` |
 | M1-02 | `internal/model` | 实现三维状态机（`ArtifactState`、`EvolutionRunState`、`RouteMode`）与合法状态跃迁校验器 | 非法跳级状态流转全部拦截，单测覆盖率 `>= 90%` | `✅ 已完成 (2026-12-05)` |
 | M1-03 | `internal/store`, `internal/events` | 实现 `Store` 存储抽象、`MemoryWALStore`（支持 JSONL 持久化重放）与 `Transactional Outbox`、进程内 `MemoryBus` | 重启进程后可从 WAL 完整恢复账本与路由表 | `✅ WAL/Outbox重放已完成 (2026-12-05) / ⏳ SQLite 见 P2-01` |
-| M1-04 | `internal/alias` | 实现基于 `atomic.Pointer` 的零锁路由表，支持 `direct` / `shadow_mirror` / `canary_split` / `probation` 与 `< 1ms` 原子回滚 | 基准测试单次 `Resolve` 耗时 `< 50μs`，并发压测无竞态 | `✅ 已完成 (2026-12-05, 31.07ns/op)` |
+| M1-04 | `internal/alias` | 实现基于 `atomic.Pointer` 的零锁路由表，支持 `direct` / `shadow_mirror` / `canary_split` / `probation` 与 `< 1ms` 原子回滚 | 基准测试单次 `Resolve` 耗时 `< 50μs`，并发压测无竞态 | `✅ 已完成 (2026-12-05, 34.21ns/op)` |
 | M1-05 | `internal/mcp`, `internal/runtime` | 实现原生 MCP Server（`Stdio` + `POST /mcp`）及本地 `LocalRunner` + `Skill` DAG 环检测校验器 | 支持 `initialize` / `tools/list` / `tools/call`，无缝接入主流 MCP Client | `✅ 真实 Python/Node 子进程执行已完成 (2026-12-05)` |
 
 ### 里程碑 M2（Week 3 - Week 4）：双锁安检门、受控出向代理与真实回放沙盒
@@ -212,9 +212,9 @@ CREATE INDEX idx_outbox_pending ON outbox_events(status, created_at);
 ### 6.2 MVP 发布验收门槛 (Definition of Done)
 - [x] `go vet ./...` 零错误零警告；（`✅ 已于 2026-12-05 验证通过`）
 - [x] `go test -race -count=1 ./...` 所有单测与全链路闭环测试 100% 通过；（`✅ 已于 2026-12-05 验证全包 PASS`）
-- [x] 单一二进制 `evoregistry` 成功编译，支持 `server --dev`、`mcp-stdio` 及拆分模式子命令；（`✅ 已于 2026-12-05 验证编译与 mcp-stdio 冒烟`）
-- [x] 路由解析本地压测 `P99 < 1ms`，熔断回滚延迟 `< 50ms`，空闲常驻内存 `< 64MB`；（`✅ 实测 Resolve 并发 31.07ns/op / P99 < 1ms，InstantRollback max 598.5µs，1k路由 HeapAlloc 0.45MB`）
-- [x] 内嵌可视化控制台 JS 语法校验与全部控制面 REST API 冒烟通过。（`✅ node --check 与全 REST 接口自动化验证 PASS；宿主浏览器交互可本地执行 server --dev 体验`）
+- [x] 单一二进制 `evoregistry` 成功编译，支持 `server --dev`、`mcp-stdio` 及基础拆分模式 CLI 入口；（`✅ 已于 2026-12-05 验证编译与 mcp-stdio 冒烟；拆分模式子命令当前为 CLI 占位，服务间远程 RPC 通信见 Phase 3 P3-02`）
+- [x] 路由解析本地压测 `P99 < 1ms`，熔断回滚延迟 `< 50ms`，千条路由堆内存 `< 64MB`；（`✅ 非 -race 实测：并发 Resolve 34.21ns/op / 均摊 P99=1.586µs、1k路由回滚 max 571µs、KeepAlive HeapAlloc=0.97MB；-race 实测：均摊 P99=7.988µs、回滚 max 3.0761ms、HeapAlloc=0.98MB`）
+- [ ] 内嵌可视化控制台在离线 `file://` 与 `--dev` 本地 HTTP 模式下均无控制台报错。（`🚧 自动化已通过 node --check JS 语法与全部 REST API 冒烟；真实宿主机浏览器交互及 file:// 离线演示待本地启动 server --dev 人工验收`）
 
 ---
 

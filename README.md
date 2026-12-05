@@ -77,7 +77,7 @@ Evoregistry/
 
 ## 快速构建、测试与本地运行（零外部网络依赖）
 
-> 当前骨架 100% 基于 Go 标准库构建，无需下载任何第三方依赖包即可离线完成编译与全链路测试。
+> 当前 `v0.1.0-mvp` 版本 100% 基于 Go 标准库构建，无需下载任何第三方依赖包即可离线完成编译、全量竞态测试与本地体验。
 
 ```powershell
 # 1. 静态检查
@@ -92,7 +92,7 @@ go build -o bin/evoregistry.exe ./cmd/evoregistry
 # 4. 启动本地 --dev 一体化研发模式（默认演示模式）
 .\bin\evoregistry.exe server --dev --addr 127.0.0.1:8080
 
-# 5. 启动真实子进程 + 透明 Egress 代理 + 真实大模型自愈模式（可选）
+# 5. 启动真实子进程 + 透明 Egress 代理 + 真实大模型自愈模式（可选；需先在环境变量设置 OPENAI_API_KEY 或 ANTHROPIC_API_KEY）
 .\bin\evoregistry.exe server --dev --addr 127.0.0.1:8080 --executor subprocess --egress-addr 127.0.0.1:0 --llm-provider openai --llm-model gpt-4o-mini
 ```
 

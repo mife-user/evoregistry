@@ -1,0 +1,305 @@
+package alias
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/evoregistry/evoregistry/internal/events"
+	"github.com/evoregistry/evoregistry/internal/model"
+	"github.com/evoregistry/evoregistry/internal/store"
+	v1 "github.com/evoregistry/evoregistry/pkg/api/v1"
+	"github.com/evoregistry/evoregistry/pkg/cloudevents"
+)
+
+// RouteDecision 是读路径无锁解析后返回的执行决策。
+type RouteDecision struct {
+	AliasURI     string
+	TargetHash   string
+	MirrorHash   string // 仅在 shadow_mirror + read_only 模式下非空，用于后台异步镜像
+	FallbackHash string
+	Mode         model.RouteMode
+	IsCandidate  bool
+}
+
+// Router 基于 atomic.Pointer 维护不可变路由快照，读路径零锁满足 P99 < 1ms 目标。
+type Router struct {
+	mu       sync.Mutex // 仅写路径持有，读路径完全无锁
+	store    store.Store
+	bus      events.EventBus
+	snapshot atomic.Pointer[map[string]v1.AliasRoute]
+	counter  atomic.Uint64
+}
+
+func NewRouter(st store.Store, bus events.EventBus) *Router {
+	r := &Router{store: st, bus: bus}
+	initial := make(map[string]v1.AliasRoute)
+	for _, rt := range st.ListRoutes() {
+		initial[rt.AliasURI] = rt
+	}
+	r.snapshot.Store(&initial)
+	return r
+}
+
+func (r *Router) commitLocked(route v1.AliasRoute) error {
+	route.UpdatedAt = time.Now().UTC()
+	if err := r.store.PutRoute(route); err != nil {
+		return err
+	}
+	oldMap := *r.snapshot.Load()
+	newMap := make(map[string]v1.AliasRoute, len(oldMap)+1)
+	for k, v := range oldMap {
+		newMap[k] = v
+	}
+	newMap[route.AliasURI] = route
+	r.snapshot.Store(&newMap)
+	return nil
+}
+
+// BindDirect 直接绑定或初始化语义别名至 100% 主版本。
+func (r *Router) BindDirect(aliasURI, toolName, primaryHash string, sideEffect v1.SideEffectLevel) (v1.AliasRoute, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	route := v1.AliasRoute{
+		AliasURI:     aliasURI,
+		ToolName:     toolName,
+		PrimaryHash:  primaryHash,
+		Mode:         string(model.RouteModeDirect),
+		CanaryWeight: 0,
+		SideEffect:   sideEffect,
+	}
+	if err := r.commitLocked(route); err != nil {
+		return v1.AliasRoute{}, err
+	}
+	return route, nil
+}
+
+// Resolve 无锁解析语义别名，返回主目标与可选影子镜像目标。
+func (r *Router) Resolve(aliasURI string) (RouteDecision, error) {
+	bucket := r.counter.Add(1) % 100
+	return r.ResolveWithBucket(aliasURI, bucket)
+}
+
+// ResolveWithBucket 允许单测传入确定性分桶值 [0, 99] 验证分流权重。
+func (r *Router) ResolveWithBucket(aliasURI string, bucket uint64) (RouteDecision, error) {
+	m := *r.snapshot.Load()
+	rt, ok := m[aliasURI]
+	if !ok {
+		return RouteDecision{}, fmt.Errorf("alias %q not registered", aliasURI)
+	}
+	mode := model.RouteMode(rt.Mode)
+	switch mode {
+	case model.RouteModeQuarantinedOpen:
+		return RouteDecision{}, fmt.Errorf("alias %q is quarantined (circuit open, manual takeover required)", aliasURI)
+	case model.RouteModeProbation:
+		// 紧急自愈观察晋升态：主版本已坏死且无 fallback，候选版 100% 接管止血并受极敏熔断监控
+		target := rt.CandidateHash
+		if target == "" {
+			target = rt.PrimaryHash
+		}
+		return RouteDecision{
+			AliasURI:     rt.AliasURI,
+			TargetHash:   target,
+			FallbackHash: rt.FallbackHash,
+			Mode:         mode,
+			IsCandidate:  true,
+		}, nil
+	case model.RouteModeShadowMirror:
+		dec := RouteDecision{
+			AliasURI:     rt.AliasURI,
+			TargetHash:   rt.PrimaryHash,
+			FallbackHash: rt.FallbackHash,
+			Mode:         mode,
+		}
+		if rt.SideEffect == v1.SideEffectReadOnly && rt.CandidateHash != "" && int(bucket%100) < rt.CanaryWeight {
+			dec.MirrorHash = rt.CandidateHash
+		}
+		return dec, nil
+	case model.RouteModeCanarySplit:
+		if rt.CandidateHash != "" && int(bucket%100) < rt.CanaryWeight {
+			return RouteDecision{
+				AliasURI:     rt.AliasURI,
+				TargetHash:   rt.CandidateHash,
+				FallbackHash: rt.PrimaryHash,
+				Mode:         mode,
+				IsCandidate:  true,
+			}, nil
+		}
+		return RouteDecision{
+			AliasURI:     rt.AliasURI,
+			TargetHash:   rt.PrimaryHash,
+			FallbackHash: rt.FallbackHash,
+			Mode:         mode,
+		}, nil
+	default:
+		return RouteDecision{
+			AliasURI:     rt.AliasURI,
+			TargetHash:   rt.PrimaryHash,
+			FallbackHash: rt.FallbackHash,
+			Mode:         model.RouteModeDirect,
+		}, nil
+	}
+}
+
+// StartCandidateRollout 根据主版本健康状态与副作用等级智能选择灰度/观察晋升策略，彻底消除 v3.1 的 95%/5% 坏死死锁。
+func (r *Router) StartCandidateRollout(ctx context.Context, aliasURI, candidateHash string, primaryHealthy bool, weight int) (v1.AliasRoute, error) {
+	if weight <= 0 || weight > 100 {
+		weight = 5
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	m := *r.snapshot.Load()
+	rt, ok := m[aliasURI]
+	if !ok {
+		return v1.AliasRoute{}, fmt.Errorf("alias %q not found", aliasURI)
+	}
+
+	rt.CandidateHash = candidateHash
+	switch {
+	case primaryHealthy:
+		// 场景 A：主版本健康，只读工具使用零风险异步影子镜像，写工具使用金丝雀分流
+		if rt.SideEffect == v1.SideEffectReadOnly {
+			rt.Mode = string(model.RouteModeShadowMirror)
+		} else {
+			rt.Mode = string(model.RouteModeCanarySplit)
+		}
+		rt.CanaryWeight = weight
+	case rt.FallbackHash != "" && rt.FallbackHash != rt.PrimaryHash:
+		// 场景 B：主版本已降级，但存在健康历史 fallback -> 立即切回 fallback 保活，再对候选版执行 5% 灰度
+		rt.PrimaryHash = rt.FallbackHash
+		if rt.SideEffect == v1.SideEffectReadOnly {
+			rt.Mode = string(model.RouteModeShadowMirror)
+		} else {
+			rt.Mode = string(model.RouteModeCanarySplit)
+		}
+		rt.CanaryWeight = weight
+	default:
+		// 场景 C：主版本已坏死且无任何健康 fallback -> 直接进入 probation 观察晋升态立即止血
+		rt.Mode = string(model.RouteModeProbation)
+		rt.CanaryWeight = 100
+	}
+
+	if err := r.commitLocked(rt); err != nil {
+		return v1.AliasRoute{}, err
+	}
+	return rt, nil
+}
+
+// PromoteCandidate 将观察达标的候选哈希原子晋升为 100% PrimaryHash，旧版本记录为 FallbackHash。
+func (r *Router) PromoteCandidate(ctx context.Context, aliasURI string) (v1.AliasRoute, error) {
+	r.mu.Lock()
+	m := *r.snapshot.Load()
+	rt, ok := m[aliasURI]
+	if !ok {
+		r.mu.Unlock()
+		return v1.AliasRoute{}, fmt.Errorf("alias %q not found", aliasURI)
+	}
+	if rt.CandidateHash == "" {
+		r.mu.Unlock()
+		return v1.AliasRoute{}, errors.New("no candidate hash to promote")
+	}
+	oldPrimary := rt.PrimaryHash
+	rt.FallbackHash = oldPrimary
+	rt.PrimaryHash = rt.CandidateHash
+	rt.CandidateHash = ""
+	rt.Mode = string(model.RouteModeDirect)
+	rt.CanaryWeight = 0
+	err := r.commitLocked(rt)
+	r.mu.Unlock()
+	if err != nil {
+		return v1.AliasRoute{}, err
+	}
+
+	if r.bus != nil {
+		_ = r.bus.Publish(ctx, cloudevents.NewEvent(
+			cloudevents.EventRoutePromoted,
+			"evoregistry://core/router",
+			aliasURI,
+			map[string]any{
+				"alias_uri":        aliasURI,
+				"new_primary_hash": rt.PrimaryHash,
+				"fallback_hash":    rt.FallbackHash,
+				"mode":             rt.Mode,
+			},
+		))
+	}
+	return rt, nil
+}
+
+// InstantRollback 毫秒级熔断回滚：若有候选版正在灰度则清零回切主版；若处于无回退版秒崩则熔断打开转人工。
+func (r *Router) InstantRollback(ctx context.Context, aliasURI, reason string) (v1.AliasRoute, error) {
+	r.mu.Lock()
+	m := *r.snapshot.Load()
+	rt, ok := m[aliasURI]
+	if !ok {
+		r.mu.Unlock()
+		return v1.AliasRoute{}, fmt.Errorf("alias %q not found", aliasURI)
+	}
+
+	rolledBack := rt.CandidateHash
+	switch model.RouteMode(rt.Mode) {
+	case model.RouteModeShadowMirror, model.RouteModeCanarySplit:
+		rt.CandidateHash = ""
+		rt.CanaryWeight = 0
+		rt.Mode = string(model.RouteModeDirect)
+	case model.RouteModeProbation:
+		rt.CandidateHash = ""
+		rt.CanaryWeight = 0
+		if rt.FallbackHash != "" {
+			rt.PrimaryHash = rt.FallbackHash
+			rt.Mode = string(model.RouteModeDirect)
+		} else {
+			rt.Mode = string(model.RouteModeQuarantinedOpen)
+		}
+	default:
+		rolledBack = rt.PrimaryHash
+		if rt.FallbackHash != "" && rt.FallbackHash != rt.PrimaryHash {
+			rt.PrimaryHash = rt.FallbackHash
+			rt.Mode = string(model.RouteModeDirect)
+		} else {
+			rt.Mode = string(model.RouteModeQuarantinedOpen)
+		}
+	}
+
+	err := r.commitLocked(rt)
+	r.mu.Unlock()
+	if err != nil {
+		return v1.AliasRoute{}, err
+	}
+
+	if r.bus != nil {
+		_ = r.bus.Publish(ctx, cloudevents.NewEvent(
+			cloudevents.EventRouteRolledBack,
+			"evoregistry://core/router",
+			aliasURI,
+			map[string]any{
+				"alias_uri":        aliasURI,
+				"rolled_back_hash": rolledBack,
+				"restored_hash":    rt.PrimaryHash,
+				"mode":             rt.Mode,
+				"reason":           reason,
+			},
+		))
+	}
+	return rt, nil
+}
+
+// ListRoutes 返回当前路由快照列表。
+func (r *Router) ListRoutes() []v1.AliasRoute {
+	return r.store.ListRoutes()
+}
+
+// FindAliasByTool 查找指定工具对应的主稳定别名。
+func (r *Router) FindAliasByTool(toolName string) (v1.AliasRoute, bool) {
+	m := *r.snapshot.Load()
+	for _, rt := range m {
+		if rt.ToolName == toolName {
+			return rt, true
+		}
+	}
+	return v1.AliasRoute{}, false
+}

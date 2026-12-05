@@ -1,0 +1,137 @@
+package model
+
+import (
+	"errors"
+	"fmt"
+
+	"github.com/evoregistry/evoregistry/internal/hash"
+	v1 "github.com/evoregistry/evoregistry/pkg/api/v1"
+)
+
+// ArtifactState 单个内容寻址哈希制品的不可逆/受控生命周期状态机。
+type ArtifactState string
+
+const (
+	ArtifactDraft         ArtifactState = "draft"
+	ArtifactPendingAudit  ArtifactState = "pending_audit"
+	ArtifactAuditRejected ArtifactState = "audit_rejected"
+	ArtifactTesting       ArtifactState = "testing"
+	ArtifactTestFailed    ArtifactState = "test_failed"
+	ArtifactActive        ArtifactState = "active"
+	ArtifactDeprecated    ArtifactState = "deprecated"
+	ArtifactQuarantined   ArtifactState = "quarantined"
+)
+
+// EvolutionRunState 达尔文有界自愈工单状态机。
+type EvolutionRunState string
+
+const (
+	RunOpen        EvolutionRunState = "open"
+	RunMutating    EvolutionRunState = "mutating"
+	RunVerifying   EvolutionRunState = "verifying"
+	RunPromoted    EvolutionRunState = "promoted"
+	RunQuarantined EvolutionRunState = "quarantined"
+
+	MaxEvolutionAttempts = 3
+)
+
+// RouteMode 语义别名路由模式状态机。
+type RouteMode string
+
+const (
+	RouteModeDirect          RouteMode = "direct"
+	RouteModeShadowMirror    RouteMode = "shadow_mirror"
+	RouteModeCanarySplit     RouteMode = "canary_split"
+	RouteModeProbation       RouteMode = "probation"
+	RouteModeQuarantinedOpen RouteMode = "quarantined_open"
+)
+
+var allowedArtifactTransitions = map[ArtifactState]map[ArtifactState]bool{
+	ArtifactDraft: {
+		ArtifactPendingAudit: true,
+	},
+	ArtifactPendingAudit: {
+		ArtifactTesting:       true,
+		ArtifactAuditRejected: true,
+	},
+	ArtifactTesting: {
+		ArtifactActive:     true,
+		ArtifactTestFailed: true,
+	},
+	ArtifactActive: {
+		ArtifactDeprecated:  true,
+		ArtifactQuarantined: true,
+	},
+	ArtifactDeprecated: {
+		ArtifactQuarantined: true,
+	},
+}
+
+// ValidateArtifactTransition 严格校验制品状态流转，杜绝跳过审计或沙盒直接上线。
+func ValidateArtifactTransition(from, to ArtifactState) error {
+	if from == to {
+		return nil
+	}
+	targets, ok := allowedArtifactTransitions[from]
+	if !ok || !targets[to] {
+		return fmt.Errorf("illegal artifact state transition: %s -> %s", from, to)
+	}
+	return nil
+}
+
+// ValidateMutationLocks 实现 v4.0 权限与契约双锁：
+// 当提交主体为 Darwin 自动演化引擎时，严禁修改安全清单、输入输出契约、副作用等级与运行时指纹，仅允许重写 payload.source_code。
+func ValidateMutationLocks(parent, candidate v1.ToolArtifact) error {
+	if candidate.ActorRole != v1.ActorDarwin {
+		return nil
+	}
+	if parent.ContentHash == "" {
+		return errors.New("darwin mutation requires a valid parent artifact")
+	}
+
+	// 1. 副作用等级锁定
+	if parent.SideEffectLevel != candidate.SideEffectLevel {
+		return fmt.Errorf("privilege lock violation: darwin cannot alter side_effect_level (%s -> %s)", parent.SideEffectLevel, candidate.SideEffectLevel)
+	}
+
+	// 2. 安全清单锁定（防止 LLM 自行放宽 egress_allowlist 或删除 forbidden_syscalls）
+	parentSec, err := hash.CanonicalJSON(parent.SecurityManifest)
+	if err != nil {
+		return err
+	}
+	candSec, err := hash.CanonicalJSON(candidate.SecurityManifest)
+	if err != nil {
+		return err
+	}
+	if string(parentSec) != string(candSec) {
+		return errors.New("privilege lock violation: darwin cannot modify security_manifest")
+	}
+
+	// 3. 运行时指纹锁定（防止 LLM 修改基础镜像、超时或内存配额）
+	parentFP, err := hash.CanonicalJSON(parent.RuntimeFingerprint)
+	if err != nil {
+		return err
+	}
+	candFP, err := hash.CanonicalJSON(candidate.RuntimeFingerprint)
+	if err != nil {
+		return err
+	}
+	if string(parentFP) != string(candFP) {
+		return errors.New("privilege lock violation: darwin cannot modify runtime_fingerprint")
+	}
+
+	// 4. Schema 契约双锁（防止 LLM 漂移 Input/Output JSON Schema）
+	parentSchemaSig, err := hash.ComputeSchemaFingerprint(parent.Contract.InputSchema, parent.Contract.OutputSchema)
+	if err != nil {
+		return err
+	}
+	candSchemaSig, err := hash.ComputeSchemaFingerprint(candidate.Contract.InputSchema, candidate.Contract.OutputSchema)
+	if err != nil {
+		return err
+	}
+	if parentSchemaSig != candSchemaSig {
+		return errors.New("schema lock violation: darwin cannot alter input_schema or output_schema")
+	}
+
+	return nil
+}

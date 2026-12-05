@@ -1,0 +1,39 @@
+# EvoRegistry v4.0 - 模式 B：微服务容器化生产配置模板
+mode: production
+server:
+  addr: "0.0.0.0:8080"
+  enable_console: false
+  enable_mcp_http: true
+
+storage:
+  driver: "postgres"
+  dsn: "${EVOREGISTRY_PG_DSN}"
+  outbox_poll_interval_ms: 200
+
+event_bus:
+  driver: "nats_jetstream"
+  url: "${EVOREGISTRY_NATS_URL}"
+  stream: "EVOREGISTRY_EVENTS"
+
+egress_proxy:
+  addr: "0.0.0.0:18081"
+  capture_body_limit_bytes: 16384
+  enable_vcr_for_writes: true
+
+telemetry:
+  window_size: 100
+  min_samples: 20
+  sla_success_rate: 0.85
+  probation_window_calls: 20
+  probation_max_consecutive_failures: 2
+  redact_pii: true
+
+sandbox:
+  driver: "firecracker" # 可选: container | firecracker
+  default_timeout_ms: 5000
+
+darwin:
+  provider: "anthropic"
+  model: "claude-3-5-sonnet"
+  max_attempts: 3
+  cooldown_seconds: 300

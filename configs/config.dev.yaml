@@ -1,0 +1,32 @@
+# EvoRegistry v4.0 - 模式 A：本地 All-in-One 研发配置
+mode: dev
+server:
+  addr: "127.0.0.1:8080"
+  enable_console: true
+  enable_mcp_http: true
+
+storage:
+  driver: "memory_wal"
+  wal_path: "./data/evoregistry.wal.jsonl"
+
+event_bus:
+  driver: "memory"
+  buffer_size: 256
+
+telemetry:
+  window_size: 20
+  min_samples: 3
+  sla_success_rate: 0.85
+  probation_window_calls: 10
+  probation_max_consecutive_failures: 2
+  redact_pii: true
+
+sandbox:
+  driver: "local_subprocess"
+  default_timeout_ms: 5000
+
+darwin:
+  provider: "deterministic_local" # 生产切换为 openai_compatible / anthropic
+  model: "claude-3-5-sonnet"
+  max_attempts: 3
+  cooldown_seconds: 60

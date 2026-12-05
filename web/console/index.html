@@ -1,0 +1,522 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>EvoRegistry v4.0 — 智体工具舱控制台</title>
+  <style>
+    :root {
+      --bg: #0b1020;
+      --panel: #12192e;
+      --panel-alt: #17213b;
+      --border: #253256;
+      --text: #e6ecf8;
+      --muted: #8ea0c6;
+      --accent: #38bdf8;
+      --green: #22c55e;
+      --amber: #f59e0b;
+      --red: #ef4444;
+      --purple: #a78bfa;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      background: radial-gradient(circle at 15% 0%, #162244 0%, var(--bg) 45%);
+      color: var(--text);
+      font-family: var(--sans);
+      min-height: 100vh;
+      line-height: 1.5;
+    }
+    header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 16px 24px;
+      border-bottom: 1px solid var(--border);
+      background: rgba(11, 16, 32, 0.85);
+      backdrop-filter: blur(8px);
+      position: sticky;
+      top: 0;
+      z-index: 10;
+      flex-wrap: wrap;
+      gap: 12px;
+    }
+    .brand { display: flex; align-items: center; gap: 12px; }
+    .brand-icon {
+      width: 36px; height: 36px; border-radius: 10px;
+      background: linear-gradient(135deg, #38bdf8, #6366f1);
+      display: grid; place-items: center; font-weight: 800; color: #061020;
+    }
+    .brand h1 { font-size: 18px; letter-spacing: 0.3px; }
+    .brand p { font-size: 12px; color: var(--muted); }
+    .toolbar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+    .mode-pill {
+      font-size: 12px; padding: 5px 10px; border-radius: 999px;
+      border: 1px solid var(--border); background: var(--panel); color: var(--accent);
+      font-family: var(--mono);
+    }
+    button {
+      border: 1px solid var(--border);
+      background: var(--panel-alt);
+      color: var(--text);
+      padding: 8px 14px;
+      border-radius: 8px;
+      cursor: pointer;
+      font-size: 13px;
+      font-weight: 600;
+      transition: all 0.15s ease;
+    }
+    button:hover { border-color: var(--accent); transform: translateY(-1px); }
+    button.primary { background: linear-gradient(135deg, #0284c7, #4f46e5); border-color: transparent; }
+    button.danger { background: rgba(239, 68, 68, 0.16); border-color: rgba(239, 68, 68, 0.5); color: #fca5a5; }
+    button.success { background: rgba(34, 197, 94, 0.16); border-color: rgba(34, 197, 94, 0.5); color: #86efac; }
+
+    main { max-width: 1380px; margin: 0 auto; padding: 20px 24px 40px; display: grid; gap: 18px; }
+    .planes {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+      gap: 14px;
+    }
+    .plane-card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 14px 16px;
+      position: relative;
+      overflow: hidden;
+    }
+    .plane-card::before {
+      content: ""; position: absolute; top: 0; left: 0; right: 0; height: 3px;
+      background: var(--bar-color, var(--accent));
+    }
+    .plane-title { font-size: 12px; text-transform: uppercase; letter-spacing: 0.8px; color: var(--muted); }
+    .plane-name { font-size: 15px; font-weight: 700; margin: 4px 0 6px; display: flex; justify-content: space-between; align-items: center; }
+    .plane-desc { font-size: 12px; color: var(--muted); }
+    .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--green); display: inline-block; box-shadow: 0 0 8px var(--green); }
+
+    .grid-2 { display: grid; grid-template-columns: 1.25fr 1fr; gap: 18px; }
+    @media (max-width: 980px) { .grid-2 { grid-template-columns: 1fr; } }
+
+    .panel {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 16px 18px;
+    }
+    .panel-head {
+      display: flex; justify-content: space-between; align-items: center;
+      margin-bottom: 14px; padding-bottom: 10px; border-bottom: 1px solid rgba(37, 50, 86, 0.7);
+    }
+    .panel-head h2 { font-size: 15px; font-weight: 700; }
+    .panel-head span { font-size: 12px; color: var(--muted); font-family: var(--mono); }
+
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { text-align: left; padding: 9px 8px; border-bottom: 1px solid rgba(37, 50, 86, 0.55); vertical-align: middle; }
+    th { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: 0.5px; }
+    .mono { font-family: var(--mono); font-size: 12px; }
+
+    .badge {
+      display: inline-block; padding: 2px 8px; border-radius: 999px;
+      font-size: 11px; font-weight: 700; font-family: var(--mono);
+    }
+    .b-active, .b-direct, .b-promoted { background: rgba(34, 197, 94, 0.16); color: #86efac; border: 1px solid rgba(34, 197, 94, 0.4); }
+    .b-probation, .b-canary_split, .b-shadow_mirror, .b-testing, .b-mutating, .b-verifying {
+      background: rgba(245, 158, 11, 0.16); color: #fcd34d; border: 1px solid rgba(245, 158, 11, 0.4);
+    }
+    .b-deprecated, .b-audit_rejected, .b-test_failed, .b-quarantined, .b-quarantined_open {
+      background: rgba(239, 68, 68, 0.16); color: #fca5a5; border: 1px solid rgba(239, 68, 68, 0.4);
+    }
+    .b-lock { background: rgba(167, 139, 250, 0.16); color: #ddd6fe; border: 1px solid rgba(167, 139, 250, 0.4); }
+
+    .traffic-bar {
+      width: 120px; height: 8px; background: #1e293b; border-radius: 99px; overflow: hidden; display: flex;
+    }
+    .traffic-primary { background: var(--accent); height: 100%; }
+    .traffic-cand { background: var(--amber); height: 100%; }
+
+    .code-box {
+      background: #080d1a;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 12px;
+      font-family: var(--mono);
+      font-size: 12px;
+      color: #cbd5e1;
+      overflow-x: auto;
+      white-space: pre-wrap;
+      max-height: 220px;
+      overflow-y: auto;
+    }
+    .event-list { display: flex; flex-direction: column; gap: 8px; max-height: 300px; overflow-y: auto; }
+    .event-item {
+      background: var(--panel-alt);
+      border: 1px solid rgba(37, 50, 86, 0.8);
+      border-radius: 8px;
+      padding: 9px 12px;
+      font-size: 12px;
+    }
+    .event-top { display: flex; justify-content: space-between; gap: 8px; margin-bottom: 4px; }
+    .event-type { font-family: var(--mono); color: var(--accent); font-weight: 700; }
+    .event-time { font-family: var(--mono); color: var(--muted); font-size: 11px; }
+    .event-body { color: var(--muted); font-family: var(--mono); word-break: break-all; }
+    .hint { font-size: 12px; color: var(--muted); margin-top: 8px; }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <div class="brand-icon">ER</div>
+      <div>
+        <h1>EvoRegistry v4.0 智体工具舱控制台</h1>
+        <p>双层寻址账本 · 双锁零信任网关 · 真实崩溃回放 · 达尔文有界自愈</p>
+      </div>
+    </div>
+    <div class="toolbar">
+      <span id="connMode" class="mode-pill">MODE: DETECTING...</span>
+      <button class="primary" onclick="triggerHeal()">模拟上游变更并触发自愈闭环</button>
+      <button class="danger" onclick="triggerQuarantine()">模拟 3 次违规触发刚性熔断</button>
+      <button class="success" onclick="refreshAll()">刷新状态</button>
+    </div>
+  </header>
+
+  <main>
+    <section class="planes">
+      <div class="plane-card" style="--bar-color: #38bdf8;">
+        <div class="plane-title">Plane 1 · Control Plane</div>
+        <div class="plane-name">账本与无锁路由器 <span class="dot"></span></div>
+        <div class="plane-desc">不可变 SHA-256 制品库 · 签名 Attestation · atomic.Pointer O(1) 路由 · Outbox 发件箱</div>
+      </div>
+      <div class="plane-card" style="--bar-color: #22c55e;">
+        <div class="plane-title">Plane 2 · Data Plane</div>
+        <div class="plane-name">MCP 网关与受控出向代理 <span class="dot"></span></div>
+        <div class="plane-desc">原生 MCP JSON-RPC · Runtime 执行池 &amp; Skill DAG · 统一 Egress 白名单/抓包/VCR</div>
+      </div>
+      <div class="plane-card" style="--bar-color: #a78bfa;">
+        <div class="plane-title">Plane 3 · Verification Plane</div>
+        <div class="plane-name">双锁安检门与回放沙盒 <span class="dot"></span></div>
+        <div class="plane-desc">权限与契约双锁（严禁 Darwin 篡改安全清单）· 真实崩溃现场回放校验</div>
+      </div>
+      <div class="plane-card" style="--bar-color: #f59e0b;">
+        <div class="plane-title">Plane 4 · Autonomy Plane</div>
+        <div class="plane-name">遥测法医与达尔文引擎 <span class="dot"></span></div>
+        <div class="plane-desc">PII/凭证自动脱敏 · 滑动窗口 SLA 与秒崩熔断 · 互斥锁有界 3 次重试闭环</div>
+      </div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-head">
+        <h2>语义别名无锁路由表 (Alias Routing Table)</h2>
+        <span>P99 &lt; 1ms · 支持 direct / shadow_mirror / canary_split / probation / quarantined_open</span>
+      </div>
+      <table>
+        <thead>
+          <tr>
+            <th>语义别名 (Alias URI)</th>
+            <th>主目标哈希 (Primary)</th>
+            <th>候选哈希 (Candidate)</th>
+            <th>回退哈希 (Fallback)</th>
+            <th>路由策略 (Mode)</th>
+            <th>流量分布</th>
+            <th>操作</th>
+          </tr>
+        </thead>
+        <tbody id="routesBody"></tbody>
+      </table>
+    </section>
+
+    <section class="grid-2">
+      <div class="panel">
+        <div class="panel-head">
+          <h2>不可变制品血缘账本 (Artifact Lineage &amp; Dual-Lock)</h2>
+          <span id="artifactCount">0 artifacts</span>
+        </div>
+        <table>
+          <thead>
+            <tr>
+              <th>哈希指纹</th>
+              <th>工具名称</th>
+              <th>提交角色</th>
+              <th>副作用等级</th>
+              <th>状态</th>
+              <th>双锁校验</th>
+            </tr>
+          </thead>
+          <tbody id="artifactsBody"></tbody>
+        </table>
+        <p class="hint">注：Darwin 角色提交的候选版本强制绑定安全清单与 Schema 双锁，仅允许重写 payload.source_code。</p>
+      </div>
+
+      <div class="panel">
+        <div class="panel-head">
+          <h2>脱敏案发现场快照 (Redacted Forensic Snapshot)</h2>
+          <span id="runSummary">0 runs</span>
+        </div>
+        <div id="snapshotBox" class="code-box">暂无崩溃现场，点击顶部“模拟上游变更并触发自愈闭环”实时观测脱敏抓包与自愈全链路。</div>
+      </div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-head">
+        <h2>CloudEvents v1.0 实时事件审计流</h2>
+        <span>io.evoregistry.&lt;domain&gt;.&lt;event&gt;.v1</span>
+      </div>
+      <div id="eventsList" class="event-list"></div>
+    </section>
+  </main>
+
+  <script>
+    const isFileMode = window.location.protocol === "file:";
+
+    // 离线 file:// 交互式演示状态，确保脱离后端进程也能完整演示 v4.0 四平面自愈与 3 次熔断闭环
+    let offlineState = {
+      routes: [
+        {
+          alias_uri: "tool:search_financial_report@stable",
+          tool_name: "tool:search_financial_report",
+          primary_hash: "sha256:3a1f9c2b4e5d6a7b",
+          candidate_hash: "",
+          fallback_hash: "",
+          mode: "direct",
+          canary_weight: 0,
+          side_effect_level: "read_only"
+        }
+      ],
+      artifacts: [
+        {
+          artifact: {
+            content_hash: "sha256:3a1f9c2b4e5d6a7b",
+            name: "tool:search_financial_report",
+            actor_role: "human",
+            side_effect_level: "read_only"
+          },
+          state: "active"
+        }
+      ],
+      snapshots: [],
+      runs: [],
+      events: [
+        {
+          type: "io.evoregistry.system.ready.v1",
+          time: new Date().toISOString(),
+          subject: "evoregistry://local",
+          data: { message: "离线交互演示模式已就绪；启动 evoregistry server --dev 后将自动切换为实时后端联调。" }
+        }
+      ]
+    };
+
+    function shortHash(h) {
+      if (!h) return "—";
+      return h.length > 18 ? h.slice(0, 18) + "…" : h;
+    }
+
+    function render(data) {
+      document.getElementById("connMode").textContent = isFileMode
+        ? "MODE: OFFLINE INTERACTIVE DEMO (file://)"
+        : "MODE: LIVE LOCAL DEV SERVER (HTTP)";
+
+      const routesBody = document.getElementById("routesBody");
+      routesBody.innerHTML = (data.routes || []).map(rt => {
+        const candW = rt.mode === "probation" ? 100 : (rt.canary_weight || 0);
+        const primW = 100 - candW;
+        const canPromote = !!rt.candidate_hash;
+        return `<tr>
+          <td class="mono"><strong>${rt.alias_uri}</strong></td>
+          <td class="mono">${shortHash(rt.primary_hash)}</td>
+          <td class="mono">${shortHash(rt.candidate_hash)}</td>
+          <td class="mono">${shortHash(rt.fallback_hash)}</td>
+          <td><span class="badge b-${rt.mode}">${rt.mode}</span></td>
+          <td>
+            <div class="traffic-bar" title="主版 ${primW}% / 候选 ${candW}%">
+              <div class="traffic-primary" style="width:${primW}%"></div>
+              <div class="traffic-cand" style="width:${candW}%"></div>
+            </div>
+          </td>
+          <td>
+            ${canPromote ? `<button class="success" style="padding:4px 8px;font-size:11px" onclick="promoteRoute('${rt.alias_uri}')">晋升</button>` : ""}
+            <button class="danger" style="padding:4px 8px;font-size:11px" onclick="rollbackRoute('${rt.alias_uri}')">回滚</button>
+          </td>
+        </tr>`;
+      }).join("");
+
+      const arts = data.artifacts || [];
+      document.getElementById("artifactCount").textContent = `${arts.length} artifacts`;
+      document.getElementById("artifactsBody").innerHTML = arts.map(rec => {
+        const a = rec.artifact;
+        const lockText = a.actor_role === "darwin" ? "DUAL-LOCKED" : "HUMAN-OWNER";
+        return `<tr>
+          <td class="mono">${shortHash(a.content_hash)}</td>
+          <td class="mono">${a.name}</td>
+          <td class="mono">${a.actor_role}</td>
+          <td class="mono">${a.side_effect_level}</td>
+          <td><span class="badge b-${rec.state}">${rec.state}</span></td>
+          <td><span class="badge b-lock">${lockText}</span></td>
+        </tr>`;
+      }).join("");
+
+      const snaps = data.snapshots || [];
+      const runs = data.runs || [];
+      document.getElementById("runSummary").textContent = `${runs.length} evolution runs`;
+      if (snaps.length > 0) {
+        document.getElementById("snapshotBox").textContent = JSON.stringify({
+          latest_redacted_snapshot: snaps[0],
+          latest_evolution_run: runs[0] || null
+        }, null, 2);
+      }
+
+      const evts = data.events || [];
+      document.getElementById("eventsList").innerHTML = evts.slice(0, 20).map(e => `
+        <div class="event-item">
+          <div class="event-top">
+            <span class="event-type">${e.type}</span>
+            <span class="event-time">${e.time || ""}</span>
+          </div>
+          <div class="event-body">${JSON.stringify(e.data || {})}</div>
+        </div>
+      `).join("");
+    }
+
+    async function refreshAll() {
+      if (isFileMode) {
+        render(offlineState);
+        return;
+      }
+      try {
+        const [routes, tools, incidents, events] = await Promise.all([
+          fetch("/v1/routes").then(r => r.json()),
+          fetch("/v1/tools").then(r => r.json()),
+          fetch("/v1/incidents").then(r => r.json()),
+          fetch("/v1/events").then(r => r.json())
+        ]);
+        render({
+          routes: routes.routes || [],
+          artifacts: tools.artifacts || [],
+          snapshots: incidents.snapshots || [],
+          runs: incidents.evolution_runs || [],
+          events: events.events || []
+        });
+      } catch (err) {
+        console.error(err);
+      }
+    }
+
+    async function triggerHeal() {
+      if (isFileMode) {
+        const now = new Date().toISOString();
+        offlineState.artifacts[0].state = "deprecated";
+        offlineState.artifacts.unshift({
+          artifact: {
+            content_hash: "sha256:8f434346648f6b96",
+            name: "tool:search_financial_report",
+            actor_role: "darwin",
+            side_effect_level: "read_only"
+          },
+          state: "active"
+        });
+        offlineState.routes[0] = {
+          alias_uri: "tool:search_financial_report@stable",
+          tool_name: "tool:search_financial_report",
+          primary_hash: "sha256:8f434346648f6b96",
+          candidate_hash: "",
+          fallback_hash: "sha256:3a1f9c2b4e5d6a7b",
+          mode: "direct",
+          canary_weight: 0,
+          side_effect_level: "read_only"
+        };
+        offlineState.snapshots.unshift({
+          incident_id: "inc-demo-001",
+          failed_hash: "sha256:3a1f9c2b4e5d6a7b",
+          error_type: "KeyError",
+          input_payload: { ticker: "NVDA", api_key: "<REDACTED_SECRET>" },
+          http_exchange: {
+            request_url: "https://api.sec.gov/v1/company/NVDA/financials",
+            request_headers: { Authorization: "<REDACTED_SECRET>", "X-User-Email": "<REDACTED_PII>" },
+            response_body_sample: '{"status":"ok","data":{"total_revenue_usd":120500000000}}'
+          }
+        });
+        offlineState.runs.unshift({
+          run_id: "run-demo-heal",
+          state: "promoted",
+          attempt_count: 1,
+          candidate_hashes: ["sha256:8f434346648f6b96"]
+        });
+        offlineState.events.unshift(
+          { type: "io.evoregistry.route.promoted.v1", time: now, data: { alias_uri: "tool:search_financial_report@stable", new_primary_hash: "sha256:8f434346648f6b96", mode: "direct" } },
+          { type: "io.evoregistry.artifact.test_passed.v1", time: now, data: { content_hash: "sha256:8f434346648f6b96", replay_incident: "inc-demo-001" } },
+          { type: "io.evoregistry.artifact.audit_passed.v1", time: now, data: { content_hash: "sha256:8f434346648f6b96", checks: ["dual_lock", "forbidden_syscalls", "static_egress_allowlist"] } },
+          { type: "io.evoregistry.telemetry.sla_breached.v1", time: now, data: { failed_hash: "sha256:3a1f9c2b4e5d6a7b", success_rate: 0.25 } }
+        );
+        render(offlineState);
+        return;
+      }
+      await fetch("/v1/demo/trigger-evolution", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ mode: "heal" })
+      });
+      await refreshAll();
+    }
+
+    async function triggerQuarantine() {
+      if (isFileMode) {
+        const now = new Date().toISOString();
+        offlineState.artifacts.unshift({
+          artifact: {
+            content_hash: "sha256:bad3333333333333",
+            name: "tool:search_financial_report",
+            actor_role: "darwin",
+            side_effect_level: "read_only"
+          },
+          state: "audit_rejected"
+        });
+        offlineState.routes[0].mode = "quarantined_open";
+        offlineState.runs.unshift({
+          run_id: "run-demo-quarantine",
+          state: "quarantined",
+          attempt_count: 3,
+          last_feedback: "forbidden call detected in source_code: eval("
+        });
+        offlineState.events.unshift(
+          { type: "io.evoregistry.evolution.quarantined.v1", time: now, data: { attempt_count: 3, reason: "continuous 3 audit rejections -> manual takeover" } },
+          { type: "io.evoregistry.artifact.audit_rejected.v1", time: now, data: { violations: ["forbidden call detected in source_code: \"eval(\""] } }
+        );
+        render(offlineState);
+        return;
+      }
+      await fetch("/v1/demo/trigger-evolution", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ mode: "quarantine" })
+      });
+      await refreshAll();
+    }
+
+    async function promoteRoute(aliasURI) {
+      if (isFileMode) return;
+      await fetch("/v1/routes/promote", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ alias_uri: aliasURI })
+      });
+      await refreshAll();
+    }
+
+    async function rollbackRoute(aliasURI) {
+      if (isFileMode) {
+        offlineState.routes[0].mode = "direct";
+        offlineState.routes[0].candidate_hash = "";
+        render(offlineState);
+        return;
+      }
+      await fetch("/v1/routes/rollback", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ alias_uri: aliasURI, reason: "manual console rollback" })
+      });
+      await refreshAll();
+    }
+
+    refreshAll();
+  </script>
+</body>
+</html>

@@ -1,0 +1,99 @@
+# EvoRegistry（智体工具舱）v4.0
+
+**EvoRegistry** 是面向多智能体（Multi-Agent）生产环境的工具资产治理、零信任执行与有界自愈演进基础设施（智能体时代的 `npm + Git + CI/CD`）。
+
+---
+
+## 核心文档索引
+
+- 项目全景路线图与实时任务进度总表：[roadmap.md](file:///D:/vscode/AI/Evoregistry/docs/roadmap.md)
+- 原始产品规格（v3.1）：[evoregistry_v0.0.1_prd.md](file:///D:/vscode/AI/Evoregistry/docs/evoregistry_v0.0.1_prd.md)
+- v4.0 架构重构评估与技术栈选型报告：[architecture_v4_redesign.md](file:///D:/vscode/AI/Evoregistry/docs/architecture_v4_redesign.md)
+- MVP (v0.1.0) 完整工程实现计划书：[mvp_implementation_plan.md](file:///D:/vscode/AI/Evoregistry/docs/mvp_implementation_plan.md)
+- 单文件内嵌可视化控制台（支持直接打开离线演示）：[index.html](file:///D:/vscode/AI/Evoregistry/web/console/index.html)
+
+---
+
+## 当前项目阶段与流程状态速览
+
+> 实时细粒度任务状态与变更记录请以 [roadmap.md](file:///D:/vscode/AI/Evoregistry/docs/roadmap.md) 为准。
+
+- [x] **Phase 0 (`v0.0.1-skeleton`)**：PRD 深度评估、v4.0 四平面架构重构、Go 单二进制骨架、全量单测与端到端自愈/3 次熔断闭环验证 —— **`✅ 已完成 (100%)`**
+- [-] **Phase 1 (`v0.1.0-mvp`)**：MVP 生产硬化（待推进：真实 Python/Node 子进程隔离执行、独立 HTTP CONNECT 透明 Egress 代理、真实 LLM HTTP Provider 与基准压测） —— **`🚧 进行中 (65%)`**
+- [ ] **Phase 2 (`v0.2.0`)**：SQLite/PostgreSQL 持久化、Tier 1 Docker 容器沙盒与完整 Skill DAG 并行编排 —— **`⏳ 待启动`**
+- [ ] **Phase 3 ~ 4 (`v0.3.0 ~ v1.0.0`)**：NATS 分布式云原生拆分布署、Firecracker MicroVM 与企业级 GA —— **`⏳ 待启动`**
+
+---
+
+## v4.0 四平面架构速览
+
+1. **控制面 (Control Plane)**：`internal/ledger` + `internal/alias` + `internal/policy`
+   - 不可变内容寻址账本（Canonical JSON SHA-256）、追加式签名证明（`Attestation`）、事务性发件箱（`Outbox`）；
+   - 基于 `atomic.Pointer` 的零锁语义别名路由表，支持 `direct` / `shadow_mirror` / `canary_split` / `probation`（主版坏死快速止血观察态）与毫秒级原子回滚。
+2. **数据面 (Data Plane)**：`internal/mcp` + `internal/runtime` + `internal/egress`
+   - 原生 MCP 协议网关（`POST /mcp` 与 `mcp-stdio`）、生产执行器与 `Skill` DAG 环检测校验器；
+   - 统一受控出向代理（运行时白名单强拦截、4xx/5xx 响应现场抓包与写操作 VCR 桩化）。
+3. **验证面 (Verification Plane)**：`internal/gateway` + `internal/sandbox`
+   - 权限与契约双锁（严禁 `darwin` 角色篡改 `security_manifest`、`contract`、`side_effect_level` 与 `runtime_fingerprint`）+ 高危调用/URL 白名单静态扫描；
+   - 三级可插拔 `SandboxDriver`（Tier 0 跨平台子进程 / Tier 1 容器 / Tier 2 MicroVM）与真实崩溃现场流量回放。
+4. **自治与治理面 (Autonomy Plane)**：`internal/telemetry` + `internal/darwin`
+   - 递归结构化 PII/凭证脱敏流水线 + 滑动窗口 SLA 与观察期极敏熔断；
+   - `(tool_name, parent_hash, error_sig)` 演化互斥锁 + 最多 3 次有界自愈闭环与 `quarantined` 刚性熔断。
+
+---
+
+## 目录结构
+
+```text
+Evoregistry/
+├── cmd/evoregistry/       # 单一静态二进制多模式 CLI 入口
+├── pkg/
+│   ├── api/v1/            # 公共契约 DTO (ToolArtifact, SkillSpec, AliasRoute, Attestation...)
+│   └── cloudevents/       # CloudEvents v1.0 标准事件信封与统一事件常量
+├── internal/
+│   ├── alias/             # atomic.Pointer 无锁双层寻址路由器与单元测试
+│   ├── app/               # 全组件组装器、HTTP REST/MCP 服务与端到端闭环集成测试
+│   ├── config/            # 多模式运行配置加载
+│   ├── darwin/            # 达尔文有界自愈引擎与互斥锁
+│   ├── egress/            # 受控出向代理、白名单拦截与 VCR 桩
+│   ├── events/            # EventBus 抽象与进程内总线
+│   ├── gateway/           # 双锁安全审计网关
+│   ├── hash/              # 确定性 Canonical JSON 与 SHA-256 计算
+│   ├── ledger/            # 核心不可变账本服务
+│   ├── mcp/               # 原生 MCP JSON-RPC 2.0 协议服务 (HTTP & Stdio)
+│   ├── model/             # 三维解耦状态机与权限契约双锁规则
+│   ├── policy/            # BYO 企业 Webhook 策略路由引擎
+│   ├── runtime/           # 生产数据面执行器与 Skill DAG 校验
+│   ├── sandbox/           # 阅后即焚真实崩溃回放沙盒
+│   ├── store/             # Store 接口与 Memory+WAL 持久化实现
+│   └── telemetry/         # PII/凭证脱敏引擎与滑动窗口健康治理
+├── web/console/           # 零外链单文件内嵌可视化控制台
+├── configs/               # dev / prod / BYO registry-policy 配置模板
+├── deployments/           # Docker Compose 多服务容器编排清单
+└── docs/                  # 原始 PRD、v4.0 架构重构报告、MVP 计划书与全景 Roadmap 进度总表
+```
+
+---
+
+## 快速构建、测试与本地运行（零外部网络依赖）
+
+> 当前骨架 100% 基于 Go 标准库构建，无需下载任何第三方依赖包即可离线完成编译与全链路测试。
+
+```powershell
+# 1. 静态检查
+go vet ./...
+
+# 2. 运行全部单元测试与端到端自愈/熔断闭环集成测试
+go test -v ./...
+
+# 3. 编译单一静态二进制
+go build -o bin/evoregistry.exe ./cmd/evoregistry
+
+# 4. 启动本地 --dev 一体化研发模式（含可视化控制台与 MCP 端点）
+.\bin\evoregistry.exe server --dev --addr 127.0.0.1:8080
+```
+
+启动后访问：
+- 可视化控制台：`http://127.0.0.1:8080/`
+- 健康检查：`GET http://127.0.0.1:8080/v1/health`
+- MCP HTTP 端点：`POST http://127.0.0.1:8080/mcp`

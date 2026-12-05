@@ -1,0 +1,41 @@
+version: "3.9"
+
+# EvoRegistry v4.0 四平面六服务容器化部署清单（单一镜像，按子命令拆分独立扩缩容）
+services:
+  core:
+    image: evoregistry:v4.0
+    command: ["evoregistry", "core", "--addr", ":8080"]
+    ports:
+      - "8080:8080" # Control API & MCP Gateway
+    environment:
+      - EVOREGISTRY_MODE=production
+    restart: unless-stopped
+
+  runtime-pool:
+    image: evoregistry:v4.0
+    command: ["evoregistry", "runtime", "--target-core", "http://core:8080"]
+    environment:
+      - EVOREGISTRY_EGRESS_PROXY=http://runtime-pool:18081
+    restart: unless-stopped
+
+  gateway:
+    image: evoregistry:v4.0
+    command: ["evoregistry", "gateway", "--target-core", "http://core:8080"]
+    restart: unless-stopped
+
+  sandbox-runner:
+    image: evoregistry:v4.0
+    command: ["evoregistry", "sandbox", "--driver", "container", "--target-core", "http://core:8080"]
+    restart: unless-stopped
+
+  telemetry:
+    image: evoregistry:v4.0
+    command: ["evoregistry", "telemetry", "--target-core", "http://core:8080", "--redact-pii=true"]
+    restart: unless-stopped
+
+  darwin-worker:
+    image: evoregistry:v4.0
+    command: ["evoregistry", "worker", "--max-attempts", "3", "--target-core", "http://core:8080"]
+    environment:
+      - EVOREGISTRY_LLM_API_KEY=${EVOREGISTRY_LLM_API_KEY:-}
+    restart: unless-stopped

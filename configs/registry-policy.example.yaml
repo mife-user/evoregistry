@@ -1,0 +1,22 @@
+# EvoRegistry v4.0 - 模式 C：企业级 BYO 插件策略路由契约示例
+apiVersion: policy.evoregistry.io/v4.0
+kind: RegistryPolicy
+pipelines:
+  production/*:
+    - trigger: io.evoregistry.artifact.draft_created.v1
+      plugin: internal_sec_scanner
+      url: https://secops.internal.company.com/api/v2/ast-scan
+      timeout_ms: 3000
+
+    - trigger: io.evoregistry.artifact.audit_passed.v1
+      plugin: custom_webhook
+      url: https://internal.ci.company.com/k8s_replay_test
+      headers:
+        X-Cluster-Env: "staging-replay-pool"
+
+    - trigger: io.evoregistry.evolution.quarantined.v1
+      plugin: pagerduty_alert
+      escalation_policy: "agent-platform-team"
+      notify_channels:
+        - "wecom://agent-oncall-group"
+        - "slack://#ai-ops-alerts"

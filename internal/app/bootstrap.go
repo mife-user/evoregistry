@@ -1,0 +1,320 @@
+package app
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"time"
+
+	"github.com/evoregistry/evoregistry/internal/alias"
+	"github.com/evoregistry/evoregistry/internal/config"
+	"github.com/evoregistry/evoregistry/internal/darwin"
+	"github.com/evoregistry/evoregistry/internal/events"
+	"github.com/evoregistry/evoregistry/internal/gateway"
+	"github.com/evoregistry/evoregistry/internal/ledger"
+	"github.com/evoregistry/evoregistry/internal/mcp"
+	"github.com/evoregistry/evoregistry/internal/policy"
+	"github.com/evoregistry/evoregistry/internal/runtime"
+	"github.com/evoregistry/evoregistry/internal/sandbox"
+	"github.com/evoregistry/evoregistry/internal/store"
+	"github.com/evoregistry/evoregistry/internal/telemetry"
+	v1 "github.com/evoregistry/evoregistry/pkg/api/v1"
+	"github.com/evoregistry/evoregistry/pkg/cloudevents"
+	"github.com/evoregistry/evoregistry/web/console"
+)
+
+const Version = "0.1.0-mvp (arch-v4.0)"
+
+// Application 聚合四平面六组件，支撑 --dev 单进程 All-in-One 模式与全链路端到端验证。
+type Application struct {
+	Config    config.Config
+	Store     store.Store
+	Bus       events.EventBus
+	Ledger    *ledger.Service
+	Router    *alias.Router
+	Runner    *runtime.LocalRunner
+	Gateway   *gateway.SecurityGateway
+	Sandbox   *sandbox.Runner
+	Telemetry *telemetry.Collector
+	Provider  *darwin.DeterministicRepairProvider
+	Darwin    *darwin.Worker
+	Policy    *policy.Engine
+	MCP       *mcp.Server
+}
+
+// NewAllInOne 组装完整的本地多组件闭环实例，并预置一条示例财务查询工具基线。
+func NewAllInOne(cfg config.Config) (*Application, error) {
+	st, err := store.NewMemoryWALStore(cfg.WALPath)
+	if err != nil {
+		return nil, err
+	}
+	bus := events.NewMemoryBus(200)
+	led := ledger.NewService(st, bus)
+	rt := alias.NewRouter(st, bus)
+	exec := runtime.NewLocalRunner()
+	gw := gateway.NewSecurityGateway(st, led)
+	sb := sandbox.NewRunner(sandbox.NewLocalDriver(exec), st, led, rt)
+	tel := telemetry.NewCollector(cfg.Telemetry, st, led, rt, bus)
+	prov := darwin.NewDeterministicRepairProvider()
+	dw := darwin.NewWorker(prov, st, led, rt, bus)
+	pol := policy.NewEngine([]policy.Rule{
+		{
+			NamespacePattern: "*",
+			TriggerEvent:     cloudevents.EventEvolutionQuarantined,
+			Plugin:           "oncall_alert_webhook",
+			WebhookURL:       "https://alerts.internal.example/evoregistry/quarantine",
+			TimeoutMS:        3000,
+		},
+	})
+	mcpSrv := mcp.NewServer(st, rt, exec, tel)
+
+	// 挂载事件闭环订阅关系
+	gw.RegisterSubscriptions(bus)
+	sb.RegisterSubscriptions(bus)
+	dw.RegisterSubscriptions(bus)
+	pol.RegisterSubscriptions(bus)
+
+	app := &Application{
+		Config:    cfg,
+		Store:     st,
+		Bus:       bus,
+		Ledger:    led,
+		Router:    rt,
+		Runner:    exec,
+		Gateway:   gw,
+		Sandbox:   sb,
+		Telemetry: tel,
+		Provider:  prov,
+		Darwin:    dw,
+		Policy:    pol,
+		MCP:       mcpSrv,
+	}
+
+	if err := app.seedDefaultDemoTool(); err != nil {
+		return nil, err
+	}
+	return app, nil
+}
+
+func (a *Application) seedDefaultDemoTool() error {
+	if len(a.Store.ListArtifacts()) > 0 {
+		return nil
+	}
+	art := v1.ToolArtifact{
+		Name:            "tool:search_financial_report",
+		Description:     "查询指定上市公司的年度财报营收指标（支持自动故障自愈演示）",
+		CreatedBy:       "human:seed",
+		ActorRole:       v1.ActorHuman,
+		CreatedAt:       time.Now().UTC(),
+		SideEffectLevel: v1.SideEffectReadOnly,
+		RuntimeFingerprint: v1.RuntimeFingerprint{
+			BaseImage:     "ghcr.io/evoregistry/python-runner:3.11-slim",
+			LockfileType:  "Pipfile.lock",
+			LockfileHash:  "sha256:4b227777d4dd1fc6",
+			TimeoutMS:     5000,
+			MemoryLimitMB: 256,
+		},
+		SecurityManifest: v1.SecurityManifest{
+			EgressAllowlist:   []string{`^https://api\.sec\.gov/v1/.*`},
+			ForbiddenSyscalls: []string{"os.system", "subprocess.Popen", "eval", "exec"},
+		},
+		Contract: v1.ContractSpec{
+			InputSchema: map[string]any{
+				"type":     "object",
+				"required": []string{"ticker", "year"},
+				"properties": map[string]any{
+					"ticker": map[string]any{"type": "string"},
+					"year":   map[string]any{"type": "integer"},
+				},
+			},
+			OutputSchema: map[string]any{
+				"type":     "object",
+				"required": []string{"revenue_usd", "source_url"},
+			},
+		},
+		Payload: v1.ToolPayload{
+			Entrypoint: "main:execute",
+			SourceCode: `def execute(params):
+    # v1 implementation reads legacy field 'annual_revenue'
+    url = "https://api.sec.gov/v1/company/" + params["ticker"] + "/financials"
+    rev = resp_json["data"]["annual_revenue"]
+    return {"revenue_usd": rev, "source_url": url}
+`,
+		},
+	}
+
+	rec, err := a.Ledger.SeedActiveArtifact(art)
+	if err != nil {
+		return err
+	}
+	_, err = a.Router.BindDirect("tool:search_financial_report@stable", art.Name, rec.Artifact.ContentHash, art.SideEffectLevel)
+	return err
+}
+
+// Handler 返回聚合了控制面 REST API、MCP HTTP 网关与内嵌可视化控制台的 HTTP Handler。
+func (a *Application) Handler() http.Handler {
+	mux := http.NewServeMux()
+
+	if a.Config.EnableConsole {
+		mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = w.Write(console.IndexHTML)
+		})
+	}
+
+	mux.HandleFunc("GET /v1/health", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"status":  "ok",
+			"mode":    a.Config.Mode,
+			"version": Version,
+			"components": map[string]string{
+				"ledger_core":      "ready",
+				"alias_router":     "ready",
+				"mcp_gateway":      "ready",
+				"security_gateway": "ready",
+				"sandbox_runner":   "ready",
+				"telemetry":        "ready",
+				"darwin_worker":    "ready",
+			},
+		})
+	})
+
+	mux.HandleFunc("GET /v1/tools", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{"artifacts": a.Ledger.ListArtifacts()})
+	})
+
+	mux.HandleFunc("POST /v1/tools", func(w http.ResponseWriter, r *http.Request) {
+		var art v1.ToolArtifact
+		if err := json.NewDecoder(r.Body).Decode(&art); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		rec, err := a.Ledger.SubmitArtifact(r.Context(), art, "")
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusCreated, rec)
+	})
+
+	mux.HandleFunc("GET /v1/tools/{hash}", func(w http.ResponseWriter, r *http.Request) {
+		h := r.PathValue("hash")
+		rec, ok := a.Ledger.GetArtifact(h)
+		if !ok {
+			writeJSON(w, http.StatusNotFound, map[string]any{"error": "artifact not found"})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"record":       rec,
+			"attestations": a.Ledger.ListAttestations(h),
+		})
+	})
+
+	mux.HandleFunc("GET /v1/routes", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{"routes": a.Router.ListRoutes()})
+	})
+
+	mux.HandleFunc("POST /v1/routes/promote", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			AliasURI string `json:"alias_uri"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		rt, err := a.Router.PromoteCandidate(r.Context(), req.AliasURI)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, rt)
+	})
+
+	mux.HandleFunc("POST /v1/routes/rollback", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			AliasURI string `json:"alias_uri"`
+			Reason   string `json:"reason"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		rt, err := a.Router.InstantRollback(r.Context(), req.AliasURI, req.Reason)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, rt)
+	})
+
+	mux.HandleFunc("GET /v1/incidents", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"snapshots":      a.Store.ListSnapshots(),
+			"evolution_runs": a.Store.ListEvolutionRuns(),
+			"policy_logs":    a.Policy.Logs(),
+		})
+	})
+
+	mux.HandleFunc("GET /v1/events", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{"events": a.Bus.RecentEvents(50)})
+	})
+
+	mux.HandleFunc("POST /v1/demo/trigger-evolution", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Mode string `json:"mode"` // heal | quarantine
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		if req.Mode == "" {
+			req.Mode = "heal"
+		}
+		summary, err := a.TriggerDemoScenario(r.Context(), req.Mode)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, summary)
+	})
+
+	// 原生 MCP Streamable HTTP 端点
+	mux.Handle("POST /mcp", a.MCP)
+
+	return mux
+}
+
+// TriggerDemoScenario 在本地 --dev 模式下通过真实 MCP 调用驱动全链路故障注入、脱敏自愈或 3 次熔断演示。
+func (a *Application) TriggerDemoScenario(ctx context.Context, mode string) (map[string]any, error) {
+	a.Runner.SetUpstreamSchemaV2Mode(true)
+	a.Provider.SetForceUnsafe(mode == "quarantine")
+
+	aliasURI := "tool:search_financial_report@stable"
+	// 连续通过 MCP 发起调用触发 SLA 跌破与演化闭环
+	for i := 0; i < 6; i++ {
+		params, _ := json.Marshal(map[string]any{
+			"name": aliasURI,
+			"arguments": map[string]any{
+				"ticker":  "NVDA",
+				"year":    2025,
+				"api_key": "sk-demo-secret-key-9999",
+			},
+		})
+		_ = a.MCP.HandleRequest(ctx, mcp.RPCRequest{
+			JSONRPC: "2.0",
+			ID:      fmt.Sprintf("demo-%d", i+1),
+			Method:  "tools/call",
+			Params:  params,
+		})
+	}
+
+	return map[string]any{
+		"mode":           mode,
+		"routes":         a.Router.ListRoutes(),
+		"evolution_runs": a.Store.ListEvolutionRuns(),
+	}, nil
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}

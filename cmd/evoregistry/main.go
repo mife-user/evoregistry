@@ -1,0 +1,126 @@
+package main
+
+import (
+	"context"
+	"flag"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"github.com/evoregistry/evoregistry/internal/app"
+	"github.com/evoregistry/evoregistry/internal/config"
+)
+
+func main() {
+	if len(os.Args) < 2 {
+		printUsage()
+		os.Exit(0)
+	}
+
+	cmd := os.Args[1]
+	switch cmd {
+	case "-h", "--help", "help":
+		printUsage()
+	case "version":
+		fmt.Printf("evoregistry %s\n", app.Version)
+	case "server":
+		runServer(os.Args[2:])
+	case "mcp-stdio":
+		runMCPStdio()
+	case "core", "runtime", "gateway", "sandbox", "telemetry", "worker":
+		runSplitComponentPlaceholder(cmd, os.Args[2:])
+	default:
+		fmt.Fprintf(os.Stderr, "未知子命令: %s\n\n", cmd)
+		printUsage()
+		os.Exit(1)
+	}
+}
+
+func runServer(args []string) {
+	fs := flag.NewFlagSet("server", flag.ExitOnError)
+	devMode := fs.Bool("dev", false, "启动模式 A：单进程 All-in-One 本地研发模式（内置控制台与全组件内存总线）")
+	addr := fs.String("addr", "127.0.0.1:8080", "HTTP 控制面与 MCP 监听地址")
+	walPath := fs.String("wal", "", "可选本地 JSONL WAL 持久化路径（留空则纯内存运行）")
+	_ = fs.Parse(args)
+
+	cfg := config.DefaultDevConfig()
+	if !*devMode {
+		cfg.Mode = "standalone"
+	}
+	cfg.ListenAddr = *addr
+	cfg.WALPath = *walPath
+
+	application, err := app.NewAllInOne(cfg)
+	if err != nil {
+		slog.Error("初始化 EvoRegistry 失败", "error", err)
+		os.Exit(1)
+	}
+
+	srv := &http.Server{
+		Addr:              cfg.ListenAddr,
+		Handler:           application.Handler(),
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	go func() {
+		slog.Info("EvoRegistry 服务已启动",
+			"mode", cfg.Mode,
+			"version", app.Version,
+			"console_url", "http://"+cfg.ListenAddr+"/",
+			"mcp_endpoint", "http://"+cfg.ListenAddr+"/mcp",
+		)
+		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			slog.Error("HTTP 服务异常退出", "error", err)
+			os.Exit(1)
+		}
+	}()
+
+	<-ctx.Done()
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = srv.Shutdown(shutdownCtx)
+	slog.Info("EvoRegistry 已安全退出")
+}
+
+func runMCPStdio() {
+	application, err := app.NewAllInOne(config.DefaultDevConfig())
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "init error: %v\n", err)
+		os.Exit(1)
+	}
+	if err := application.MCP.ServeStdio(context.Background(), os.Stdin, os.Stdout); err != nil {
+		fmt.Fprintf(os.Stderr, "mcp-stdio error: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+func runSplitComponentPlaceholder(component string, args []string) {
+	fs := flag.NewFlagSet(component, flag.ExitOnError)
+	targetCore := fs.String("target-core", "http://127.0.0.1:8080", "控制面 Core 地址")
+	addr := fs.String("addr", ":8080", "服务监听地址")
+	_ = fs.Parse(args)
+
+	fmt.Printf("EvoRegistry 组件 [%s] 微服务拆分入口已就绪 (target-core=%s, addr=%s)\n", component, *targetCore, *addr)
+	fmt.Println("提示：MVP 本地调试请使用 `evoregistry server --dev` 一键启动全组件闭环；生产独立拆分网络传输层将在 M2/M3 对接 NATS/HTTP Webhook。")
+}
+
+func printUsage() {
+	fmt.Println(`EvoRegistry (智体工具舱) v4.0 — AI 原生多智能体工具资产账本与有界自愈中心
+
+用法:
+  evoregistry <command> [flags]
+
+可用子命令:
+  server --dev [--addr 127.0.0.1:8080]   模式 A：单进程拉起四平面全组件与内嵌可视化控制台
+  mcp-stdio                              以标准 MCP Stdio JSON-RPC 模式启动（可直接挂载至 Agent）
+  core | runtime | gateway | sandbox | telemetry | worker
+                                         模式 B：生产微服务拆分入口（同一二进制按职责独立部署）
+  version                                打印构建版本信息`)
+}

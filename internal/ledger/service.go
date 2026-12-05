@@ -1,0 +1,176 @@
+package ledger
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/evoregistry/evoregistry/internal/events"
+	"github.com/evoregistry/evoregistry/internal/hash"
+	"github.com/evoregistry/evoregistry/internal/model"
+	"github.com/evoregistry/evoregistry/internal/store"
+	v1 "github.com/evoregistry/evoregistry/pkg/api/v1"
+	"github.com/evoregistry/evoregistry/pkg/cloudevents"
+)
+
+// Service 是控制面唯一状态权威源（The Ledger Purist），只维护内容寻址哈希、证明链与事务发件箱。
+type Service struct {
+	store store.Store
+	bus   events.EventBus
+}
+
+func NewService(st store.Store, bus events.EventBus) *Service {
+	return &Service{store: st, bus: bus}
+}
+
+// SubmitArtifact 校验并计算内容寻址哈希，以 draft 写入后推进至 pending_audit，并通过 Outbox 发布审计事件。
+func (s *Service) SubmitArtifact(ctx context.Context, art v1.ToolArtifact, runID string) (store.ArtifactRecord, error) {
+	if strings.TrimSpace(art.Name) == "" {
+		return store.ArtifactRecord{}, fmt.Errorf("artifact name is required")
+	}
+	if art.SideEffectLevel == "" {
+		art.SideEffectLevel = v1.SideEffectReadOnly
+	}
+	if art.ActorRole == "" {
+		art.ActorRole = v1.ActorHuman
+	}
+	if art.CreatedAt.IsZero() {
+		art.CreatedAt = time.Now().UTC()
+	}
+
+	schemaSig, err := hash.ComputeSchemaFingerprint(art.Contract.InputSchema, art.Contract.OutputSchema)
+	if err != nil {
+		return store.ArtifactRecord{}, fmt.Errorf("compute schema fingerprint: %w", err)
+	}
+	art.Contract.SchemaFingerprint = schemaSig
+
+	computedHash, err := hash.ComputeToolHash(
+		art.SideEffectLevel,
+		art.RuntimeFingerprint,
+		art.SecurityManifest,
+		art.Contract,
+		art.Payload,
+	)
+	if err != nil {
+		return store.ArtifactRecord{}, fmt.Errorf("compute content hash: %w", err)
+	}
+	if art.ContentHash != "" && art.ContentHash != computedHash {
+		return store.ArtifactRecord{}, fmt.Errorf("content_hash mismatch: provided %s != computed %s", art.ContentHash, computedHash)
+	}
+	art.ContentHash = computedHash
+
+	evt := cloudevents.NewEvent(
+		cloudevents.EventArtifactDraftCreated,
+		"evoregistry://core/ledger",
+		art.ContentHash,
+		map[string]any{
+			"tool_name":    art.Name,
+			"content_hash": art.ContentHash,
+			"parent_hash":  art.ParentHash,
+			"actor_role":   string(art.ActorRole),
+			"run_id":       runID,
+		},
+	)
+
+	rec := store.ArtifactRecord{
+		Artifact:  art,
+		State:     model.ArtifactPendingAudit, // draft -> pending_audit 原子推进
+		UpdatedAt: time.Now().UTC(),
+	}
+	if err := s.store.PutArtifact(rec, &evt); err != nil {
+		return store.ArtifactRecord{}, err
+	}
+
+	if s.bus != nil {
+		_ = s.bus.Publish(ctx, evt)
+		_ = s.store.MarkOutboxDispatched(evt.ID)
+	}
+	// 返回最新状态（同步内存总线可能已在处理链中推进其状态）
+	if updated, ok := s.store.GetArtifact(art.ContentHash); ok {
+		return updated, nil
+	}
+	return rec, nil
+}
+
+// SeedActiveArtifact 用于本地 --dev 初始化预置演示工具，直接写入已验证的 active 基线版本。
+func (s *Service) SeedActiveArtifact(art v1.ToolArtifact) (store.ArtifactRecord, error) {
+	if art.CreatedAt.IsZero() {
+		art.CreatedAt = time.Now().UTC()
+	}
+	schemaSig, err := hash.ComputeSchemaFingerprint(art.Contract.InputSchema, art.Contract.OutputSchema)
+	if err != nil {
+		return store.ArtifactRecord{}, err
+	}
+	art.Contract.SchemaFingerprint = schemaSig
+	computedHash, err := hash.ComputeToolHash(art.SideEffectLevel, art.RuntimeFingerprint, art.SecurityManifest, art.Contract, art.Payload)
+	if err != nil {
+		return store.ArtifactRecord{}, err
+	}
+	art.ContentHash = computedHash
+
+	rec := store.ArtifactRecord{
+		Artifact:  art,
+		State:     model.ArtifactActive,
+		UpdatedAt: time.Now().UTC(),
+	}
+	if err := s.store.PutArtifact(rec, nil); err != nil {
+		return store.ArtifactRecord{}, err
+	}
+	return rec, nil
+}
+
+// TransitionWithAttestation 记录审计/沙盒签名证明并推进状态机，同步将事件写入 Outbox 并分发。
+func (s *Service) TransitionWithAttestation(
+	ctx context.Context,
+	contentHash string,
+	to model.ArtifactState,
+	att *v1.Attestation,
+	evt *cloudevents.Event,
+) (store.ArtifactRecord, error) {
+	if att != nil && att.ID == "" {
+		att.ID = newAttestationID()
+		att.IssuedAt = time.Now().UTC()
+	}
+	rec, err := s.store.UpdateArtifactState(contentHash, to, att, evt)
+	if err != nil {
+		return store.ArtifactRecord{}, err
+	}
+	if evt != nil && s.bus != nil {
+		_ = s.bus.Publish(ctx, *evt)
+		_ = s.store.MarkOutboxDispatched(evt.ID)
+	}
+	return rec, nil
+}
+
+// ValidateSkillReferences 强制校验 Skill DAG 仅可引用语义别名 (@Alias)，严禁硬编码底层哈希。
+func ValidateSkillReferences(skill v1.SkillSpec) error {
+	for _, n := range skill.Nodes {
+		if strings.Contains(n.ToolRef, "sha256:") || !strings.Contains(n.ToolRef, "@") {
+			return fmt.Errorf("skill node %q violates alias-only rule: %q must reference @Alias", n.ID, n.ToolRef)
+		}
+	}
+	return nil
+}
+
+func (s *Service) GetArtifact(contentHash string) (store.ArtifactRecord, bool) {
+	return s.store.GetArtifact(contentHash)
+}
+
+func (s *Service) ListArtifacts() []store.ArtifactRecord {
+	return s.store.ListArtifacts()
+}
+
+func (s *Service) ListAttestations(contentHash string) []v1.Attestation {
+	return s.store.ListAttestations(contentHash)
+}
+
+func newAttestationID() string {
+	var b [6]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return fmt.Sprintf("att-%d", time.Now().UnixNano())
+	}
+	return "att-" + hex.EncodeToString(b[:])
+}

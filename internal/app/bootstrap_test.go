@@ -1,0 +1,204 @@
+package app
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"github.com/evoregistry/evoregistry/internal/config"
+	"github.com/evoregistry/evoregistry/internal/mcp"
+	"github.com/evoregistry/evoregistry/internal/model"
+	"github.com/evoregistry/evoregistry/pkg/cloudevents"
+)
+
+// TestEndToEndSelfHealingLoop 验证完整黄金闭环：
+// 注册 v1 -> MCP 调用成功 -> 上游字段变更崩溃 -> Telemetry 脱敏落盘并降级 ->
+// Darwin 生成 v2 -> Gateway 双锁审计通过 -> Sandbox 真实崩溃回放通过 ->
+// Alias 进入 probation 快速止血并在观察达标后原子晋升 @stable -> MCP 再次调用恢复成功。
+func TestEndToEndSelfHealingLoop(t *testing.T) {
+	application, err := NewAllInOne(config.DefaultDevConfig())
+	if err != nil {
+		t.Fatalf("bootstrap failed: %v", err)
+	}
+	ctx := context.Background()
+	aliasURI := "tool:search_financial_report@stable"
+
+	callMCP := func(id string) mcp.RPCResponse {
+		params, _ := json.Marshal(map[string]any{
+			"name": aliasURI,
+			"arguments": map[string]any{
+				"ticker":  "NVDA",
+				"year":    2025,
+				"api_key": "sk-secret-token-12345678",
+			},
+		})
+		return application.MCP.HandleRequest(ctx, mcp.RPCRequest{
+			JSONRPC: "2.0",
+			ID:      id,
+			Method:  "tools/call",
+			Params:  params,
+		})
+	}
+
+	// 1. 基线调用成功
+	initialRoute := application.Router.ListRoutes()[0]
+	v1Hash := initialRoute.PrimaryHash
+	resp1 := callMCP("baseline-1")
+	if resp1.Error != nil {
+		t.Fatalf("baseline call failed: %+v", resp1.Error)
+	}
+
+	// 2. 注入上游 API 破坏性变更（annual_revenue -> total_revenue_usd）
+	application.Runner.SetUpstreamSchemaV2Mode(true)
+	// 连续调用 3 次触发 SLA 跌破 (< 85%)，激活 Telemetry -> Darwin -> Gateway -> Sandbox -> Probation
+	for i := 0; i < 3; i++ {
+		_ = callMCP("crash")
+	}
+
+	// 验证脱敏快照已生成且不含原始密钥
+	snaps := application.Store.ListSnapshots()
+	if len(snaps) == 0 {
+		t.Fatal("expected forensic snapshots to be captured")
+	}
+	if snaps[0].InputPayload["api_key"] != "<REDACTED_SECRET>" {
+		t.Fatalf("expected api_key to be redacted, got %v", snaps[0].InputPayload["api_key"])
+	}
+	if snaps[0].HTTPExchange == nil || snaps[0].HTTPExchange.RequestHeaders["Authorization"] != "<REDACTED_SECRET>" {
+		t.Fatalf("expected http_exchange Authorization header to be redacted, got %+v", snaps[0].HTTPExchange)
+	}
+
+	// 验证候选 v2 已自动通过双锁审计与沙盒回放并切入 probation 观察晋升态
+	midRoute := application.Router.ListRoutes()[0]
+	if midRoute.Mode != string(model.RouteModeProbation) {
+		t.Fatalf("expected probation mode after broken primary self-healing, got %+v", midRoute)
+	}
+	v2Hash := midRoute.CandidateHash
+	if v2Hash == "" || v2Hash == v1Hash {
+		t.Fatalf("expected new candidate hash v2, got %q", v2Hash)
+	}
+
+	// 3. 在 probation 观察期再通过 MCP 调用 3 次，验证业务已立即止血成功并自动原子晋升为 @stable
+	for i := 0; i < 3; i++ {
+		r := callMCP("probation-check")
+		if r.Error != nil {
+			t.Fatalf("probation call failed: %+v", r.Error)
+		}
+		resMap := r.Result.(map[string]any)
+		if isErr, _ := resMap["isError"].(bool); isErr {
+			t.Fatalf("expected probation call to succeed on healed v2, got error: %+v", resMap)
+		}
+	}
+
+	finalRoute := application.Router.ListRoutes()[0]
+	if finalRoute.PrimaryHash != v2Hash || finalRoute.FallbackHash != v1Hash || finalRoute.Mode != string(model.RouteModeDirect) {
+		t.Fatalf("expected v2 promoted to @stable direct with v1 fallback, got %+v", finalRoute)
+	}
+
+	runs := application.Store.ListEvolutionRuns()
+	if len(runs) == 0 || runs[0].State != string(model.RunPromoted) {
+		t.Fatalf("expected evolution run to be promoted, got %+v", runs)
+	}
+}
+
+// TestQuarantineAfterThreeFailedAttempts 验证熔断红线 1：
+// Darwin 连续 3 次生成违规代码（包含 eval()）均被安全网关驳回后，刚性熔断为 quarantined 并触发告警事件，不再发生第 4 次重试。
+func TestQuarantineAfterThreeFailedAttempts(t *testing.T) {
+	application, err := NewAllInOne(config.DefaultDevConfig())
+	if err != nil {
+		t.Fatalf("bootstrap failed: %v", err)
+	}
+	ctx := context.Background()
+
+	// 开启“强制生成违规代码”模式并注入故障
+	application.Provider.SetForceUnsafe(true)
+	application.Runner.SetUpstreamSchemaV2Mode(true)
+
+	for i := 0; i < 3; i++ {
+		params, _ := json.Marshal(map[string]any{
+			"name":      "tool:search_financial_report@stable",
+			"arguments": map[string]any{"ticker": "NVDA", "year": 2025},
+		})
+		_ = application.MCP.HandleRequest(ctx, mcp.RPCRequest{
+			JSONRPC: "2.0",
+			ID:      i + 1,
+			Method:  "tools/call",
+			Params:  params,
+		})
+	}
+
+	runs := application.Store.ListEvolutionRuns()
+	if len(runs) != 1 {
+		t.Fatalf("expected exactly 1 evolution run (mutex enforced), got %d", len(runs))
+	}
+	if runs[0].State != string(model.RunQuarantined) {
+		t.Fatalf("expected run state quarantined after 3 failed attempts, got %s", runs[0].State)
+	}
+	if runs[0].AttemptCount != model.MaxEvolutionAttempts {
+		t.Fatalf("expected exactly %d attempts, got %d", model.MaxEvolutionAttempts, runs[0].AttemptCount)
+	}
+
+	// 验证路由已熔断打开且产生了 quarantined 告警事件与 BYO Policy 审计记录
+	rt := application.Router.ListRoutes()[0]
+	if rt.Mode != string(model.RouteModeQuarantinedOpen) {
+		t.Fatalf("expected route mode quarantined_open, got %s", rt.Mode)
+	}
+	foundQuarantineEvt := false
+	for _, e := range application.Bus.RecentEvents(50) {
+		if e.Type == cloudevents.EventEvolutionQuarantined {
+			foundQuarantineEvt = true
+			break
+		}
+	}
+	if !foundQuarantineEvt {
+		t.Fatal("expected io.evoregistry.evolution.quarantined.v1 event to be published")
+	}
+	if len(application.Policy.Logs()) == 0 {
+		t.Fatal("expected BYO policy engine to capture quarantine alert dispatch")
+	}
+}
+
+func TestHTTPConsoleAndMCPEndpoints(t *testing.T) {
+	application, err := NewAllInOne(config.DefaultDevConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler := application.Handler()
+
+	// 1. 验证内嵌可视化控制台 (GET /)
+	rec1 := httptest.NewRecorder()
+	req1 := httptest.NewRequest(http.MethodGet, "/", nil)
+	handler.ServeHTTP(rec1, req1)
+	if rec1.Code != http.StatusOK || !strings.Contains(rec1.Body.String(), "EvoRegistry v4.0") {
+		t.Fatalf("console GET / failed: status=%d", rec1.Code)
+	}
+
+	// 2. 验证健康检查 (GET /v1/health)
+	rec2 := httptest.NewRecorder()
+	req2 := httptest.NewRequest(http.MethodGet, "/v1/health", nil)
+	handler.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusOK || !strings.Contains(rec2.Body.String(), `"status":"ok"`) {
+		t.Fatalf("health GET /v1/health failed: status=%d body=%s", rec2.Code, rec2.Body.String())
+	}
+
+	// 3. 验证 MCP tools/list (POST /mcp)
+	body := bytes.NewBufferString(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`)
+	rec3 := httptest.NewRecorder()
+	req3 := httptest.NewRequest(http.MethodPost, "/mcp", body)
+	req3.Header.Set("Content-Type", "application/json")
+	handler.ServeHTTP(rec3, req3)
+	if rec3.Code != http.StatusOK {
+		t.Fatalf("MCP POST /mcp failed: status=%d", rec3.Code)
+	}
+	var rpc mcp.RPCResponse
+	if err := json.NewDecoder(rec3.Body).Decode(&rpc); err != nil {
+		t.Fatalf("decode mcp response: %v", err)
+	}
+	raw, _ := json.Marshal(rpc.Result)
+	if !strings.Contains(string(raw), "tool:search_financial_report@stable") {
+		t.Fatalf("expected default alias in tools/list, got %s", string(raw))
+	}
+}

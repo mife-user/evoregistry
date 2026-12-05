@@ -1,0 +1,17 @@
+# 构建产物与本地运行数据
+bin/
+data/
+*.exe
+*.out
+*.test
+*.log
+*.wal
+*.jsonl
+.env
+.env.local
+
+# IDE 与编辑器临时文件
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db

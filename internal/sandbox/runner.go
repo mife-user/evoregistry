@@ -1,0 +1,204 @@
+package sandbox
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/evoregistry/evoregistry/internal/alias"
+	"github.com/evoregistry/evoregistry/internal/events"
+	"github.com/evoregistry/evoregistry/internal/ledger"
+	"github.com/evoregistry/evoregistry/internal/model"
+	"github.com/evoregistry/evoregistry/internal/runtime"
+	"github.com/evoregistry/evoregistry/internal/store"
+	v1 "github.com/evoregistry/evoregistry/pkg/api/v1"
+	"github.com/evoregistry/evoregistry/pkg/cloudevents"
+)
+
+// SandboxDriver 抽象三级隔离沙盒驱动接口：
+// Tier 0: LocalSubprocessDriver (Windows/macOS/Linux 本地研发)
+// Tier 1: ContainerDriver (Docker/Podman)
+// Tier 2: MicroVMDriver (Firecracker/gVisor/Wasmtime)
+type SandboxDriver interface {
+	Name() string
+	Replay(ctx context.Context, artifact v1.ToolArtifact, input map[string]any) runtime.ExecutionResult
+}
+
+// LocalDriver 基于受控本地执行器实现跨平台 Tier 0 回放驱动。
+type LocalDriver struct {
+	executor runtime.ToolExecutor
+}
+
+func NewLocalDriver(exec runtime.ToolExecutor) *LocalDriver {
+	return &LocalDriver{executor: exec}
+}
+
+func (d *LocalDriver) Name() string { return "tier0-local-subprocess" }
+
+func (d *LocalDriver) Replay(ctx context.Context, artifact v1.ToolArtifact, input map[string]any) runtime.ExecutionResult {
+	timeout := artifact.RuntimeFingerprint.TimeoutMS
+	if timeout <= 0 {
+		timeout = 5000
+	}
+	tCtx, cancel := context.WithTimeout(ctx, time.Duration(timeout)*time.Millisecond)
+	defer cancel()
+	return d.executor.Execute(tCtx, artifact, input)
+}
+
+// Runner 是验证面“阅后即焚试车场”，负责拉取真实崩溃现场快照对候选制品执行回放验证与契约断言。
+type Runner struct {
+	driver SandboxDriver
+	store  store.Store
+	ledger *ledger.Service
+	router *alias.Router
+}
+
+func NewRunner(driver SandboxDriver, st store.Store, led *ledger.Service, rt *alias.Router) *Runner {
+	return &Runner{
+		driver: driver,
+		store:  st,
+		ledger: led,
+		router: rt,
+	}
+}
+
+func (r *Runner) RegisterSubscriptions(bus events.EventBus) {
+	bus.Subscribe(cloudevents.EventArtifactAuditPassed, r.HandleAuditPassed)
+}
+
+// HandleAuditPassed 消费静态审计通过事件，执行真实崩溃现场流量回放并决定是否推进至 active 及开启灰度/观察晋升。
+func (r *Runner) HandleAuditPassed(ctx context.Context, evt cloudevents.Event) error {
+	contentHash, _ := evt.Data["content_hash"].(string)
+	runID, _ := evt.Data["run_id"].(string)
+
+	rec, ok := r.store.GetArtifact(contentHash)
+	if !ok {
+		return fmt.Errorf("sandbox: artifact %s not found", contentHash)
+	}
+
+	// 1. 准备回放输入：优先使用父版本真实崩溃快照的 InputPayload
+	replayInput := map[string]any{"ticker": "NVDA", "year": 2025}
+	incidentID := "synthetic-baseline"
+	if rec.Artifact.ParentHash != "" {
+		if snap, found := r.store.LatestSnapshotForHash(rec.Artifact.ParentHash); found {
+			replayInput = snap.InputPayload
+			incidentID = snap.IncidentID
+		}
+	}
+
+	// 2. 在隔离沙盒驱动中执行真实流量回放
+	execRes := r.driver.Replay(ctx, rec.Artifact, replayInput)
+
+	// 3. 多维断言判定（退出状态 + 超时边界 + 输出必填字段契约）
+	var failures []string
+	if !execRes.Success {
+		failures = append(failures, fmt.Sprintf("execution failed: %s - %s", execRes.ErrorType, execRes.ErrorMessage))
+	}
+	if rec.Artifact.RuntimeFingerprint.TimeoutMS > 0 && execRes.DurationMS > int64(rec.Artifact.RuntimeFingerprint.TimeoutMS) {
+		failures = append(failures, fmt.Sprintf("timeout exceeded: %dms > %dms", execRes.DurationMS, rec.Artifact.RuntimeFingerprint.TimeoutMS))
+	}
+	if execRes.Success {
+		for _, reqField := range requiredFields(rec.Artifact.Contract.OutputSchema) {
+			if _, exists := execRes.Output[reqField]; !exists {
+				failures = append(failures, fmt.Sprintf("output contract violation: missing required field %q", reqField))
+			}
+		}
+	}
+
+	if len(failures) > 0 {
+		att := &v1.Attestation{
+			ContentHash: contentHash,
+			Stage:       "sandbox_runner",
+			Verdict:     "failed",
+			Summary:     strings.Join(failures, "; "),
+			Details: map[string]any{
+				"driver":      r.driver.Name(),
+				"incident_id": incidentID,
+				"stderr_tail": execRes.StackTrace,
+				"failures":    failures,
+			},
+			IssuedBy: "evoregistry-sandbox",
+		}
+		failEvt := cloudevents.NewEvent(
+			cloudevents.EventArtifactTestFailed,
+			"evoregistry://verify/sandbox",
+			contentHash,
+			map[string]any{
+				"content_hash":    contentHash,
+				"tool_name":       rec.Artifact.Name,
+				"parent_hash":     rec.Artifact.ParentHash,
+				"run_id":          runID,
+				"stderr_tail":     execRes.StackTrace,
+				"contract_errors": failures,
+			},
+		)
+		_, err := r.ledger.TransitionWithAttestation(ctx, contentHash, model.ArtifactTestFailed, att, &failEvt)
+		return err
+	}
+
+	// 回放通过：签发 Attestation 推进至 active，并依据主版本当前健康度自动启动灰度或 Probation 观察晋升
+	att := &v1.Attestation{
+		ContentHash: contentHash,
+		Stage:       "sandbox_runner",
+		Verdict:     "passed",
+		Summary:     fmt.Sprintf("forensic replay (%s) passed in %dms via %s", incidentID, execRes.DurationMS, r.driver.Name()),
+		Details: map[string]any{
+			"driver":      r.driver.Name(),
+			"incident_id": incidentID,
+			"duration_ms": execRes.DurationMS,
+		},
+		IssuedBy: "evoregistry-sandbox",
+	}
+	passEvt := cloudevents.NewEvent(
+		cloudevents.EventArtifactTestPassed,
+		"evoregistry://verify/sandbox",
+		contentHash,
+		map[string]any{
+			"content_hash": contentHash,
+			"tool_name":    rec.Artifact.Name,
+			"parent_hash":  rec.Artifact.ParentHash,
+			"run_id":       runID,
+			"incident_id":  incidentID,
+			"duration_ms":  execRes.DurationMS,
+		},
+	)
+	if _, err := r.ledger.TransitionWithAttestation(ctx, contentHash, model.ArtifactActive, att, &passEvt); err != nil {
+		return err
+	}
+
+	if r.router != nil {
+		if route, found := r.router.FindAliasByTool(rec.Artifact.Name); found {
+			primaryHealthy := true
+			if pRec, ok := r.store.GetArtifact(route.PrimaryHash); ok && pRec.State != model.ArtifactActive {
+				primaryHealthy = false
+			}
+			_, _ = r.router.StartCandidateRollout(ctx, route.AliasURI, contentHash, primaryHealthy, 5)
+		}
+	}
+	return nil
+}
+
+func requiredFields(schema map[string]any) []string {
+	if schema == nil {
+		return nil
+	}
+	raw, ok := schema["required"]
+	if !ok {
+		return nil
+	}
+	switch vals := raw.(type) {
+	case []string:
+		return vals
+	case []any:
+		out := make([]string, 0, len(vals))
+		for _, v := range vals {
+			if s, ok := v.(string); ok {
+				out = append(out, s)
+			}
+		}
+		return out
+	default:
+		return nil
+	}
+}

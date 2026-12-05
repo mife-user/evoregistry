@@ -85,7 +85,7 @@ flowchart LR
 
 **待推进的 MVP 硬化任务**：
 - [x] **P1-09** `✅ 已完成 (2026-12-05)`：实现跨平台真实 Python/Node 受限子进程执行驱动（环境变量白名单清洗、临时目录隔离、超时强杀与 `stdout/stderr` 采集），替换演示模拟执行器 → [subprocess_runner.go](file:///D:/vscode/AI/Evoregistry/internal/runtime/subprocess_runner.go)
-- [ ] **P1-10** `⏳ 待启动`：将 [proxy.go](file:///D:/vscode/AI/Evoregistry/internal/egress/proxy.go) 升级为本地独立监听的 HTTP/HTTPS CONNECT 透明出向代理，通过 `HTTP_PROXY` 注入沙盒与生产子进程实现 L2 运行时拦截与真实抓包
+- [-] **P1-10** `🚧 进行中`：将 [proxy.go](file:///D:/vscode/AI/Evoregistry/internal/egress/proxy.go) 升级为本地独立监听的 HTTP/HTTPS CONNECT 透明出向代理，通过 `HTTP_PROXY` 注入沙盒与生产子进程实现 L2 运行时拦截与真实抓包
 - [ ] **P1-11** `⏳ 待启动`：实现真实 OpenAI / Anthropic 兼容 HTTP `LLMProvider`（支持环境变量配置 API Key、结构化 JSON Patch 提取与超时重试），并补充安全网关调用隔离态 `python -I` AST 解析增强
 - [ ] **P1-12** `⏳ 待启动`：补充 Go Benchmark 性能压测套件（验证路由解析 `P99 < 1ms`、回滚 `< 50ms`、常驻内存 `< 64MB`）及宿主本地浏览器 `--dev` 完整验收
 

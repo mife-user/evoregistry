@@ -46,6 +46,7 @@ func runServer(args []string) {
 	addr := fs.String("addr", "127.0.0.1:8080", "HTTP 控制面与 MCP 监听地址")
 	walPath := fs.String("wal", "", "可选本地 JSONL WAL 持久化路径（留空则纯内存运行）")
 	executorMode := fs.String("executor", "mock", "工具执行驱动模式：mock（内置演示模拟）或 subprocess（真实 Python/Node 子进程）")
+	egressAddr := fs.String("egress-addr", "127.0.0.1:0", "透明出向代理监听地址（subprocess 模式自动启用）")
 	_ = fs.Parse(args)
 
 	cfg := config.DefaultDevConfig()
@@ -56,6 +57,9 @@ func runServer(args []string) {
 	cfg.WALPath = *walPath
 	if *executorMode != "" {
 		cfg.ExecutorMode = *executorMode
+	}
+	if *egressAddr != "" {
+		cfg.EgressProxyAddr = *egressAddr
 	}
 
 	application, err := app.NewAllInOne(cfg)
@@ -91,6 +95,7 @@ func runServer(args []string) {
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	_ = srv.Shutdown(shutdownCtx)
+	_ = application.Close(shutdownCtx)
 	slog.Info("EvoRegistry 已安全退出")
 }
 
@@ -109,9 +114,11 @@ func runMCPStdio(args []string) {
 		os.Exit(1)
 	}
 	if err := application.MCP.ServeStdio(context.Background(), os.Stdin, os.Stdout); err != nil {
+		_ = application.Close(context.Background())
 		fmt.Fprintf(os.Stderr, "mcp-stdio error: %v\n", err)
 		os.Exit(1)
 	}
+	_ = application.Close(context.Background())
 }
 
 func runSplitComponentPlaceholder(component string, args []string) {

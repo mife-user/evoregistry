@@ -218,6 +218,10 @@ func TestSubprocessModeMCPAndSandboxExecution(t *testing.T) {
 		t.Fatalf("bootstrap subprocess mode failed: %v", err)
 	}
 	ctx := context.Background()
+	defer application.Close(ctx)
+	if application.EgressProxy == nil || application.EgressProxy.Addr() == "" {
+		t.Fatalf("expected transparent egress proxy started in subprocess mode")
+	}
 
 	art := v1.ToolArtifact{
 		Name:            "tool:py_revenue_calc",

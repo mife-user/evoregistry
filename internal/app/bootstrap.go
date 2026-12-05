@@ -11,6 +11,7 @@ import (
 	"github.com/evoregistry/evoregistry/internal/alias"
 	"github.com/evoregistry/evoregistry/internal/config"
 	"github.com/evoregistry/evoregistry/internal/darwin"
+	"github.com/evoregistry/evoregistry/internal/egress"
 	"github.com/evoregistry/evoregistry/internal/events"
 	"github.com/evoregistry/evoregistry/internal/gateway"
 	"github.com/evoregistry/evoregistry/internal/ledger"
@@ -29,21 +30,44 @@ const Version = "0.1.0-mvp (arch-v4.0)"
 
 // Application 聚合四平面六组件，支撑 --dev 单进程 All-in-One 模式与全链路端到端验证。
 type Application struct {
-	Config     config.Config
-	Store      store.Store
-	Bus        events.EventBus
-	Ledger     *ledger.Service
-	Router     *alias.Router
-	Runner     *runtime.LocalRunner
-	Subprocess *runtime.SubprocessExecutor
-	Executor   runtime.ToolExecutor
-	Gateway    *gateway.SecurityGateway
-	Sandbox    *sandbox.Runner
-	Telemetry  *telemetry.Collector
-	Provider   *darwin.DeterministicRepairProvider
-	Darwin     *darwin.Worker
-	Policy     *policy.Engine
-	MCP        *mcp.Server
+	Config      config.Config
+	Store       store.Store
+	Bus         events.EventBus
+	Ledger      *ledger.Service
+	Router      *alias.Router
+	Runner      *runtime.LocalRunner
+	Subprocess  *runtime.SubprocessExecutor
+	Executor    runtime.ToolExecutor
+	VCR         *egress.VCRStore
+	EgressProxy *egress.TransparentProxy
+	Gateway     *gateway.SecurityGateway
+	Sandbox     *sandbox.Runner
+	Telemetry   *telemetry.Collector
+	Provider    *darwin.DeterministicRepairProvider
+	Darwin      *darwin.Worker
+	Policy      *policy.Engine
+	MCP         *mcp.Server
+}
+
+type proxyEgressHook struct {
+	proxy *egress.TransparentProxy
+}
+
+func (h *proxyEgressHook) Prepare(artifact v1.ToolArtifact, replayVCR bool) (*runtime.EgressSession, error) {
+	sessID, proxyURL, err := h.proxy.StartSession(artifact, replayVCR)
+	if err != nil {
+		return nil, err
+	}
+	return &runtime.EgressSession{
+		ProxyURL: proxyURL,
+		Finish: func() runtime.EgressSummary {
+			sum := h.proxy.EndSession(sessID)
+			return runtime.EgressSummary{
+				LastExchange: sum.LastExchange,
+				BlockedError: sum.BlockedError,
+			}
+		},
+	}, nil
 }
 
 // NewAllInOne 组装完整的本地多组件闭环实例，并预置一条示例财务查询工具基线。
@@ -56,13 +80,31 @@ func NewAllInOne(cfg config.Config) (*Application, error) {
 	led := ledger.NewService(st, bus)
 	rt := alias.NewRouter(st, bus)
 	mockRunner := runtime.NewLocalRunner()
-	subExec := runtime.NewSubprocessExecutor(runtime.SubprocessConfig{})
 
 	execMode := strings.TrimSpace(cfg.ExecutorMode)
 	if execMode == "" {
 		execMode = "mock"
 	}
 	cfg.ExecutorMode = execMode
+
+	vcr := egress.NewVCRStore()
+	var egressProxy *egress.TransparentProxy
+	var egressHook runtime.EgressHook
+	if cfg.EnableEgressProxy || execMode == "subprocess" {
+		egressAddr := strings.TrimSpace(cfg.EgressProxyAddr)
+		if egressAddr == "" {
+			egressAddr = "127.0.0.1:0"
+		}
+		egressProxy = egress.NewTransparentProxy(vcr)
+		if err := egressProxy.Start(egressAddr); err != nil {
+			return nil, fmt.Errorf("start egress proxy on %s: %w", egressAddr, err)
+		}
+		egressHook = &proxyEgressHook{proxy: egressProxy}
+	}
+
+	subExec := runtime.NewSubprocessExecutor(runtime.SubprocessConfig{
+		Egress: egressHook,
+	})
 
 	var prodExec runtime.ToolExecutor = mockRunner
 	var sbExec runtime.ToolExecutor = mockRunner
@@ -74,6 +116,9 @@ func NewAllInOne(cfg config.Config) (*Application, error) {
 		sbExec = subExec.WithReplayVCR(true)
 		driverName = "tier0-local-subprocess"
 	default:
+		if egressProxy != nil {
+			_ = egressProxy.Close(context.Background())
+		}
 		return nil, fmt.Errorf("unsupported executor_mode %q (expected mock or subprocess)", cfg.ExecutorMode)
 	}
 
@@ -100,27 +145,38 @@ func NewAllInOne(cfg config.Config) (*Application, error) {
 	pol.RegisterSubscriptions(bus)
 
 	app := &Application{
-		Config:     cfg,
-		Store:      st,
-		Bus:        bus,
-		Ledger:     led,
-		Router:     rt,
-		Runner:     mockRunner,
-		Subprocess: subExec,
-		Executor:   prodExec,
-		Gateway:    gw,
-		Sandbox:    sb,
-		Telemetry:  tel,
-		Provider:   prov,
-		Darwin:     dw,
-		Policy:     pol,
-		MCP:        mcpSrv,
+		Config:      cfg,
+		Store:       st,
+		Bus:         bus,
+		Ledger:      led,
+		Router:      rt,
+		Runner:      mockRunner,
+		Subprocess:  subExec,
+		Executor:    prodExec,
+		VCR:         vcr,
+		EgressProxy: egressProxy,
+		Gateway:     gw,
+		Sandbox:     sb,
+		Telemetry:   tel,
+		Provider:    prov,
+		Darwin:      dw,
+		Policy:      pol,
+		MCP:         mcpSrv,
 	}
 
 	if err := app.seedDefaultDemoTool(); err != nil {
+		_ = app.Close(context.Background())
 		return nil, err
 	}
 	return app, nil
+}
+
+// Close 优雅释放后台监听资源（例如透明出向代理）。
+func (a *Application) Close(ctx context.Context) error {
+	if a.EgressProxy != nil {
+		return a.EgressProxy.Close(ctx)
+	}
+	return nil
 }
 
 func (a *Application) seedDefaultDemoTool() error {
@@ -185,6 +241,10 @@ func (a *Application) Handler() http.Handler {
 	}
 
 	mux.HandleFunc("GET /v1/health", func(w http.ResponseWriter, r *http.Request) {
+		egressStatus := "disabled"
+		if a.EgressProxy != nil {
+			egressStatus = "ready (" + a.EgressProxy.Addr() + ")"
+		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"status":        "ok",
 			"mode":          a.Config.Mode,
@@ -194,6 +254,7 @@ func (a *Application) Handler() http.Handler {
 				"ledger_core":      "ready",
 				"alias_router":     "ready",
 				"mcp_gateway":      "ready",
+				"egress_proxy":     egressStatus,
 				"security_gateway": "ready",
 				"sandbox_runner":   "ready",
 				"telemetry":        "ready",

@@ -63,6 +63,10 @@ func (g *SecurityGateway) HandleDraftCreated(ctx context.Context, evt cloudevent
 	if !ok {
 		return fmt.Errorf("gateway: artifact %s not found", contentHash)
 	}
+	// 幂等保护：若 Outbox 重试投递到达时该制品已离开待审计态，直接跳过避免重复签发证明或非法状态跃迁。
+	if rec.State != model.ArtifactPendingAudit && rec.State != model.ArtifactDraft {
+		return nil
+	}
 
 	var parentArt v1.ToolArtifact
 	if rec.Artifact.ParentHash != "" {

@@ -90,6 +90,10 @@ func (r *Runner) HandleAuditPassed(ctx context.Context, evt cloudevents.Event) e
 	if !ok {
 		return fmt.Errorf("sandbox: artifact %s not found", contentHash)
 	}
+	// 幂等保护：若 Outbox 重试投递到达时该制品已推进离开 testing 态，直接跳过避免重复回放。
+	if rec.State != model.ArtifactTesting {
+		return nil
+	}
 
 	// 1. 准备回放输入：优先使用父版本真实崩溃快照的 InputPayload
 	replayInput := map[string]any{"ticker": "NVDA", "year": 2025}

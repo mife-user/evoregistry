@@ -15,12 +15,23 @@ type ArtifactRecord struct {
 	UpdatedAt time.Time           `json:"updated_at"`
 }
 
+// Outbox 状态常量。
+const (
+	OutboxStatusPending    = "pending"
+	OutboxStatusDispatched = "dispatched"
+	OutboxStatusDeadLetter = "dead_letter"
+)
+
 // OutboxRecord 事务性发件箱记录，防止状态更新与事件发送双写不一致。
 type OutboxRecord struct {
-	Event        cloudevents.Event `json:"event"`
-	Status       string            `json:"status"` // pending | dispatched
-	CreatedAt    time.Time         `json:"created_at"`
-	DispatchedAt *time.Time        `json:"dispatched_at,omitempty"`
+	Event         cloudevents.Event `json:"event"`
+	Status        string            `json:"status"` // pending | dispatched | dead_letter
+	RetryCount    int               `json:"retry_count,omitempty"`
+	LastError     string            `json:"last_error,omitempty"`
+	NextAttemptAt *time.Time        `json:"next_attempt_at,omitempty"`
+	CreatedAt     time.Time         `json:"created_at"`
+	UpdatedAt     time.Time         `json:"updated_at,omitempty"`
+	DispatchedAt  *time.Time        `json:"dispatched_at,omitempty"`
 }
 
 // Store 抽象控制面持久化接口，便于在 MemoryWAL / SQLite / PostgreSQL 之间无缝替换。
@@ -45,5 +56,9 @@ type Store interface {
 	ListEvolutionRuns() []v1.EvolutionRun
 
 	ListOutbox() []OutboxRecord
+	GetOutbox(eventID string) (OutboxRecord, bool)
+	ListPendingOutbox(now time.Time) []OutboxRecord
 	MarkOutboxDispatched(eventID string) error
+	RecordOutboxFailure(eventID, lastErr string, nextAttempt time.Time, maxRetries int) (OutboxRecord, error)
+	RequeueDeadLetter(eventID string) (OutboxRecord, error)
 }

@@ -11,11 +11,14 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/evoregistry/evoregistry/internal/config"
+	"github.com/evoregistry/evoregistry/internal/ledger"
 	"github.com/evoregistry/evoregistry/internal/mcp"
 	"github.com/evoregistry/evoregistry/internal/model"
 	"github.com/evoregistry/evoregistry/internal/runtime"
+	"github.com/evoregistry/evoregistry/internal/store"
 	v1 "github.com/evoregistry/evoregistry/pkg/api/v1"
 	"github.com/evoregistry/evoregistry/pkg/cloudevents"
 	"github.com/evoregistry/evoregistry/web/console"
@@ -488,5 +491,142 @@ func TestConsoleEmbeddedScriptAndAllRESTEndpoints(t *testing.T) {
 	}
 	if recQ.Code != http.StatusOK || json.Unmarshal(recQ.Body.Bytes(), &demoQ) != nil || len(demoQ.EvolutionRuns) != 1 || demoQ.EvolutionRuns[0].State != string(model.RunQuarantined) {
 		t.Fatalf("POST /v1/demo/trigger-evolution quarantine failed: %d %s", recQ.Code, recQ.Body.String())
+	}
+}
+
+// TestOutboxCrashRecoveryAndIdempotentHandlers 验证进程在写完 WAL 与 Outbox 后立刻“断电重启”，
+// 新实例启动时 OutboxRelay 自动补偿派发遗留事件推进 Gateway -> Sandbox -> active，且重复投递幂等无异常。
+func TestOutboxCrashRecoveryAndIdempotentHandlers(t *testing.T) {
+	walPath := filepath.Join(t.TempDir(), "crash-recovery.wal.jsonl")
+
+	// 1. 模拟崩溃前：Ledger 无总线连接，仅完成 ArtifactPendingAudit + pending Outbox 原子写盘
+	stBefore, err := store.NewMemoryWALStore(walPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ledBefore := ledger.NewService(stBefore, nil)
+	art := v1.ToolArtifact{
+		Name:            "tool:crash_recovery_demo",
+		CreatedBy:       "human:crash-test",
+		ActorRole:       v1.ActorHuman,
+		SideEffectLevel: v1.SideEffectReadOnly,
+		RuntimeFingerprint: v1.RuntimeFingerprint{
+			BaseImage: "python:3.11-slim",
+			TimeoutMS: 5000,
+		},
+		SecurityManifest: v1.SecurityManifest{
+			EgressAllowlist: []string{`^https://api\.sec\.gov/v1/.*`},
+		},
+		Contract: v1.ContractSpec{
+			InputSchema:  map[string]any{"type": "object"},
+			OutputSchema: map[string]any{"type": "object", "required": []string{"revenue_usd", "source_url"}},
+		},
+		Payload: v1.ToolPayload{
+			Entrypoint: "main:execute",
+			SourceCode: `def execute(params):
+    return {"revenue_usd": 42, "source_url": "https://api.sec.gov/v1/company/NVDA/financials"}
+`,
+		},
+	}
+	pendingRec, err := ledBefore.SubmitArtifact(context.Background(), art, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pendingRec.State != model.ArtifactPendingAudit {
+		t.Fatalf("expected pre-crash state pending_audit, got %s", pendingRec.State)
+	}
+	draftEvt := stBefore.ListOutbox()[0].Event
+
+	// 2. 模拟进程重启：从同一 WAL 启动完整 Application，OutboxRelay 自动补偿完成审计与沙盒回放
+	cfg := config.DefaultDevConfig()
+	cfg.WALPath = walPath
+	restartedApp, err := NewAllInOne(cfg)
+	if err != nil {
+		t.Fatalf("restart NewAllInOne failed: %v", err)
+	}
+	defer restartedApp.Close(context.Background())
+
+	recovered, ok := restartedApp.Ledger.GetArtifact(pendingRec.Artifact.ContentHash)
+	if !ok || recovered.State != model.ArtifactActive {
+		t.Fatalf("expected crashed pending_audit artifact to recover to active, got ok=%v state=%s", ok, recovered.State)
+	}
+	ob, ok := restartedApp.Store.GetOutbox(draftEvt.ID)
+	if !ok || ob.Status != store.OutboxStatusDispatched {
+		t.Fatalf("expected pre-crash outbox event dispatched, got ok=%v ob=%+v", ok, ob)
+	}
+	attsBefore := restartedApp.Ledger.ListAttestations(pendingRec.Artifact.ContentHash)
+	if len(attsBefore) != 2 {
+		t.Fatalf("expected exactly 2 attestations (gateway + sandbox), got %d", len(attsBefore))
+	}
+
+	// 3. 幂等性验证：重复投递 draft_created 与 audit_passed 不产生重复 attestation 或报错
+	if err := restartedApp.Gateway.HandleDraftCreated(context.Background(), draftEvt); err != nil {
+		t.Fatalf("idempotent HandleDraftCreated failed: %v", err)
+	}
+	if err := restartedApp.Sandbox.HandleAuditPassed(context.Background(), cloudevents.NewEvent(
+		cloudevents.EventArtifactAuditPassed,
+		"test",
+		pendingRec.Artifact.ContentHash,
+		map[string]any{"content_hash": pendingRec.Artifact.ContentHash},
+	)); err != nil {
+		t.Fatalf("idempotent HandleAuditPassed failed: %v", err)
+	}
+	if attsAfter := restartedApp.Ledger.ListAttestations(pendingRec.Artifact.ContentHash); len(attsAfter) != len(attsBefore) {
+		t.Fatalf("expected no duplicate attestations on redelivery, got %d -> %d", len(attsBefore), len(attsAfter))
+	}
+
+	// 4. 验证 /v1/outbox 与 /v1/outbox/{id}/replay REST 端点
+	h := restartedApp.Handler()
+	reqList := httptest.NewRequest(http.MethodGet, "/v1/outbox", nil)
+	recList := httptest.NewRecorder()
+	h.ServeHTTP(recList, reqList)
+	if recList.Code != http.StatusOK || !strings.Contains(recList.Body.String(), `"records"`) {
+		t.Fatalf("GET /v1/outbox failed: %d %s", recList.Code, recList.Body.String())
+	}
+
+	// 注入一条 dead_letter 记录后通过 REST API 重放
+	dlEvt := cloudevents.NewEvent(cloudevents.EventArtifactDraftCreated, "test", pendingRec.Artifact.ContentHash, map[string]any{
+		"content_hash": pendingRec.Artifact.ContentHash,
+	})
+	dlArt := art
+	dlArt.Name = "tool:rest_dl_replay"
+	dlArt.Payload.SourceCode = "def execute(p): return {'revenue_usd': 1, 'source_url': 'https://api.sec.gov/v1/x'}"
+	stMem, _ := restartedApp.Store.(*store.MemoryWALStore)
+	if stMem != nil {
+		// 直接使用 store 写入一条 pending outbox 并推进到 dead_letter
+		_ = stMem.PutArtifact(store.ArtifactRecord{
+			Artifact: v1.ToolArtifact{
+				ContentHash:     "sha256:rest-dl-replay",
+				Name:            dlArt.Name,
+				ActorRole:       v1.ActorHuman,
+				SideEffectLevel: v1.SideEffectReadOnly,
+				CreatedAt:       time.Now().UTC(),
+				SecurityManifest: v1.SecurityManifest{
+					EgressAllowlist: []string{`^https://api\.sec\.gov/v1/.*`},
+				},
+				Contract: art.Contract,
+				Payload:  dlArt.Payload,
+			},
+			State: model.ArtifactPendingAudit,
+		}, &dlEvt)
+		_, _ = stMem.RecordOutboxFailure(dlEvt.ID, "forced dl", time.Now().UTC(), 1)
+	}
+
+	reqReplay := httptest.NewRequest(http.MethodPost, "/v1/outbox/"+dlEvt.ID+"/replay", nil)
+	recReplay := httptest.NewRecorder()
+	h.ServeHTTP(recReplay, reqReplay)
+	if recReplay.Code != http.StatusOK {
+		t.Fatalf("POST /v1/outbox/{id}/replay failed: %d %s", recReplay.Code, recReplay.Body.String())
+	}
+	var replayed store.OutboxRecord
+	if err := json.Unmarshal(recReplay.Body.Bytes(), &replayed); err != nil || replayed.Status != store.OutboxStatusDispatched {
+		t.Fatalf("expected replayed outbox record dispatched, got err=%v rec=%+v", err, replayed)
+	}
+
+	req404 := httptest.NewRequest(http.MethodPost, "/v1/outbox/evt-does-not-exist/replay", nil)
+	rec404 := httptest.NewRecorder()
+	h.ServeHTTP(rec404, req404)
+	if rec404.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for unknown outbox replay, got %d", rec404.Code)
 	}
 }

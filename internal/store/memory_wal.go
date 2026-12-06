@@ -149,8 +149,8 @@ func (s *MemoryWALStore) replayWAL() error {
 		case "outbox":
 			var ob OutboxRecord
 			if json.Unmarshal(e.Data, &ob) == nil && ob.Event.ID != "" {
-				// 保持单调性：已派发记录不被较旧的 pending 覆盖
-				if existing, ok := s.outbox[ob.Event.ID]; ok && existing.Status == "dispatched" && ob.Status != "dispatched" {
+				// 保持单调性：已派发记录不被较旧的 pending/dead_letter 覆盖
+				if existing, ok := s.outbox[ob.Event.ID]; ok && existing.Status == OutboxStatusDispatched && ob.Status != OutboxStatusDispatched {
 					continue
 				}
 				s.outbox[ob.Event.ID] = ob
@@ -174,8 +174,9 @@ func (s *MemoryWALStore) PutArtifact(rec ArtifactRecord, outbox *cloudevents.Eve
 	if outbox != nil {
 		recOb := OutboxRecord{
 			Event:     *outbox,
-			Status:    "pending",
+			Status:    OutboxStatusPending,
 			CreatedAt: now,
+			UpdatedAt: now,
 		}
 		ob = &recOb
 		batch = append(batch, walRecord{kind: "outbox", payload: recOb})
@@ -233,8 +234,9 @@ func (s *MemoryWALStore) UpdateArtifactState(contentHash string, to model.Artifa
 	if outbox != nil {
 		recOb := OutboxRecord{
 			Event:     *outbox,
-			Status:    "pending",
+			Status:    OutboxStatusPending,
 			CreatedAt: now,
+			UpdatedAt: now,
 		}
 		ob = &recOb
 		batch = append(batch, walRecord{kind: "outbox", payload: recOb})
@@ -375,7 +377,39 @@ func (s *MemoryWALStore) ListOutbox() []OutboxRecord {
 	defer s.mu.RUnlock()
 	out := make([]OutboxRecord, 0, len(s.outbox))
 	for _, o := range s.outbox {
-		out = append(out, o)
+		out = append(out, cloneOutboxRecord(o))
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].CreatedAt.Before(out[j].CreatedAt)
+		}
+		return out[i].Event.ID < out[j].Event.ID
+	})
+	return out
+}
+
+func (s *MemoryWALStore) GetOutbox(eventID string) (OutboxRecord, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	rec, ok := s.outbox[eventID]
+	if !ok {
+		return OutboxRecord{}, false
+	}
+	return cloneOutboxRecord(rec), true
+}
+
+func (s *MemoryWALStore) ListPendingOutbox(now time.Time) []OutboxRecord {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]OutboxRecord, 0)
+	for _, o := range s.outbox {
+		if o.Status != OutboxStatusPending {
+			continue
+		}
+		if o.NextAttemptAt != nil && o.NextAttemptAt.After(now) {
+			continue
+		}
+		out = append(out, cloneOutboxRecord(o))
 	}
 	sort.Slice(out, func(i, j int) bool {
 		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
@@ -394,11 +428,79 @@ func (s *MemoryWALStore) MarkOutboxDispatched(eventID string) error {
 		return nil
 	}
 	now := time.Now().UTC()
-	rec.Status = "dispatched"
+	rec.Status = OutboxStatusDispatched
+	rec.LastError = ""
+	rec.NextAttemptAt = nil
+	rec.UpdatedAt = now
 	rec.DispatchedAt = &now
 	if err := s.appendWAL("outbox", rec); err != nil {
 		return err
 	}
 	s.outbox[eventID] = rec
 	return nil
+}
+
+func (s *MemoryWALStore) RecordOutboxFailure(eventID, lastErr string, nextAttempt time.Time, maxRetries int) (OutboxRecord, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rec, ok := s.outbox[eventID]
+	if !ok {
+		return OutboxRecord{}, fmt.Errorf("outbox event %s not found", eventID)
+	}
+	if rec.Status == OutboxStatusDispatched {
+		return cloneOutboxRecord(rec), nil
+	}
+	now := time.Now().UTC()
+	rec.RetryCount++
+	rec.LastError = lastErr
+	rec.UpdatedAt = now
+	if maxRetries > 0 && rec.RetryCount >= maxRetries {
+		rec.Status = OutboxStatusDeadLetter
+		rec.NextAttemptAt = nil
+	} else {
+		rec.Status = OutboxStatusPending
+		t := nextAttempt.UTC()
+		rec.NextAttemptAt = &t
+	}
+	if err := s.appendWAL("outbox", rec); err != nil {
+		return OutboxRecord{}, err
+	}
+	s.outbox[eventID] = rec
+	return cloneOutboxRecord(rec), nil
+}
+
+func (s *MemoryWALStore) RequeueDeadLetter(eventID string) (OutboxRecord, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rec, ok := s.outbox[eventID]
+	if !ok {
+		return OutboxRecord{}, fmt.Errorf("outbox event %s not found", eventID)
+	}
+	if rec.Status != OutboxStatusDeadLetter {
+		return OutboxRecord{}, fmt.Errorf("outbox event %s is %s, not %s", eventID, rec.Status, OutboxStatusDeadLetter)
+	}
+	now := time.Now().UTC()
+	rec.Status = OutboxStatusPending
+	rec.RetryCount = 0
+	rec.LastError = ""
+	rec.NextAttemptAt = nil
+	rec.UpdatedAt = now
+	if err := s.appendWAL("outbox", rec); err != nil {
+		return OutboxRecord{}, err
+	}
+	s.outbox[eventID] = rec
+	return cloneOutboxRecord(rec), nil
+}
+
+func cloneOutboxRecord(rec OutboxRecord) OutboxRecord {
+	cp := rec
+	if rec.NextAttemptAt != nil {
+		t := *rec.NextAttemptAt
+		cp.NextAttemptAt = &t
+	}
+	if rec.DispatchedAt != nil {
+		t := *rec.DispatchedAt
+		cp.DispatchedAt = &t
+	}
+	return cp
 }

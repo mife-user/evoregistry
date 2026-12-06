@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -31,10 +32,11 @@ const Version = "0.1.0-mvp (arch-v4.0)"
 // Application 聚合四平面六组件，支撑 --dev 单进程 All-in-One 模式与全链路端到端验证。
 type Application struct {
 	Config      config.Config
-	Store       store.Store
-	Bus         events.EventBus
-	Ledger      *ledger.Service
-	Router      *alias.Router
+	Store          store.Store
+	Bus            events.EventBus
+	Ledger         *ledger.Service
+	OutboxRelay    *ledger.OutboxRelay
+	Router         *alias.Router
 	Runner      *runtime.LocalRunner
 	Subprocess  *runtime.SubprocessExecutor
 	Executor    runtime.ToolExecutor
@@ -163,40 +165,53 @@ func NewAllInOne(cfg config.Config) (*Application, error) {
 	dw.RegisterSubscriptions(bus)
 	pol.RegisterSubscriptions(bus)
 
+	relay := ledger.NewOutboxRelay(st, bus, cfg.Outbox)
+
 	app := &Application{
-		Config:      cfg,
-		Store:       st,
-		Bus:         bus,
-		Ledger:      led,
-		Router:      rt,
-		Runner:      mockRunner,
-		Subprocess:  subExec,
-		Executor:    prodExec,
-		VCR:         vcr,
-		EgressProxy: egressProxy,
-		Gateway:     gw,
-		Sandbox:     sb,
+		Config:         cfg,
+		Store:          st,
+		Bus:            bus,
+		Ledger:         led,
+		OutboxRelay:    relay,
+		Router:         rt,
+		Runner:         mockRunner,
+		Subprocess:     subExec,
+		Executor:       prodExec,
+		VCR:            vcr,
+		EgressProxy:    egressProxy,
+		Gateway:        gw,
+		Sandbox:        sb,
 		Telemetry:      tel,
 		Provider:       prov,
 		ActiveProvider: activeProvider,
 		Darwin:         dw,
-		Policy:      pol,
-		MCP:         mcpSrv,
+		Policy:         pol,
+		MCP:            mcpSrv,
 	}
 
 	if err := app.seedDefaultDemoTool(); err != nil {
 		_ = app.Close(context.Background())
 		return nil, err
 	}
+	// 所有订阅挂载且种子初始化完毕后再启动 Outbox 补偿，确保崩溃重启遗留的 pending 事件立刻闭环推进。
+	relay.Start(context.Background())
 	return app, nil
 }
 
-// Close 优雅释放后台监听资源（例如透明出向代理）。
+// Close 优雅释放后台监听资源（Outbox 补偿协程与透明出向代理）。
 func (a *Application) Close(ctx context.Context) error {
-	if a.EgressProxy != nil {
-		return a.EgressProxy.Close(ctx)
+	var errs []error
+	if a.OutboxRelay != nil {
+		if err := a.OutboxRelay.Stop(ctx); err != nil {
+			errs = append(errs, err)
+		}
 	}
-	return nil
+	if a.EgressProxy != nil {
+		if err := a.EgressProxy.Close(ctx); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
 }
 
 func (a *Application) seedDefaultDemoTool() error {
@@ -273,6 +288,7 @@ func (a *Application) Handler() http.Handler {
 			"version":       Version,
 			"components": map[string]string{
 				"ledger_core":      "ready",
+				"outbox_relay":     "ready",
 				"alias_router":     "ready",
 				"mcp_gateway":      "ready",
 				"egress_proxy":     egressStatus,
@@ -362,6 +378,34 @@ func (a *Application) Handler() http.Handler {
 
 	mux.HandleFunc("GET /v1/events", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"events": a.Bus.RecentEvents(50)})
+	})
+
+	mux.HandleFunc("GET /v1/outbox", func(w http.ResponseWriter, r *http.Request) {
+		var stats ledger.OutboxRelayStats
+		if a.OutboxRelay != nil {
+			stats = a.OutboxRelay.Stats()
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"records": a.Store.ListOutbox(),
+			"stats":   stats,
+		})
+	})
+
+	mux.HandleFunc("POST /v1/outbox/{id}/replay", func(w http.ResponseWriter, r *http.Request) {
+		id := r.PathValue("id")
+		if _, ok := a.Store.GetOutbox(id); !ok {
+			writeJSON(w, http.StatusNotFound, map[string]any{"error": "outbox event not found"})
+			return
+		}
+		if _, err := a.Store.RequeueDeadLetter(id); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		if a.OutboxRelay != nil {
+			a.OutboxRelay.Sweep(r.Context())
+		}
+		rec, _ := a.Store.GetOutbox(id)
+		writeJSON(w, http.StatusOK, rec)
 	})
 
 	mux.HandleFunc("POST /v1/demo/trigger-evolution", func(w http.ResponseWriter, r *http.Request) {

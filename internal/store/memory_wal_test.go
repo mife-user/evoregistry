@@ -172,9 +172,48 @@ func TestMemoryWALReplayFullRecoveryAndImmutableGuard(t *testing.T) {
 		t.Fatalf("expected 2 deduplicated attestations after replay, got %d (%+v)", len(atts), atts)
 	}
 	for _, ob := range st3.ListOutbox() {
-		if ob.Event.ID == evt1.ID && ob.Status != "dispatched" {
+		if ob.Event.ID == evt1.ID && ob.Status != OutboxStatusDispatched {
 			t.Fatalf("expected evt1 to stay dispatched monotonically, got %s", ob.Status)
 		}
+	}
+
+	// 验证 dead_letter -> requeue -> pending -> dispatched 全周期 WAL 重放
+	evtDL := cloudevents.NewEvent(cloudevents.EventArtifactDraftCreated, "test", "sha256:dl", nil)
+	recDL := ArtifactRecord{
+		Artifact: v1.ToolArtifact{
+			ContentHash:     "sha256:dl",
+			Name:            "tool:wal_dl",
+			ActorRole:       v1.ActorHuman,
+			SideEffectLevel: v1.SideEffectReadOnly,
+			CreatedAt:       time.Now().UTC(),
+			Payload:         v1.ToolPayload{Entrypoint: "main:execute", SourceCode: "def execute(p): return {}"},
+		},
+		State: model.ArtifactPendingAudit,
+	}
+	if err := st3.PutArtifact(recDL, &evtDL); err != nil {
+		t.Fatal(err)
+	}
+	nextAt := time.Now().UTC().Add(time.Second)
+	if ob, err := st3.RecordOutboxFailure(evtDL.ID, "err-1", nextAt, 2); err != nil || ob.Status != OutboxStatusPending {
+		t.Fatalf("expected pending after 1st failure, got ob=%+v err=%v", ob, err)
+	}
+	if ob, err := st3.RecordOutboxFailure(evtDL.ID, "err-2", nextAt, 2); err != nil || ob.Status != OutboxStatusDeadLetter {
+		t.Fatalf("expected dead_letter after 2nd failure, got ob=%+v err=%v", ob, err)
+	}
+	// 非 dead_letter 记录不允许 RequeueDeadLetter
+	if _, err := st3.RequeueDeadLetter(evt1.ID); err == nil {
+		t.Fatal("expected RequeueDeadLetter to reject dispatched event")
+	}
+
+	st4, err := NewMemoryWALStore(walPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ob, ok := st4.GetOutbox(evtDL.ID); !ok || ob.Status != OutboxStatusDeadLetter || ob.RetryCount != 2 {
+		t.Fatalf("expected dead_letter restored from WAL, got ok=%v ob=%+v", ok, ob)
+	}
+	if ob, err := st4.RequeueDeadLetter(evtDL.ID); err != nil || ob.Status != OutboxStatusPending || ob.RetryCount != 0 {
+		t.Fatalf("expected requeue to reset status=pending retry=0, got ob=%+v err=%v", ob, err)
 	}
 }
 

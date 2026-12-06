@@ -1,6 +1,9 @@
 package config
 
-import "github.com/evoregistry/evoregistry/internal/telemetry"
+import (
+	"github.com/evoregistry/evoregistry/internal/ledger"
+	"github.com/evoregistry/evoregistry/internal/telemetry"
+)
 
 // Config 定义单二进制多模式启动参数。
 type Config struct {
@@ -15,6 +18,7 @@ type Config struct {
 	LLMModel          string
 	LLMBaseURL        string
 	Telemetry         telemetry.Config
+	Outbox            ledger.OutboxRelayConfig
 }
 
 // DefaultDevConfig 返回模式 A (--dev) 零外部依赖本地研发默认配置。
@@ -29,5 +33,6 @@ func DefaultDevConfig() Config {
 		EgressProxyAddr:   "127.0.0.1:0",
 		LLMProvider:       "deterministic_local",
 		Telemetry:         telemetry.DefaultConfig(),
+		Outbox:            ledger.DefaultOutboxRelayConfig(),
 	}
 }

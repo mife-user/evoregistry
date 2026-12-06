@@ -85,8 +85,11 @@ func (s *Service) SubmitArtifact(ctx context.Context, art v1.ToolArtifact, runID
 	}
 
 	if s.bus != nil {
-		_ = s.bus.Publish(ctx, evt)
-		_ = s.store.MarkOutboxDispatched(evt.ID)
+		if pubErr := s.bus.Publish(ctx, evt); pubErr == nil {
+			_ = s.store.MarkOutboxDispatched(evt.ID)
+		} else if ctx.Err() == nil {
+			_, _ = s.store.RecordOutboxFailure(evt.ID, pubErr.Error(), time.Now().UTC().Add(defaultOutboxBaseBackoff), defaultOutboxMaxRetries)
+		}
 	}
 	// 返回最新状态（同步内存总线可能已在处理链中推进其状态）
 	if updated, ok := s.store.GetArtifact(art.ContentHash); ok {
@@ -139,8 +142,11 @@ func (s *Service) TransitionWithAttestation(
 		return store.ArtifactRecord{}, err
 	}
 	if evt != nil && s.bus != nil {
-		_ = s.bus.Publish(ctx, *evt)
-		_ = s.store.MarkOutboxDispatched(evt.ID)
+		if pubErr := s.bus.Publish(ctx, *evt); pubErr == nil {
+			_ = s.store.MarkOutboxDispatched(evt.ID)
+		} else if ctx.Err() == nil {
+			_, _ = s.store.RecordOutboxFailure(evt.ID, pubErr.Error(), time.Now().UTC().Add(defaultOutboxBaseBackoff), defaultOutboxMaxRetries)
+		}
 	}
 	return rec, nil
 }

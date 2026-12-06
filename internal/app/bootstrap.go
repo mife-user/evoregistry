@@ -220,6 +220,7 @@ func NewAllInOne(cfg config.Config) (*Application, error) {
 	mirrorClosed := false
 	mirrorWG := &sync.WaitGroup{}
 	mirrorSem := make(chan struct{}, defaultSkillMaxConcurrency)
+	skillSchemaCache := schema.NewCache(1024)
 	skillEngine := runtime.NewSkillOrchestrator(runtime.AliasCallFunc(func(callCtx context.Context, aliasURI string, args map[string]any) runtime.ExecutionResult {
 		dec, err := rt.Resolve(aliasURI)
 		if err != nil {
@@ -244,7 +245,8 @@ func NewAllInOne(cfg config.Config) (*Application, error) {
 			if validateArgs == nil {
 				validateArgs = map[string]any{}
 			}
-			vErrs, cErr := schema.Validate(rec.Artifact.Contract.InputSchema, validateArgs)
+			cacheKey := rec.Artifact.ContentHash + ":input:" + rec.Artifact.Contract.SchemaFingerprint
+			vErrs, cErr := skillSchemaCache.Validate(cacheKey, rec.Artifact.Contract.InputSchema, validateArgs)
 			if cErr != nil || len(vErrs) > 0 {
 				msg := ""
 				if cErr != nil {

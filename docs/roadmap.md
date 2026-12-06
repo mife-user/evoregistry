@@ -31,7 +31,7 @@
 flowchart LR
     P0["Phase 0: 架构重构与骨架基线<br/>v0.0.1-skeleton (✅ 100%)"]
     P1["Phase 1: MVP 生产就绪硬化<br/>v0.1.0-mvp (✅ 100%)"]
-    P2["Phase 2: 持久化与容器隔离<br/>v0.2.0 (🚧 进行中 5/6)"]
+    P2["Phase 2: 持久化与容器隔离<br/>v0.2.0 (✅ 100%)"]
     P3["Phase 3: 分布式云原生自治<br/>v0.3.0 (⏳ 待启动)"]
     P4["Phase 4: 企业生态与 GA<br/>v1.0.0 (⏳ 待启动)"]
 
@@ -39,7 +39,7 @@ flowchart LR
 
     style P0 fill:#14532d,stroke:#22c55e,color:#dcfce7
     style P1 fill:#14532d,stroke:#22c55e,color:#dcfce7
-    style P2 fill:#1e293b,stroke:#64748b,color:#cbd5e1
+    style P2 fill:#14532d,stroke:#22c55e,color:#dcfce7
     style P3 fill:#1e293b,stroke:#64748b,color:#cbd5e1
     style P4 fill:#1e293b,stroke:#64748b,color:#cbd5e1
 ```
@@ -48,7 +48,7 @@ flowchart LR
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **Phase 0** | `v0.0.1-skeleton` | PRD 诊断、v4.0 四平面重构、技术栈 ADR 与零依赖可编译测试全链路骨架 | **100% (10/10)** | `✅ 已完成` | `go vet` / `go test` 全绿，端到端自愈与 3 次熔断闭环通过 |
 | **Phase 1** | `v0.1.0-mvp` | MVP 核心工程硬化（真实子进程执行、透明 Egress 代理、真实 LLM HTTP 适配、压测基线） | **100% (12/12)** | `✅ 已完成` | 单二进制 `--dev` 接入真实 Python 工具与 LLM 跑通完整自愈，路由 `P99 < 1ms` |
-| **Phase 2** | `v0.2.0` | 关系型持久化（SQLite/PG）、Tier 1 容器沙盒、完整 Skill DAG 并行编排、MCP SSE 推送 | **83% (5/6)** | `🚧 进行中` | 支持重启强持久、Docker 容器隔离回放与多节点 DAG 调度 |
+| **Phase 2** | `v0.2.0` | 关系型持久化（SQLite/PG）、Tier 1 容器沙盒、完整 Skill DAG 并行编排、MCP SSE 推送 | **100% (6/6)** | `✅ 已完成` | 支持重启强持久、Docker 容器隔离回放与多节点 DAG 调度 |
 | **Phase 3** | `v0.3.0` | NATS/Webhook 分布式事件总线、六服务独立拆分布署、分布式演化互斥锁与预算治理 | **0% (0/5)** | `⏳ 待启动` | 多副本高可用集群压测通过，防并发造物风暴与成本封顶生效 |
 | **Phase 4** | `v1.0.0` | Tier 2 Firecracker/Wasmtime 微虚拟机、BYO 企业 Webhook 双向验签、多租户 RBAC 与 Helm GA | **0% (0/5)** | `⏳ 待启动` | 满足 `99.99%` 路由 SLA、`MTTR-Rollback < 500ms` 与安全红蓝渗透审计 |
 
@@ -91,11 +91,11 @@ flowchart LR
 
 ---
 
-### Phase 2：持久化存储、容器隔离与完整 Skill DAG 编排 (`v0.2.0`) — `🚧 进行中 (5/6)`
+### Phase 2：持久化存储、容器隔离与完整 Skill DAG 编排 (`v0.2.0`) — `✅ 已完成 (6/6)`
 
 - [x] **P2-01** `✅ 已完成 (2026-12-06)`：纯 Go MIT 自研实现 6+1 关系表事务存储（`database/sql` 方言适配器 + 带 CRC32 与原子压缩快照的 `EmbeddedStore`）及零依赖 YAML 1.2 子集解析器，替代 BSD-3-Clause `modernc.org/sqlite` 与混合协议 `gopkg.in/yaml.v3` → [sql_schema.go](file:///D:/vscode/AI/Evoregistry/internal/store/sql_schema.go)、[sql_store.go](file:///D:/vscode/AI/Evoregistry/internal/store/sql_store.go)、[embedded_store.go](file:///D:/vscode/AI/Evoregistry/internal/store/embedded_store.go)、[yaml.go](file:///D:/vscode/AI/Evoregistry/internal/config/yaml.go)、[loader.go](file:///D:/vscode/AI/Evoregistry/internal/config/loader.go)
 - [x] **P2-02** `✅ 已完成 (2026-12-06)`：实现 `Transactional Outbox` 后台轮询补偿协程与死信队列重试机制，确保进程异常崩溃重启后状态机零卡死 → [outbox_relay.go](file:///D:/vscode/AI/Evoregistry/internal/ledger/outbox_relay.go)、[memory_wal.go](file:///D:/vscode/AI/Evoregistry/internal/store/memory_wal.go)
-- [ ] **P2-03** `⏳ 待启动`：纯 Go MIT 自研严格 JSON Schema Draft 2020-12 校验器，升级沙盒输出断言、注册预检与 MCP/Skill 入参校验精度，替代 Apache-2.0 `jsonschema/v6`
+- [x] **P2-03** `✅ 已完成 (2026-12-06)`：纯 Go MIT 自研严格 JSON Schema Draft 2020-12 校验器，升级沙盒输出断言、注册预检与 MCP/Skill 入参校验精度，替代 Apache-2.0 `jsonschema/v6` → [validator.go](file:///D:/vscode/AI/Evoregistry/internal/schema/validator.go)、[formats.go](file:///D:/vscode/AI/Evoregistry/internal/schema/formats.go)、[service.go](file:///D:/vscode/AI/Evoregistry/internal/ledger/service.go)、[runner.go](file:///D:/vscode/AI/Evoregistry/internal/sandbox/runner.go)、[server.go](file:///D:/vscode/AI/Evoregistry/internal/mcp/server.go)
 - [x] **P2-04** `✅ 已完成 (2026-12-06)`：实现 Tier 1 `ContainerDriver`（基于 Docker / Rootless Podman 只读根文件系统、禁用特权与自定义隔离网桥对接 Egress Proxy） → [container_runner.go](file:///D:/vscode/AI/Evoregistry/internal/runtime/container_runner.go)、[container_driver.go](file:///D:/vscode/AI/Evoregistry/internal/sandbox/container_driver.go)
 - [x] **P2-05** `✅ 已完成 (2026-12-06)`：实现 `Skill` 多节点 DAG 并发编排执行引擎（支持 JSONPath 节点间数据映射、分支失败降级策略与超时传播） → [skill_dag.go](file:///D:/vscode/AI/Evoregistry/internal/runtime/skill_dag.go)、[jsonpath.go](file:///D:/vscode/AI/Evoregistry/internal/runtime/jsonpath.go)
 - [x] **P2-06** `✅ 已完成 (2026-12-06)`：扩展 MCP Server 支持 SSE / Streamable HTTP 长连接与 `notifications/tools/list_changed` 路由变更主动推送 → [sse.go](file:///D:/vscode/AI/Evoregistry/internal/mcp/sse.go)、[server.go](file:///D:/vscode/AI/Evoregistry/internal/mcp/server.go)、[router.go](file:///D:/vscode/AI/Evoregistry/internal/alias/router.go)
@@ -140,3 +140,4 @@ flowchart LR
 | `2026-12-06` | `P2-05` | 实现 `SkillOrchestrator` 并发 DAG 编排引擎、纯 Go JSONPath 映射与深拷贝隔离、4 种 `OnFailure` 策略、全局/节点超时传播、`/v1/skills` 落盘与执行接口（含全局超时防吞没、遥测取消隔离与严格 `@Alias` 校验），并通过独立子 agent 审查与修复 | `✅ 已完成` |
 | `2026-12-06` | `P2-06` | 扩展 MCP Server 支持 Streamable HTTP（`POST`/`GET`/`DELETE /mcp`）、传统 `GET /mcp/sse` 与 `ServeStdio` 并发安全推送 `notifications/tools/list_changed`（含 `mirrorWG` 锁保护、跨模式会话隔离、`Origin`/`Content-Type`/`Accept ;q=` 校验及 `quarantined_open` 列表过滤），并通过独立子 agent 审查与修复 | `✅ 已完成` |
 | `2026-12-06` | `P2-01` | 纯 Go 零外部依赖 MIT 自研实现 6+1 关系表 DDL & `SQLStore`（兼容 SQLite/PostgreSQL、真实 `python -I sqlite3` DDL 验收）、崩溃安全 `EmbeddedStore`（`Seq+Batch` CRC32 帧校验、fsync、尾残帧精确截断修复、深拷贝隔离、主外键唯一约束与原子压缩快照）与 YAML 1.2 子集解析器（含 `--config`/`--policy`/`--storage`/`mcp-stdio` 全量接线），并通过独立子 agent 审查与修复 | `✅ 已完成` |
+| `2026-12-06` | `P2-03` | 纯 Go 零外部依赖 MIT 自研实现严格 JSON Schema Draft 2020-12 校验器（支持布尔模式、`$defs`/`definitions` 与 RFC 6901 本地 `$ref`、步数预算防爆炸、`math/big.Rat` 精确 `multipleOf`、typed-nil 识别、全 9 类 `format`、有界并发编译缓存），并完成控制面入库预检、验证面沙盒输出断言与数据面 MCP (`-32602`/`-32603`) / `SkillEngine` 入参校验集成（零 SLA 误污染），通过独立子 agent 审查与修复，Phase 2 100% 收口 | `✅ 已完成` |

@@ -5,16 +5,21 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/big"
 	"net/url"
 	"reflect"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"unicode/utf8"
 )
 
-const maxRefDepth = 64
+const (
+	maxRefDepth        = 64
+	maxValidationSteps = 10000
+)
 
 // ValidationError 描述 JSON Schema 校验失败的精确 JSON Pointer 路径、触发关键字与人类可读错误。
 type ValidationError struct {
@@ -49,6 +54,28 @@ type patternPropRule struct {
 	schema *Schema
 }
 
+type depReqRule struct {
+	key  string
+	reqs []string
+}
+
+type evalBudget struct {
+	steps    int
+	exceeded bool
+}
+
+func (b *evalBudget) step() bool {
+	if b.exceeded {
+		return false
+	}
+	b.steps++
+	if b.steps > maxValidationSteps {
+		b.exceeded = true
+		return false
+	}
+	return true
+}
+
 // Schema 是已编译且并发只读安全的纯 Go MIT JSON Schema Draft 2020-12 校验器。
 type Schema struct {
 	isBool   bool
@@ -62,16 +89,17 @@ type Schema struct {
 	hasConst bool
 	constVal any
 
-	hasMinimum       bool
-	minimum          float64
-	hasMaximum       bool
-	maximum          float64
-	hasExclMinimum   bool
-	exclMinimum      float64
-	hasExclMaximum   bool
-	exclMaximum      float64
-	hasMultipleOf    bool
-	multipleOf       float64
+	hasMinimum     bool
+	minimum        float64
+	hasMaximum     bool
+	maximum        float64
+	hasExclMinimum bool
+	exclMinimum    float64
+	hasExclMaximum bool
+	exclMaximum    float64
+	hasMultipleOf  bool
+	multipleOf     float64
+	multipleOfRat  *big.Rat
 
 	hasMinLength bool
 	minLength    int
@@ -91,7 +119,7 @@ type Schema struct {
 	hasMaxProps       bool
 	maxProps          int
 	propertyNames     *Schema
-	dependentRequired map[string][]string
+	depRequired       []depReqRule
 
 	prefixItems    []*Schema
 	items          *Schema
@@ -106,13 +134,64 @@ type Schema struct {
 	hasMaxContains bool
 	maxContains    int
 
-	allOf   []*Schema
-	anyOf   []*Schema
-	oneOf   []*Schema
-	not     *Schema
-	ifNode  *Schema
+	allOf    []*Schema
+	anyOf    []*Schema
+	oneOf    []*Schema
+	not      *Schema
+	ifNode   *Schema
 	thenNode *Schema
 	elseNode *Schema
+}
+
+// Cache 为不可变制品的 Schema 编译提供并发安全、有界容量的热路径缓存。
+type Cache struct {
+	mu      sync.RWMutex
+	maxSize int
+	entries map[string]*Schema
+}
+
+// NewCache 创建并发安全、有界容量的 Schema 编译缓存。
+func NewCache(maxSize int) *Cache {
+	if maxSize <= 0 {
+		maxSize = 1024
+	}
+	return &Cache{
+		maxSize: maxSize,
+		entries: make(map[string]*Schema),
+	}
+}
+
+// CompileOrGet 优先读取缓存，未命中则编译并在有界容量内缓存不可变 *Schema。
+func (c *Cache) CompileOrGet(key string, raw any) (*Schema, error) {
+	if c == nil || key == "" {
+		return Compile(raw)
+	}
+	c.mu.RLock()
+	cached, ok := c.entries[key]
+	c.mu.RUnlock()
+	if ok {
+		return cached, nil
+	}
+	compiled, err := Compile(raw)
+	if err != nil {
+		return nil, err
+	}
+	c.mu.Lock()
+	if len(c.entries) >= c.maxSize {
+		c.entries = make(map[string]*Schema)
+	}
+	c.entries[key] = compiled
+	c.mu.Unlock()
+	return compiled, nil
+}
+
+// Validate 使用有界编译缓存执行 Schema 校验，避免热路径重复编译正则与结构树。
+func (c *Cache) Validate(key string, raw any, instance any) ([]ValidationError, error) {
+	sc, err := c.CompileOrGet(key, raw)
+	if err != nil {
+		return nil, err
+	}
+	return sc.Validate(instance), nil
 }
 
 type compileContext struct {
@@ -143,7 +222,8 @@ func (s *Schema) Validate(instance any) []ValidationError {
 	if s == nil {
 		return nil
 	}
-	return s.validate(instance, "", 0)
+	budget := &evalBudget{}
+	return s.validate(instance, "", 0, budget)
 }
 
 func compileNode(ctx *compileContext, raw any, ptr string) (*Schema, error) {
@@ -151,8 +231,11 @@ func compileNode(ctx *compileContext, raw any, ptr string) (*Schema, error) {
 		return existing, nil
 	}
 	if raw == nil {
-		// 空 ContractSchema（nil）在 EvoRegistry 中语义为“未配置约束，默认放行”
-		return &Schema{}, nil
+		// 仅允许根级 nil ContractSchema 代表“未配置约束，默认放行”；嵌套子 Schema 为 null 违反 Draft 2020-12
+		if ptr == "#" {
+			return &Schema{}, nil
+		}
+		return nil, fmt.Errorf("subschema at %s cannot be null (must be object or boolean)", ptr)
 	}
 	switch tv := raw.(type) {
 	case bool:
@@ -168,7 +251,7 @@ func compileNode(ctx *compileContext, raw any, ptr string) (*Schema, error) {
 		}
 		return sc, nil
 	default:
-		return nil, fmt.Errorf("schema at %s must be object, boolean, or nil, got %T", ptr, raw)
+		return nil, fmt.Errorf("schema at %s must be object or boolean, got %T", ptr, raw)
 	}
 }
 
@@ -195,11 +278,11 @@ func compileObjectSchema(ctx *compileContext, sc *Schema, m map[string]any, ptr 
 		if !ok || refStr == "" {
 			return fmt.Errorf("%s/$ref must be a non-empty string", ptr)
 		}
-		targetRaw, err := resolveJSONPointer(ctx.rawRoot, refStr)
+		normRef, targetRaw, err := resolveJSONPointer(ctx.rawRoot, refStr)
 		if err != nil {
 			return fmt.Errorf("%s/$ref %q: %w", ptr, refStr, err)
 		}
-		refNode, err := compileNode(ctx, targetRaw, refStr)
+		refNode, err := compileNode(ctx, targetRaw, normRef)
 		if err != nil {
 			return fmt.Errorf("%s/$ref target %q: %w", ptr, refStr, err)
 		}
@@ -222,11 +305,11 @@ func compileObjectSchema(ctx *compileContext, sc *Schema, m map[string]any, ptr 
 			return fmt.Errorf("%s/enum must be a non-empty array", ptr)
 		}
 		sc.hasEnum = true
-		sc.enumVals = vals
+		sc.enumVals = cloneSchemaAnySlice(vals)
 	}
 	if constVal, exists := m["const"]; exists {
 		sc.hasConst = true
-		sc.constVal = constVal
+		sc.constVal = cloneSchemaAnyValue(constVal)
 	}
 
 	if v, ok, err := parseFloatKeyword(m, "minimum"); err != nil {
@@ -253,14 +336,18 @@ func compileObjectSchema(ctx *compileContext, sc *Schema, m map[string]any, ptr 
 		sc.hasExclMaximum = true
 		sc.exclMaximum = v
 	}
-	if v, ok, err := parseFloatKeyword(m, "multipleOf"); err != nil {
-		return fmt.Errorf("%s/multipleOf: %w", ptr, err)
-	} else if ok {
-		if v <= 0 {
-			return fmt.Errorf("%s/multipleOf must be > 0, got %v", ptr, v)
+	if rawMult, exists := m["multipleOf"]; exists {
+		v, ok := toFloat64(rawMult)
+		if !ok || v <= 0 {
+			return fmt.Errorf("%s/multipleOf must be > 0, got %v", ptr, rawMult)
+		}
+		rat, okRat := toBigRat(rawMult)
+		if !okRat || rat.Sign() <= 0 {
+			return fmt.Errorf("%s/multipleOf invalid rational %v", ptr, rawMult)
 		}
 		sc.hasMultipleOf = true
 		sc.multipleOf = v
+		sc.multipleOfRat = rat
 	}
 
 	if v, ok, err := parseNonNegIntKeyword(m, "minLength"); err != nil {
@@ -297,7 +384,7 @@ func compileObjectSchema(ctx *compileContext, sc *Schema, m map[string]any, ptr 
 	}
 
 	if rawReq, exists := m["required"]; exists {
-		reqList, err := parseStringList(rawReq)
+		reqList, err := parseUniqueStringList(rawReq)
 		if err != nil {
 			return fmt.Errorf("%s/required: %w", ptr, err)
 		}
@@ -365,13 +452,14 @@ func compileObjectSchema(ctx *compileContext, sc *Schema, m map[string]any, ptr 
 		if !ok {
 			return fmt.Errorf("%s/dependentRequired must be an object", ptr)
 		}
-		sc.dependentRequired = make(map[string][]string, len(drMap))
-		for _, k := range sortedMapKeys(drMap) {
-			list, err := parseStringList(drMap[k])
+		keys := sortedMapKeys(drMap)
+		sc.depRequired = make([]depReqRule, 0, len(keys))
+		for _, k := range keys {
+			list, err := parseUniqueStringList(drMap[k])
 			if err != nil {
 				return fmt.Errorf("%s/dependentRequired[%q]: %w", ptr, k, err)
 			}
-			sc.dependentRequired[k] = list
+			sc.depRequired = append(sc.depRequired, depReqRule{key: k, reqs: list})
 		}
 	}
 
@@ -501,7 +589,14 @@ func compileSchemaArray(ctx *compileContext, m map[string]any, key, ptr string) 
 	return out, nil
 }
 
-func (s *Schema) validate(instance any, path string, depth int) []ValidationError {
+func (s *Schema) validate(instance any, path string, depth int, budget *evalBudget) []ValidationError {
+	if !budget.step() {
+		return []ValidationError{{
+			Path:    path,
+			Keyword: "$ref",
+			Message: fmt.Sprintf("max schema evaluation budget (%d steps) exceeded", maxValidationSteps),
+		}}
+	}
 	if s.isBool {
 		if !s.boolVal {
 			return []ValidationError{{Path: path, Keyword: "false", Message: "value disallowed by false schema"}}
@@ -515,7 +610,10 @@ func (s *Schema) validate(instance any, path string, depth int) []ValidationErro
 		if depth >= maxRefDepth {
 			return []ValidationError{{Path: path, Keyword: "$ref", Message: fmt.Sprintf("max reference recursion depth (%d) exceeded at %s", maxRefDepth, s.refStr)}}
 		}
-		errs = append(errs, s.refNode.validate(instance, path, depth+1)...)
+		errs = append(errs, s.refNode.validate(instance, path, depth+1, budget)...)
+		if budget.exceeded {
+			return errs
+		}
 	}
 
 	if len(s.types) > 0 && !matchesAnyType(instance, s.types) {
@@ -543,7 +641,7 @@ func (s *Schema) validate(instance any, path string, depth int) []ValidationErro
 		errs = append(errs, ValidationError{Path: path, Keyword: "const", Message: "value does not match const constraint"})
 	}
 
-	// 数值约束仅在实例为数字时生效（遵循 JSON Schema 关键词类型无关原则）
+	// 数值约束仅在实例为数字时生效
 	if numVal, isNum := toFloat64(instance); isNum {
 		if s.hasMinimum && numVal < s.minimum {
 			errs = append(errs, ValidationError{Path: path, Keyword: "minimum", Message: fmt.Sprintf("%v < minimum %v", numVal, s.minimum)})
@@ -557,10 +655,15 @@ func (s *Schema) validate(instance any, path string, depth int) []ValidationErro
 		if s.hasExclMaximum && numVal >= s.exclMaximum {
 			errs = append(errs, ValidationError{Path: path, Keyword: "exclusiveMaximum", Message: fmt.Sprintf("%v >= exclusiveMaximum %v", numVal, s.exclMaximum)})
 		}
-		if s.hasMultipleOf {
-			quot := numVal / s.multipleOf
-			if math.IsInf(quot, 0) || math.IsNaN(quot) || math.Abs(quot-math.Round(quot)) > 1e-9*math.Max(1, math.Abs(quot)) {
-				errs = append(errs, ValidationError{Path: path, Keyword: "multipleOf", Message: fmt.Sprintf("%v is not a multiple of %v", numVal, s.multipleOf)})
+		if s.hasMultipleOf && s.multipleOfRat != nil {
+			valRat, okRat := toBigRat(instance)
+			if !okRat {
+				errs = append(errs, ValidationError{Path: path, Keyword: "multipleOf", Message: fmt.Sprintf("%v is not a valid finite multiple of %v", numVal, s.multipleOf)})
+			} else {
+				quo := new(big.Rat).Quo(valRat, s.multipleOfRat)
+				if !quo.IsInt() {
+					errs = append(errs, ValidationError{Path: path, Keyword: "multipleOf", Message: fmt.Sprintf("%v is not a multiple of %v", numVal, s.multipleOf)})
+				}
 			}
 		}
 	}
@@ -584,7 +687,7 @@ func (s *Schema) validate(instance any, path string, depth int) []ValidationErro
 		}
 	}
 
-	// 对象约束仅在实例为 object (map) 时生效
+	// 对象约束仅在实例为非空 object 时生效
 	if objMap, isObj := asObjectMap(instance); isObj {
 		for _, reqKey := range s.required {
 			if _, exists := objMap[reqKey]; !exists {
@@ -601,57 +704,59 @@ func (s *Schema) validate(instance any, path string, depth int) []ValidationErro
 		if s.hasMaxProps && len(objMap) > s.maxProps {
 			errs = append(errs, ValidationError{Path: path, Keyword: "maxProperties", Message: fmt.Sprintf("object has %d properties > maxProperties %d", len(objMap), s.maxProps)})
 		}
-		if len(s.dependentRequired) > 0 {
-			for _, trigKey := range sortedStringListKeys(s.dependentRequired) {
-				if _, present := objMap[trigKey]; present {
-					for _, depKey := range s.dependentRequired[trigKey] {
-						if _, ok := objMap[depKey]; !ok {
-							errs = append(errs, ValidationError{
-								Path:    joinPointer(path, depKey),
-								Keyword: "dependentRequired",
-								Message: fmt.Sprintf("property %q is required when %q is present", depKey, trigKey),
-							})
-						}
+		for _, dep := range s.depRequired {
+			if _, present := objMap[dep.key]; present {
+				for _, depKey := range dep.reqs {
+					if _, ok := objMap[depKey]; !ok {
+						errs = append(errs, ValidationError{
+							Path:    joinPointer(path, depKey),
+							Keyword: "dependentRequired",
+							Message: fmt.Sprintf("property %q is required when %q is present", depKey, dep.key),
+						})
 					}
 				}
 			}
 		}
 
-		objKeys := sortedMapKeys(objMap)
-		for _, k := range objKeys {
-			v := objMap[k]
-			childPath := joinPointer(path, k)
+		if len(s.properties) > 0 || len(s.patternProperties) > 0 || s.additionalProps != nil || s.propertyNames != nil {
+			for _, k := range sortedMapKeys(objMap) {
+				v := objMap[k]
+				childPath := joinPointer(path, k)
 
-			if s.propertyNames != nil {
-				errs = append(errs, s.propertyNames.validate(k, childPath, depth)...)
-			}
-			matchedPropOrPat := false
-			if propSchema, ok := s.properties[k]; ok {
-				matchedPropOrPat = true
-				errs = append(errs, propSchema.validate(v, childPath, depth)...)
-			}
-			for _, rule := range s.patternProperties {
-				if rule.re.MatchString(k) {
-					matchedPropOrPat = true
-					errs = append(errs, rule.schema.validate(v, childPath, depth)...)
+				if s.propertyNames != nil {
+					errs = append(errs, s.propertyNames.validate(k, childPath, depth, budget)...)
 				}
-			}
-			if !matchedPropOrPat && s.additionalProps != nil {
-				addErrs := s.additionalProps.validate(v, childPath, depth)
-				if len(addErrs) > 0 && s.additionalProps.isBool && !s.additionalProps.boolVal {
-					errs = append(errs, ValidationError{
-						Path:    childPath,
-						Keyword: "additionalProperties",
-						Message: fmt.Sprintf("additional property %q is not allowed", k),
-					})
-				} else {
-					errs = append(errs, addErrs...)
+				matchedPropOrPat := false
+				if propSchema, ok := s.properties[k]; ok {
+					matchedPropOrPat = true
+					errs = append(errs, propSchema.validate(v, childPath, depth, budget)...)
+				}
+				for _, rule := range s.patternProperties {
+					if rule.re.MatchString(k) {
+						matchedPropOrPat = true
+						errs = append(errs, rule.schema.validate(v, childPath, depth, budget)...)
+					}
+				}
+				if !matchedPropOrPat && s.additionalProps != nil {
+					addErrs := s.additionalProps.validate(v, childPath, depth, budget)
+					if len(addErrs) > 0 && s.additionalProps.isBool && !s.additionalProps.boolVal {
+						errs = append(errs, ValidationError{
+							Path:    childPath,
+							Keyword: "additionalProperties",
+							Message: fmt.Sprintf("additional property %q is not allowed", k),
+						})
+					} else {
+						errs = append(errs, addErrs...)
+					}
+				}
+				if budget.exceeded {
+					return errs
 				}
 			}
 		}
 	}
 
-	// 数组约束仅在实例为 array 时生效
+	// 数组约束仅在实例为非空 array 时生效
 	if arr, isArr := normalizeSlice(instance); isArr {
 		if s.hasMinItems && len(arr) < s.minItems {
 			errs = append(errs, ValidationError{Path: path, Keyword: "minItems", Message: fmt.Sprintf("array length %d < minItems %d", len(arr), s.minItems)})
@@ -687,21 +792,30 @@ func (s *Schema) validate(instance any, path string, depth int) []ValidationErro
 				limit = len(s.prefixItems)
 			}
 			for i := 0; i < limit; i++ {
-				errs = append(errs, s.prefixItems[i].validate(arr[i], fmt.Sprintf("%s/%d", path, i), depth)...)
+				errs = append(errs, s.prefixItems[i].validate(arr[i], fmt.Sprintf("%s/%d", path, i), depth, budget)...)
+				if budget.exceeded {
+					return errs
+				}
 			}
 			itemStart = len(s.prefixItems)
 		}
 		if s.items != nil {
 			for i := itemStart; i < len(arr); i++ {
-				errs = append(errs, s.items.validate(arr[i], fmt.Sprintf("%s/%d", path, i), depth)...)
+				errs = append(errs, s.items.validate(arr[i], fmt.Sprintf("%s/%d", path, i), depth, budget)...)
+				if budget.exceeded {
+					return errs
+				}
 			}
 		}
 
 		if s.contains != nil {
 			matches := 0
 			for _, elem := range arr {
-				if len(s.contains.validate(elem, path, depth)) == 0 {
+				if len(s.contains.validate(elem, path, depth, budget)) == 0 {
 					matches++
+				}
+				if budget.exceeded {
+					return errs
 				}
 			}
 			minReq := 1
@@ -721,14 +835,20 @@ func (s *Schema) validate(instance any, path string, depth int) []ValidationErro
 
 	// 组合子句
 	for _, sub := range s.allOf {
-		errs = append(errs, sub.validate(instance, path, depth)...)
+		errs = append(errs, sub.validate(instance, path, depth, budget)...)
+		if budget.exceeded {
+			return errs
+		}
 	}
 	if len(s.anyOf) > 0 {
 		matched := false
 		for _, sub := range s.anyOf {
-			if len(sub.validate(instance, path, depth)) == 0 {
+			if len(sub.validate(instance, path, depth, budget)) == 0 && !budget.exceeded {
 				matched = true
 				break
+			}
+			if budget.exceeded {
+				return append(errs, ValidationError{Path: path, Keyword: "$ref", Message: fmt.Sprintf("max schema evaluation budget (%d steps) exceeded", maxValidationSteps)})
 			}
 		}
 		if !matched {
@@ -738,65 +858,98 @@ func (s *Schema) validate(instance any, path string, depth int) []ValidationErro
 	if len(s.oneOf) > 0 {
 		count := 0
 		for _, sub := range s.oneOf {
-			if len(sub.validate(instance, path, depth)) == 0 {
+			if len(sub.validate(instance, path, depth, budget)) == 0 && !budget.exceeded {
 				count++
+			}
+			if budget.exceeded {
+				return append(errs, ValidationError{Path: path, Keyword: "$ref", Message: fmt.Sprintf("max schema evaluation budget (%d steps) exceeded", maxValidationSteps)})
 			}
 		}
 		if count != 1 {
 			errs = append(errs, ValidationError{Path: path, Keyword: "oneOf", Message: fmt.Sprintf("value matched %d schemas in oneOf (must match exactly 1)", count)})
 		}
 	}
-	if s.not != nil && len(s.not.validate(instance, path, depth)) == 0 {
-		errs = append(errs, ValidationError{Path: path, Keyword: "not", Message: "value must not satisfy schema in not"})
+	if s.not != nil {
+		notErrs := s.not.validate(instance, path, depth, budget)
+		if budget.exceeded {
+			return append(errs, ValidationError{Path: path, Keyword: "$ref", Message: fmt.Sprintf("max schema evaluation budget (%d steps) exceeded", maxValidationSteps)})
+		}
+		if len(notErrs) == 0 {
+			errs = append(errs, ValidationError{Path: path, Keyword: "not", Message: "value must not satisfy schema in not"})
+		}
 	}
 	if s.ifNode != nil {
-		if len(s.ifNode.validate(instance, path, depth)) == 0 {
+		ifErrs := s.ifNode.validate(instance, path, depth, budget)
+		if budget.exceeded {
+			return append(errs, ValidationError{Path: path, Keyword: "$ref", Message: fmt.Sprintf("max schema evaluation budget (%d steps) exceeded", maxValidationSteps)})
+		}
+		if len(ifErrs) == 0 {
 			if s.thenNode != nil {
-				errs = append(errs, s.thenNode.validate(instance, path, depth)...)
+				errs = append(errs, s.thenNode.validate(instance, path, depth, budget)...)
 			}
 		} else if s.elseNode != nil {
-			errs = append(errs, s.elseNode.validate(instance, path, depth)...)
+			errs = append(errs, s.elseNode.validate(instance, path, depth, budget)...)
 		}
 	}
 
 	return errs
 }
 
-func resolveJSONPointer(root any, ref string) (any, error) {
+func resolveJSONPointer(root any, ref string) (string, any, error) {
 	if ref == "#" {
-		return root, nil
+		return "#", root, nil
 	}
 	if !strings.HasPrefix(ref, "#/") {
-		return nil, fmt.Errorf("only local JSON pointer refs (#/...) are supported, got %q", ref)
+		return "", nil, fmt.Errorf("only local JSON pointer refs (#/...) are supported, got %q", ref)
 	}
 	cur := root
 	parts := strings.Split(ref[2:], "/")
-	for _, rawToken := range parts {
+	normParts := make([]string, len(parts))
+	for i, rawToken := range parts {
 		unescaped, err := url.PathUnescape(rawToken)
 		if err != nil {
-			unescaped = rawToken
+			return "", nil, fmt.Errorf("malformed URI escape in pointer %q: %w", ref, err)
 		}
 		token := strings.ReplaceAll(strings.ReplaceAll(unescaped, "~1", "/"), "~0", "~")
+		normParts[i] = escapeJSONPointer(token)
 		switch node := cur.(type) {
 		case map[string]any:
 			next, ok := node[token]
 			if !ok {
-				return nil, fmt.Errorf("pointer segment %q not found", token)
+				return "", nil, fmt.Errorf("pointer segment %q not found", token)
 			}
 			cur = next
 		default:
 			if arr, ok := normalizeSlice(cur); ok {
+				if !isStrictArrayIndex(token) {
+					return "", nil, fmt.Errorf("invalid RFC 6901 array index %q", token)
+				}
 				idx, err := strconv.Atoi(token)
 				if err != nil || idx < 0 || idx >= len(arr) {
-					return nil, fmt.Errorf("invalid array pointer index %q", token)
+					return "", nil, fmt.Errorf("array pointer index out of bounds %q", token)
 				}
 				cur = arr[idx]
 				continue
 			}
-			return nil, fmt.Errorf("cannot traverse into %T at segment %q", cur, token)
+			return "", nil, fmt.Errorf("cannot traverse into %T at segment %q", cur, token)
 		}
 	}
-	return cur, nil
+	return "#/" + strings.Join(normParts, "/"), cur, nil
+}
+
+func isStrictArrayIndex(token string) bool {
+	if token == "0" {
+		return true
+	}
+	if len(token) == 0 || token[0] < '1' || token[0] > '9' {
+		return false
+	}
+	for i := 1; i < len(token); i++ {
+		if token[i] < '0' || token[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 func escapeJSONPointer(token string) string {
@@ -819,22 +972,26 @@ func parseTypeConstraint(raw any) ([]string, error) {
 		if len(tv) == 0 {
 			return nil, errors.New("type array cannot be empty")
 		}
+		seen := make(map[string]bool, len(tv))
 		for _, t := range tv {
-			if !isAllowedJSONType(t) {
-				return nil, fmt.Errorf("unknown JSON schema type %q", t)
+			if !isAllowedJSONType(t) || seen[t] {
+				return nil, fmt.Errorf("invalid or duplicate JSON schema type %q", t)
 			}
+			seen[t] = true
 		}
 		return append([]string(nil), tv...), nil
 	case []any:
 		if len(tv) == 0 {
 			return nil, errors.New("type array cannot be empty")
 		}
+		seen := make(map[string]bool, len(tv))
 		out := make([]string, 0, len(tv))
 		for _, item := range tv {
 			s, ok := item.(string)
-			if !ok || !isAllowedJSONType(s) {
-				return nil, fmt.Errorf("invalid JSON schema type entry %v", item)
+			if !ok || !isAllowedJSONType(s) || seen[s] {
+				return nil, fmt.Errorf("invalid or duplicate JSON schema type entry %v", item)
 			}
+			seen[s] = true
 			out = append(out, s)
 		}
 		return out, nil
@@ -852,17 +1009,29 @@ func isAllowedJSONType(t string) bool {
 	}
 }
 
-func parseStringList(raw any) ([]string, error) {
+func parseUniqueStringList(raw any) ([]string, error) {
 	switch tv := raw.(type) {
 	case []string:
+		seen := make(map[string]bool, len(tv))
+		for _, s := range tv {
+			if seen[s] {
+				return nil, fmt.Errorf("duplicate string element %q", s)
+			}
+			seen[s] = true
+		}
 		return append([]string(nil), tv...), nil
 	case []any:
+		seen := make(map[string]bool, len(tv))
 		out := make([]string, 0, len(tv))
 		for _, item := range tv {
 			s, ok := item.(string)
 			if !ok {
 				return nil, fmt.Errorf("expected string element, got %T", item)
 			}
+			if seen[s] {
+				return nil, fmt.Errorf("duplicate string element %q", s)
+			}
+			seen[s] = true
 			out = append(out, s)
 		}
 		return out, nil
@@ -895,11 +1064,24 @@ func parseNonNegIntKeyword(m map[string]any, key string) (int, bool, error) {
 	return int(v), true, nil
 }
 
+func isNullValue(v any) bool {
+	if v == nil {
+		return true
+	}
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
+	case reflect.Map, reflect.Slice, reflect.Ptr, reflect.Interface:
+		return rv.IsNil()
+	default:
+		return false
+	}
+}
+
 func matchesAnyType(instance any, allowed []string) bool {
 	for _, t := range allowed {
 		switch t {
 		case "null":
-			if instance == nil {
+			if isNullValue(instance) {
 				return true
 			}
 		case "boolean":
@@ -919,11 +1101,11 @@ func matchesAnyType(instance any, allowed []string) bool {
 				return true
 			}
 		case "object":
-			if _, ok := asObjectMap(instance); ok {
+			if isObjectValue(instance) {
 				return true
 			}
 		case "array":
-			if _, ok := normalizeSlice(instance); ok {
+			if isArrayValue(instance) {
 				return true
 			}
 		}
@@ -932,7 +1114,7 @@ func matchesAnyType(instance any, allowed []string) bool {
 }
 
 func describeType(v any) string {
-	if v == nil {
+	if isNullValue(v) {
 		return "null"
 	}
 	switch v.(type) {
@@ -947,13 +1129,37 @@ func describeType(v any) string {
 		if _, ok := toFloat64(v); ok {
 			return "number"
 		}
-		if _, ok := asObjectMap(v); ok {
+		if isObjectValue(v) {
 			return "object"
 		}
-		if _, ok := normalizeSlice(v); ok {
+		if isArrayValue(v) {
 			return "array"
 		}
 		return fmt.Sprintf("%T", v)
+	}
+}
+
+func isObjectValue(v any) bool {
+	if isNullValue(v) {
+		return false
+	}
+	switch v.(type) {
+	case map[string]any, map[string]string:
+		return true
+	default:
+		return false
+	}
+}
+
+func isArrayValue(v any) bool {
+	if isNullValue(v) {
+		return false
+	}
+	switch v.(type) {
+	case []any, []string, []int, []float64, []map[string]any:
+		return true
+	default:
+		return reflect.ValueOf(v).Kind() == reflect.Slice
 	}
 }
 
@@ -962,12 +1168,8 @@ func isIntegerValue(v any) bool {
 	case int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64:
 		return true
 	case json.Number:
-		s := tv.String()
-		if _, err := strconv.ParseInt(s, 10, 64); err == nil {
-			return true
-		}
-		f, err := strconv.ParseFloat(s, 64)
-		return err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) && math.Trunc(f) == f
+		r, ok := toBigRat(tv)
+		return ok && r.IsInt()
 	case float32:
 		f := float64(tv)
 		return !math.IsNaN(f) && !math.IsInf(f, 0) && math.Trunc(f) == f
@@ -1022,20 +1224,63 @@ func toFloat64(v any) (float64, bool) {
 	}
 }
 
+func toBigRat(v any) (*big.Rat, bool) {
+	switch tv := v.(type) {
+	case int:
+		return new(big.Rat).SetInt64(int64(tv)), true
+	case int8:
+		return new(big.Rat).SetInt64(int64(tv)), true
+	case int16:
+		return new(big.Rat).SetInt64(int64(tv)), true
+	case int32:
+		return new(big.Rat).SetInt64(int64(tv)), true
+	case int64:
+		return new(big.Rat).SetInt64(tv), true
+	case uint:
+		return new(big.Rat).SetUint64(uint64(tv)), true
+	case uint8:
+		return new(big.Rat).SetUint64(uint64(tv)), true
+	case uint16:
+		return new(big.Rat).SetUint64(uint64(tv)), true
+	case uint32:
+		return new(big.Rat).SetUint64(uint64(tv)), true
+	case uint64:
+		return new(big.Rat).SetUint64(tv), true
+	case float32:
+		f := float64(tv)
+		if math.IsNaN(f) || math.IsInf(f, 0) {
+			return nil, false
+		}
+		s := strconv.FormatFloat(f, 'g', -1, 32)
+		r, ok := new(big.Rat).SetString(s)
+		return r, ok
+	case float64:
+		if math.IsNaN(tv) || math.IsInf(tv, 0) {
+			return nil, false
+		}
+		s := strconv.FormatFloat(tv, 'g', -1, 64)
+		r, ok := new(big.Rat).SetString(s)
+		return r, ok
+	case json.Number:
+		s := strings.TrimSpace(tv.String())
+		if len(s) > 256 {
+			return nil, false
+		}
+		r, ok := new(big.Rat).SetString(s)
+		return r, ok
+	default:
+		return nil, false
+	}
+}
+
 func asObjectMap(v any) (map[string]any, bool) {
-	if v == nil {
+	if isNullValue(v) {
 		return nil, false
 	}
 	switch tv := v.(type) {
 	case map[string]any:
-		if tv == nil {
-			return nil, false
-		}
 		return tv, true
 	case map[string]string:
-		if tv == nil {
-			return nil, false
-		}
 		out := make(map[string]any, len(tv))
 		for k, val := range tv {
 			out[k] = val
@@ -1047,46 +1292,31 @@ func asObjectMap(v any) (map[string]any, bool) {
 }
 
 func normalizeSlice(v any) ([]any, bool) {
-	if v == nil {
+	if isNullValue(v) {
 		return nil, false
 	}
 	switch tv := v.(type) {
 	case []any:
-		if tv == nil {
-			return nil, false
-		}
 		return tv, true
 	case []string:
-		if tv == nil {
-			return nil, false
-		}
 		out := make([]any, len(tv))
 		for i, s := range tv {
 			out[i] = s
 		}
 		return out, true
 	case []int:
-		if tv == nil {
-			return nil, false
-		}
 		out := make([]any, len(tv))
 		for i, n := range tv {
 			out[i] = n
 		}
 		return out, true
 	case []float64:
-		if tv == nil {
-			return nil, false
-		}
 		out := make([]any, len(tv))
 		for i, n := range tv {
 			out[i] = n
 		}
 		return out, true
 	case []map[string]any:
-		if tv == nil {
-			return nil, false
-		}
 		out := make([]any, len(tv))
 		for i, m := range tv {
 			out[i] = m
@@ -1094,7 +1324,7 @@ func normalizeSlice(v any) ([]any, bool) {
 		return out, true
 	default:
 		rv := reflect.ValueOf(v)
-		if rv.Kind() != reflect.Slice || rv.IsNil() {
+		if rv.Kind() != reflect.Slice {
 			return nil, false
 		}
 		out := make([]any, rv.Len())
@@ -1106,17 +1336,12 @@ func normalizeSlice(v any) ([]any, bool) {
 }
 
 func jsonEqual(a, b any) bool {
-	if a == nil && b == nil {
-		return true
+	if isNullValue(a) || isNullValue(b) {
+		return isNullValue(a) && isNullValue(b)
 	}
-	if na, oka := toFloat64(a); oka {
-		if nb, okb := toFloat64(b); okb {
-			if ia, okaInt := exactInt64(a); okaInt {
-				if ib, okbInt := exactInt64(b); okbInt {
-					return ia == ib
-				}
-			}
-			return na == nb
+	if ra, oka := toBigRat(a); oka {
+		if rb, okb := toBigRat(b); okb {
+			return ra.Cmp(rb) == 0
 		}
 		return false
 	}
@@ -1157,36 +1382,32 @@ func jsonEqual(a, b any) bool {
 	}
 }
 
-func exactInt64(v any) (int64, bool) {
+func cloneSchemaAnyValue(v any) any {
 	switch tv := v.(type) {
-	case int:
-		return int64(tv), true
-	case int8:
-		return int64(tv), true
-	case int16:
-		return int64(tv), true
-	case int32:
-		return int64(tv), true
-	case int64:
-		return tv, true
-	case json.Number:
-		n, err := strconv.ParseInt(tv.String(), 10, 64)
-		return n, err == nil
+	case map[string]any:
+		cp := make(map[string]any, len(tv))
+		for k, val := range tv {
+			cp[k] = cloneSchemaAnyValue(val)
+		}
+		return cp
+	case []any:
+		return cloneSchemaAnySlice(tv)
+	case []string:
+		return append([]string(nil), tv...)
 	default:
-		return 0, false
+		return tv
 	}
+}
+
+func cloneSchemaAnySlice(s []any) []any {
+	cp := make([]any, len(s))
+	for i, v := range s {
+		cp[i] = cloneSchemaAnyValue(v)
+	}
+	return cp
 }
 
 func sortedMapKeys[V any](m map[string]V) []string {
-	keys := make([]string, 0, len(m))
-	for k := range m {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	return keys
-}
-
-func sortedStringListKeys(m map[string][]string) []string {
 	keys := make([]string, 0, len(m))
 	for k := range m {
 		keys = append(keys, k)

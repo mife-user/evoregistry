@@ -283,4 +283,29 @@ func TestSandboxOutputSchemaStrictDraft202012Validation(t *testing.T) {
 	if len(atts) < 2 || atts[1].Verdict != "failed" || !strings.Contains(atts[1].Summary, "output contract violation") {
 		t.Fatalf("expected output contract violation attestation, got %+v", atts)
 	}
+
+	// 允许 null 的 OutputSchema 在 execRes.Output == nil 时应通过校验
+	nullOutExec := schemaTestExecutor{out: nil}
+	busNull := events.NewMemoryBus(16)
+	ledNull := ledger.NewService(st, busNull)
+	gwNull := gateway.NewSecurityGateway(st, ledNull)
+	gwNull.RegisterSubscriptions(busNull)
+	sbNull := NewRunner(NewLocalDriver(nullOutExec), st, ledNull, rt)
+	sbNull.RegisterSubscriptions(busNull)
+
+	nullArt := v1.ToolArtifact{
+		Name:            "tool:null_out",
+		CreatedBy:       "human:test",
+		ActorRole:       v1.ActorHuman,
+		SideEffectLevel: v1.SideEffectReadOnly,
+		Contract:        v1.ContractSpec{OutputSchema: map[string]any{"type": "null"}},
+		Payload:         v1.ToolPayload{Entrypoint: "main:execute", SourceCode: "def execute(p): return None"},
+	}
+	nullRec, err := ledNull.SubmitArtifact(context.Background(), nullArt, "")
+	if err != nil {
+		t.Fatalf("SubmitArtifact null output schema failed: %v", err)
+	}
+	if nullRec.State != model.ArtifactActive {
+		t.Fatalf("expected ArtifactActive when OutputSchema is type:null and Output is nil, got %s", nullRec.State)
+	}
 }

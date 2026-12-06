@@ -64,18 +64,20 @@ func (d *LocalDriver) Replay(ctx context.Context, artifact v1.ToolArtifact, inpu
 
 // Runner 是验证面“阅后即焚试车场”，负责拉取真实崩溃现场快照对候选制品执行回放验证与契约断言。
 type Runner struct {
-	driver SandboxDriver
-	store  store.Store
-	ledger *ledger.Service
-	router *alias.Router
+	driver      SandboxDriver
+	store       store.Store
+	ledger      *ledger.Service
+	router      *alias.Router
+	schemaCache *schema.Cache
 }
 
 func NewRunner(driver SandboxDriver, st store.Store, led *ledger.Service, rt *alias.Router) *Runner {
 	return &Runner{
-		driver: driver,
-		store:  st,
-		ledger: led,
-		router: rt,
+		driver:      driver,
+		store:       st,
+		ledger:      led,
+		router:      rt,
+		schemaCache: schema.NewCache(512),
 	}
 }
 
@@ -119,11 +121,12 @@ func (r *Runner) HandleAuditPassed(ctx context.Context, evt cloudevents.Event) e
 		failures = append(failures, fmt.Sprintf("timeout exceeded: %dms > %dms", execRes.DurationMS, rec.Artifact.RuntimeFingerprint.TimeoutMS))
 	}
 	if execRes.Success && len(rec.Artifact.Contract.OutputSchema) > 0 {
-		outVal := execRes.Output
-		if outVal == nil {
+		var outVal any = execRes.Output
+		if execRes.Output == nil && !schemaAllowsNull(rec.Artifact.Contract.OutputSchema) {
 			outVal = map[string]any{}
 		}
-		vErrs, cErr := schema.Validate(rec.Artifact.Contract.OutputSchema, outVal)
+		cacheKey := rec.Artifact.ContentHash + ":output:" + rec.Artifact.Contract.SchemaFingerprint
+		vErrs, cErr := r.schemaCache.Validate(cacheKey, rec.Artifact.Contract.OutputSchema, outVal)
 		if cErr != nil {
 			failures = append(failures, fmt.Sprintf("output contract schema invalid: %v", cErr))
 		} else {
@@ -214,4 +217,27 @@ func (r *Runner) HandleAuditPassed(ctx context.Context, evt cloudevents.Event) e
 		}
 	}
 	return nil
+}
+
+func schemaAllowsNull(raw map[string]any) bool {
+	if raw == nil {
+		return false
+	}
+	switch t := raw["type"].(type) {
+	case string:
+		return t == "null"
+	case []string:
+		for _, item := range t {
+			if item == "null" {
+				return true
+			}
+		}
+	case []any:
+		for _, item := range t {
+			if s, ok := item.(string); ok && s == "null" {
+				return true
+			}
+		}
+	}
+	return false
 }

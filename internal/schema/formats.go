@@ -1,3 +1,6 @@
+// Package schema 提供纯 Go MIT 零外部依赖的 JSON Schema Draft 2020-12 编译器与校验器。
+// 注：正则表达式（pattern / patternProperties）使用 Go 标准库 RE2 引擎执行，天然免疫 ReDoS，
+// 因而不支持 ECMA-262 环视断言或反向引用等回溯特性。
 package schema
 
 import (
@@ -16,6 +19,7 @@ var (
 	uuidFormatRegex   = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
 	uriSchemeRegex    = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9+.-]*$`)
 	rfc3339TimeRegex  = regexp.MustCompile(`^(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?([Zz]|([+-])(\d{2}):(\d{2}))$`)
+	rfc3339DTRegex    = regexp.MustCompile(`^(\d{4}-\d{2}-\d{2})[Tt](\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[Zz]|[+-]\d{2}:\d{2}))$`)
 	hostnameLabelRule = regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$`)
 )
 
@@ -53,9 +57,14 @@ func validateFormat(format, val string) error {
 			return fmt.Errorf("invalid date %q: %w", val, err)
 		}
 	case "date-time":
-		norm := strings.ReplaceAll(val, "t", "T")
-		norm = strings.ReplaceAll(norm, "z", "Z")
-		if _, err := time.Parse(time.RFC3339Nano, norm); err != nil {
+		m := rfc3339DTRegex.FindStringSubmatch(val)
+		if m == nil {
+			return fmt.Errorf("invalid date-time %q", val)
+		}
+		if err := validateFormat("date", m[1]); err != nil {
+			return fmt.Errorf("invalid date-time %q: %w", val, err)
+		}
+		if err := validateFormat("time", m[2]); err != nil {
 			return fmt.Errorf("invalid date-time %q: %w", val, err)
 		}
 	case "time":
@@ -87,7 +96,7 @@ func validateFormat(format, val string) error {
 		}
 	case "ipv6":
 		addr, err := netip.ParseAddr(val)
-		if err != nil || !addr.Is6() {
+		if err != nil || !addr.Is6() || addr.Zone() != "" {
 			return fmt.Errorf("invalid ipv6 %q", val)
 		}
 	case "hostname":

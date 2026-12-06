@@ -277,3 +277,133 @@ func TestSchemaCompileRejectionsCyclicRefAndConcurrentRace(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestSchemaSecurityBoundariesPrecisionAndDraft202012EdgeCases(t *testing.T) {
+	// 1. 指数级 $ref 放大 DoS（allOf 双分支自引用）必须在预算内毫秒级截断而非 2^64 挂死
+	expSchema := map[string]any{
+		"allOf": []any{
+			map[string]any{"$ref": "#"},
+			map[string]any{"$ref": "#"},
+		},
+	}
+	csExp, err := Compile(expSchema)
+	if err != nil {
+		t.Fatalf("Compile exponential schema failed: %v", err)
+	}
+	expErrs := csExp.Validate("x")
+	if len(expErrs) == 0 || !strings.Contains(FormatErrors(expErrs), "budget") {
+		t.Fatalf("expected evaluation budget error on exponential $ref fanout, got %+v", expErrs)
+	}
+
+	// 2. multipleOf 大商值高精度有理数校验
+	if errs, err := Validate(map[string]any{"type": "number", "multipleOf": 1}, 500000001.5); err != nil || len(errs) == 0 {
+		t.Fatalf("expected multipleOf:1 to reject 500000001.5, err=%v errs=%+v", err, errs)
+	}
+	if errs, err := Validate(map[string]any{"type": "number", "multipleOf": 0.001}, 1000000.0005); err != nil || len(errs) == 0 {
+		t.Fatalf("expected multipleOf:0.001 to reject 1000000.0005, err=%v errs=%+v", err, errs)
+	}
+
+	// 3. 嵌套 null 子 Schema、重复 type/required 与畸形指针必须在 Compile 阶段失败
+	for i, bad := range []any{
+		map[string]any{"properties": map[string]any{"a": nil}},
+		map[string]any{"items": nil},
+		map[string]any{"additionalProperties": nil},
+		map[string]any{"allOf": []any{nil}},
+		map[string]any{"$defs": map[string]any{"X": nil}},
+		map[string]any{"type": []string{"string", "string"}},
+		map[string]any{"required": []string{"a", "a"}},
+		map[string]any{"$defs": map[string]any{"a": map[string]any{"type": "string"}}, "$ref": "#/$defs/%ZZ"},
+		map[string]any{"allOf": []any{map[string]any{"type": "string"}}, "$ref": "#/allOf/+0"},
+	} {
+		if _, err := Compile(bad); err == nil {
+			t.Errorf("case %d: expected Compile error for invalid subschema %#v", i, bad)
+		}
+	}
+
+	// 4. typed-nil map/slice 作为 null 处理，以及大整数 64 位精度比较与 -0.0 == 0
+	var nilMap map[string]any
+	var nilSlice []string
+	if errs, err := Validate(map[string]any{"type": "null", "const": nil}, nilMap); err != nil || len(errs) != 0 {
+		t.Fatalf("expected typed-nil map to match type:null & const:null, err=%v errs=%+v", err, errs)
+	}
+	if errs, err := Validate(map[string]any{"type": "null"}, nilSlice); err != nil || len(errs) != 0 {
+		t.Fatalf("expected typed-nil slice to match type:null, err=%v errs=%+v", err, errs)
+	}
+	if errs, err := Validate(map[string]any{"type": "array"}, nilSlice); err != nil || len(errs) == 0 {
+		t.Fatalf("expected typed-nil slice to be rejected by type:array, err=%v errs=%+v", err, errs)
+	}
+	if errs, err := Validate(map[string]any{"const": int64(9007199254740993)}, float64(9007199254740992)); err != nil || len(errs) == 0 {
+		t.Fatalf("expected 64-bit integer comparison not to alias with float64, err=%v errs=%+v", err, errs)
+	}
+	if errs, err := Validate(map[string]any{"const": 0}, mathNegZero()); err != nil || len(errs) != 0 {
+		t.Fatalf("expected -0.0 == 0 in JSON const equality, err=%v errs=%+v", err, errs)
+	}
+
+	// 5. Draft 2020-12 细节：$ref+同级关键词、指向布尔与嵌套路径、minContains:0、无 if 忽略 then/else、propertyNames:false 对 {}、patternProperties+subschema additionalProperties
+	draftDetails := map[string]any{
+		"$defs": map[string]any{
+			"PosInt": map[string]any{"type": "integer", "minimum": 1},
+			"Deny":   false,
+		},
+		"type": "object",
+		"properties": map[string]any{
+			"small":  map[string]any{"$ref": "#/$defs/PosInt", "maximum": 10},
+			"clone":  map[string]any{"$ref": "#/properties/small"},
+			"never":  map[string]any{"$ref": "#/$defs/Deny"},
+			"optArr": map[string]any{"type": "array", "contains": map[string]any{"type": "integer"}, "minContains": 0},
+			"orphan": map[string]any{"then": false, "else": false},
+			"empty":  map[string]any{"type": "object", "propertyNames": false},
+			"dyn": map[string]any{
+				"type": "object",
+				"patternProperties": map[string]any{
+					`^n_`: map[string]any{"type": "integer"},
+				},
+				"additionalProperties": map[string]any{"type": "string"},
+			},
+			"ip6": map[string]any{"type": "string", "format": "ipv6"},
+		},
+	}
+	csD, err := Compile(draftDetails)
+	if err != nil {
+		t.Fatalf("Compile draftDetails failed: %v", err)
+	}
+	if errs := csD.Validate(map[string]any{
+		"small":  5,
+		"clone":  8,
+		"optArr": []string{"no-ints"},
+		"orphan": "ignored-without-if",
+		"empty":  map[string]any{},
+		"dyn":    map[string]any{"n_1": 10, "s_1": "ok"},
+		"ip6":    "2001:db8::1",
+	}); len(errs) != 0 {
+		t.Fatalf("expected valid Draft 2020-12 edge case instance to pass, got: %s", FormatErrors(errs))
+	}
+	if errs := csD.Validate(map[string]any{
+		"small": 15,               // $ref 同级 maximum:10 拦截
+		"never": "x",              // $ref 指向 false 布尔 schema 拦截
+		"ip6":   "fe80::1%eth0",   // IPv6 Zone ID 拒绝
+		"dyn":   map[string]any{"n_1": "wrong", "extra": 99},
+	}); len(errs) != 5 {
+		t.Fatalf("expected 5 errors ($ref sibling, false ref, ipv6 zone, patternProperties, additionalProperties), got %d: %s", len(errs), FormatErrors(errs))
+	}
+
+	// 6. Schema Cache 并发复用与有界容量淘汰
+	cache := NewCache(2)
+	var cwg sync.WaitGroup
+	for i := 0; i < 12; i++ {
+		cwg.Add(1)
+		go func(idx int) {
+			defer cwg.Done()
+			key := "k-" + string(rune('a'+(idx%3)))
+			if vErrs, err := cache.Validate(key, map[string]any{"type": "integer"}, idx); err != nil || len(vErrs) != 0 {
+				t.Errorf("cache.Validate failed: err=%v vErrs=%+v", err, vErrs)
+			}
+		}(i)
+	}
+	cwg.Wait()
+}
+
+func mathNegZero() float64 {
+	var z float64
+	return -z
+}

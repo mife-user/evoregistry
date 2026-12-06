@@ -662,5 +662,22 @@ func TestMCPToolCallInputSchemaEnforcementNoTelemetryPollution(t *testing.T) {
 	if goodResp.Error != nil || exec.calls != 1 {
 		t.Fatalf("expected valid call to succeed once, err=%+v calls=%d", goodResp.Error, exec.calls)
 	}
+
+	// 存储层存在损坏 InputSchema 时，tools/call 必须返回 -32603 Internal error 而非 -32602
+	corruptArt := v1.ToolArtifact{
+		ContentHash:     "sha256:corrupt-schema",
+		Name:            "tool:corrupt_schema",
+		ActorRole:       v1.ActorHuman,
+		SideEffectLevel: v1.SideEffectReadOnly,
+		Contract:        v1.ContractSpec{InputSchema: map[string]any{"type": "bogus"}},
+		Payload:         v1.ToolPayload{Entrypoint: "main:execute", SourceCode: "def execute(p): return {}"},
+	}
+	_ = st.PutArtifact(store.ArtifactRecord{Artifact: corruptArt, State: model.ArtifactActive}, nil)
+	_, _ = rt.BindDirect("tool:corrupt_schema@stable", corruptArt.Name, corruptArt.ContentHash, corruptArt.SideEffectLevel)
+	corruptParams, _ := json.Marshal(map[string]any{"name": "tool:corrupt_schema@stable", "arguments": map[string]any{}})
+	corruptResp := srv.HandleRequest(context.Background(), RPCRequest{JSONRPC: "2.0", ID: 103, Method: "tools/call", Params: corruptParams})
+	if corruptResp.Error == nil || corruptResp.Error.Code != -32603 {
+		t.Fatalf("expected JSON-RPC -32603 on stored corrupt schema, got %+v", corruptResp)
+	}
 }
 

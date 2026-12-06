@@ -23,7 +23,10 @@ import (
 	"github.com/evoregistry/evoregistry/pkg/cloudevents"
 )
 
-var errInvalidToolParams = errors.New("invalid tool arguments")
+var (
+	errInvalidToolParams = errors.New("invalid tool arguments")
+	errSchemaContract    = errors.New("invalid stored tool input schema")
+)
 
 const (
 	defaultSSEHeartbeatInterval = 25 * time.Second
@@ -60,10 +63,11 @@ type RPCError struct {
 
 // Server 提供原生 Model Context Protocol 透明调用代理（支持 Streamable HTTP / SSE 长连接与 Stdio）。
 type Server struct {
-	store     store.Store
-	router    *alias.Router
-	executor  runtime.ToolExecutor
-	telemetry *telemetry.Collector
+	store       store.Store
+	router      *alias.Router
+	executor    runtime.ToolExecutor
+	telemetry   *telemetry.Collector
+	schemaCache *schema.Cache
 
 	mu                sync.RWMutex
 	closedFlag        bool
@@ -87,6 +91,7 @@ func NewServer(st store.Store, rt *alias.Router, exec runtime.ToolExecutor, tel 
 		router:            rt,
 		executor:          exec,
 		telemetry:         tel,
+		schemaCache:       schema.NewCache(1024),
 		sessions:          make(map[string]*mcpSession),
 		streams:           make(map[string]*sseSubscriber),
 		heartbeatInterval: defaultSSEHeartbeatInterval,
@@ -282,8 +287,11 @@ func (s *Server) HandleRequest(ctx context.Context, req RPCRequest) RPCResponse 
 		res, isErr, err := s.callTool(ctx, p.Name, p.Arguments)
 		if err != nil {
 			code := -32000
-			if errors.Is(err, errInvalidToolParams) {
+			switch {
+			case errors.Is(err, errInvalidToolParams):
 				code = -32602
+			case errors.Is(err, errSchemaContract):
+				code = -32603
 			}
 			resp.Error = &RPCError{Code: code, Message: err.Error()}
 			return resp
@@ -315,9 +323,10 @@ func (s *Server) callTool(ctx context.Context, aliasURI string, args map[string]
 		if validateArgs == nil {
 			validateArgs = map[string]any{}
 		}
-		vErrs, cErr := schema.Validate(rec.Artifact.Contract.InputSchema, validateArgs)
+		cacheKey := rec.Artifact.ContentHash + ":input:" + rec.Artifact.Contract.SchemaFingerprint
+		vErrs, cErr := s.schemaCache.Validate(cacheKey, rec.Artifact.Contract.InputSchema, validateArgs)
 		if cErr != nil {
-			return nil, true, fmt.Errorf("%w: schema error: %v", errInvalidToolParams, cErr)
+			return nil, true, fmt.Errorf("%w: %v", errSchemaContract, cErr)
 		}
 		if len(vErrs) > 0 {
 			return nil, true, fmt.Errorf("%w: %s", errInvalidToolParams, schema.FormatErrors(vErrs))

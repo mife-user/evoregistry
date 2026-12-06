@@ -18,6 +18,9 @@ type ContainerDriver struct {
 
 // NewContainerDriver 创建 Tier 1 容器沙盒驱动（内部强制启用 VCR 非只读保护）。
 func NewContainerDriver(exec *runtime.ContainerExecutor) *ContainerDriver {
+	if exec == nil {
+		exec = runtime.NewContainerExecutor(runtime.ContainerConfig{})
+	}
 	vcrExec := exec.WithReplayVCR(true)
 	return &ContainerDriver{
 		name:     "tier1-container-" + vcrExec.EngineName(),

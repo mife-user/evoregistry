@@ -684,3 +684,32 @@ func TestOutboxCrashRecoveryAndIdempotentHandlers(t *testing.T) {
 		t.Fatalf("expected 401 without admin token, got %d", recUnauth.Code)
 	}
 }
+
+func TestNewAllInOneContainerModeBootstrapAndSeedValidation(t *testing.T) {
+	// 1. 非法 ContainerEngine 必须 fail-fast 拦截
+	badCfg := config.DefaultDevConfig()
+	badCfg.ExecutorMode = "container"
+	badCfg.ContainerEngine = "dokcer"
+	if _, err := NewAllInOne(badCfg); err == nil || !strings.Contains(err.Error(), "unsupported container_engine") {
+		t.Fatalf("expected unsupported container_engine error, got %v", err)
+	}
+
+	// 2. 合法 container 模式正确组装 ContainerExecutor、TransparentProxy 与可运行种子工具源码
+	cfg := config.DefaultDevConfig()
+	cfg.ExecutorMode = "container"
+	cfg.ContainerEngine = "docker"
+	cfg.ContainerNetwork = "evoreg-isolated"
+	ctrApp, err := NewAllInOne(cfg)
+	if err != nil {
+		t.Fatalf("NewAllInOne container mode failed: %v", err)
+	}
+	defer ctrApp.Close(context.Background())
+
+	if ctrApp.Container == nil || ctrApp.EgressProxy == nil || ctrApp.EgressProxy.Addr() == "" {
+		t.Fatalf("expected Container executor and EgressProxy initialized in container mode")
+	}
+	arts := ctrApp.Ledger.ListArtifacts()
+	if len(arts) == 0 || strings.Contains(arts[0].Artifact.Payload.SourceCode, "resp_json") {
+		t.Fatalf("expected container-mode seed source without undefined mock resp_json, got %+v", arts)
+	}
+}

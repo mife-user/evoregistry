@@ -445,7 +445,11 @@ func (p *TransparentProxy) Start(listenAddr string) error {
 	if err != nil {
 		return err
 	}
-	return p.Serve(ln)
+	if err := p.Serve(ln); err != nil {
+		_ = ln.Close()
+		return err
+	}
+	return nil
 }
 
 // Serve 在传入的 net.Listener 上启动代理服务（后台异步运行）。
@@ -544,7 +548,7 @@ func (p *TransparentProxy) Close(ctx context.Context) error {
 	return err
 }
 
-func (p *TransparentProxy) trackConns(cs ...net.Conn) bool {
+func (p *TransparentProxy) trackConnsAndTunnel(cs ...net.Conn) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.server == nil {
@@ -553,6 +557,7 @@ func (p *TransparentProxy) trackConns(cs ...net.Conn) bool {
 	for _, c := range cs {
 		p.activeConns[c] = struct{}{}
 	}
+	p.tunnelWG.Add(1)
 	return true
 }
 
@@ -797,12 +802,11 @@ func (p *TransparentProxy) handleConnect(w http.ResponseWriter, r *http.Request,
 		ResponseStatus: http.StatusOK,
 	})
 
-	if !p.trackConns(clientConn, upstreamConn) {
+	if !p.trackConnsAndTunnel(clientConn, upstreamConn) {
 		_ = upstreamConn.Close()
 		_ = clientConn.Close()
 		return
 	}
-	p.tunnelWG.Add(1)
 
 	go func() {
 		defer p.tunnelWG.Done()

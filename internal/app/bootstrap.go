@@ -125,6 +125,15 @@ func NewAllInOne(cfg config.Config) (*Application, error) {
 		prodExec = subExec
 		sbDriver = sandbox.NewLocalDriverWithName(subExec.WithReplayVCR(true), "tier0-local-subprocess")
 	case "container":
+		eng := strings.ToLower(strings.TrimSpace(cfg.ContainerEngine))
+		switch eng {
+		case "", "auto", "docker", "podman":
+		default:
+			if egressProxy != nil {
+				_ = egressProxy.Close(context.Background())
+			}
+			return nil, fmt.Errorf("unsupported container_engine %q (expected auto, docker, or podman)", cfg.ContainerEngine)
+		}
 		prodExec = ctrExec
 		sbDriver = sandbox.NewContainerDriver(ctrExec)
 	default:
@@ -519,7 +528,7 @@ func (a *Application) TriggerDemoScenario(ctx context.Context, mode string) (map
 }
 
 func defaultSeedSource(executorMode string) string {
-	if executorMode == "subprocess" {
+	if executorMode == "subprocess" || executorMode == "container" {
 		return `def execute(params):
     ticker = params.get("ticker", "NVDA")
     year = int(params.get("year", 2025))

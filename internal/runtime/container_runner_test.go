@@ -354,3 +354,148 @@ func TestContainerExecutorSecurityGuardsTimeoutCleanupAndEgressOverride(t *testi
 		t.Fatalf("expected KeyError parsed from container result, got %+v", resErr)
 	}
 }
+
+func TestContainerExecutorEdgeCasesFailClosedAndResultGuards(t *testing.T) {
+	// 1. EgressAllowlist 非空但 Egress==nil 必须 fail-closed 拒绝启动容器
+	runner := &fakeContainerRunner{}
+	noEgressExec := NewContainerExecutor(ContainerConfig{Engine: "docker", Runner: runner})
+	artWithNet := v1.ToolArtifact{
+		Name: "tool:fail_closed",
+		SecurityManifest: v1.SecurityManifest{
+			EgressAllowlist: []string{`^https://api\.sec\.gov/.*`},
+		},
+		Payload: v1.ToolPayload{Entrypoint: "main:execute", SourceCode: "def execute(p): return {}"},
+	}
+	resFailClosed := noEgressExec.Execute(context.Background(), artWithNet, nil)
+	if resFailClosed.Success || resFailClosed.ErrorType != "EgressSetupError" || len(runner.calls()) != 0 {
+		t.Fatalf("expected EgressSetupError fail-closed, got %+v calls=%d", resFailClosed, len(runner.calls()))
+	}
+
+	// 2. EgressSession 返回空 ProxyURL 也必须 fail-closed
+	emptyProxyExec := NewContainerExecutor(ContainerConfig{
+		Engine: "docker",
+		Runner: runner,
+		Egress: &fakeContainerEgressHook{proxyURL: ""},
+	})
+	if resEmpty := emptyProxyExec.Execute(context.Background(), artWithNet, nil); resEmpty.Success || resEmpty.ErrorType != "EgressSetupError" {
+		t.Fatalf("expected EgressSetupError on empty proxy URL, got %+v", resEmpty)
+	}
+
+	// 3. RequireIsolatedNetwork=true 且未指定 NetworkName 时拒绝启动
+	strictNetExec := NewContainerExecutor(ContainerConfig{
+		Engine:                 "docker",
+		RequireIsolatedNetwork: true,
+		Runner:                 runner,
+		Egress:                 &fakeContainerEgressHook{proxyURL: "http://evoreg:t@127.0.0.1:9999"},
+	})
+	if resStrict := strictNetExec.Execute(context.Background(), artWithNet, nil); resStrict.Success || resStrict.ErrorType != "ContainerConfigError" {
+		t.Fatalf("expected ContainerConfigError for missing isolated network, got %+v", resStrict)
+	}
+
+	// 4. 私有仓库带端口镜像 + AllowedImagePrefixes + --entrypoint= + MemoryLimitMB 钳位 + DisableHostGateway + IPv6 ProxyHost
+	okRunner := &fakeContainerRunner{
+		onRun: func(_ context.Context, _ string, args []string, _ []byte, _, _ io.Writer) error {
+			outDir := findMountOutDir(args)
+			resBytes, _ := json.Marshal(harnessResult{Success: true, Output: map[string]any{"ok": true}})
+			return os.WriteFile(filepath.Join(outDir, resultFileName), resBytes, 0o600)
+		},
+	}
+	privExec := NewContainerExecutor(ContainerConfig{
+		Engine:               "auto",
+		Binary:               "/usr/local/bin/podman",
+		DisableHostGateway:   true,
+		ProxyHost:            "fd00::1",
+		AllowedImagePrefixes: []string{"registry.internal:8443/"},
+		Runner:               okRunner,
+		Egress:               &fakeContainerEgressHook{proxyURL: "http://evoreg:tok@127.0.0.1:12345"},
+	})
+	if privExec.EngineName() != "podman" {
+		t.Fatalf("expected auto binary detection to resolve podman, got %s", privExec.EngineName())
+	}
+	privArt := artWithNet
+	privArt.RuntimeFingerprint.BaseImage = "registry.internal:8443/team/python:3.11"
+	privArt.RuntimeFingerprint.MemoryLimitMB = 8 // 低于 32MB 应钳位至 32m
+	privRes := privExec.Execute(context.Background(), privArt, nil)
+	if !privRes.Success {
+		t.Fatalf("expected private registry image to succeed, got %+v", privRes)
+	}
+	argsStr := strings.Join(okRunner.calls()[0].Args, " ")
+	for _, want := range []string{
+		"--entrypoint=",
+		"--memory=32m",
+		"--memory-swap=32m",
+		"HTTP_PROXY=http://evoreg:tok@[fd00::1]:12345",
+	} {
+		if !strings.Contains(argsStr, want) {
+			t.Fatalf("expected %q in args: %s", want, argsStr)
+		}
+	}
+
+	// 非白名单前缀镜像必须拒绝
+	unallowedArt := privArt
+	unallowedArt.RuntimeFingerprint.BaseImage = "docker.io/library/python:3.11"
+	if resUnallowed := privExec.Execute(context.Background(), unallowedArt, nil); resUnallowed.Success || resUnallowed.ErrorType != "InvalidImageReference" {
+		t.Fatalf("expected InvalidImageReference for unallowed prefix, got %+v", resUnallowed)
+	}
+
+	// 5. 相对 WorkBaseDir 解析为绝对路径成功挂载
+	relDirName := "rel-ctr-test-" + t.Name()
+	t.Cleanup(func() { _ = os.RemoveAll(relDirName) })
+	relExec := NewContainerExecutor(ContainerConfig{
+		Engine:      "docker",
+		WorkBaseDir: relDirName,
+		Runner:      okRunner,
+	})
+	relArt := v1.ToolArtifact{
+		Name:    "tool:rel",
+		Payload: v1.ToolPayload{Entrypoint: "main:execute", SourceCode: "def execute(p): return {}"},
+	}
+	if resRel := relExec.Execute(context.Background(), relArt, nil); !resRel.Success {
+		t.Fatalf("expected relative WorkBaseDir to resolve cleanly, got %+v", resRel)
+	}
+	lastCodeMount := findMountCodeDir(okRunner.calls()[len(okRunner.calls())-1].Args)
+	if !filepath.IsAbs(lastCodeMount) {
+		t.Fatalf("expected absolute mount path, got %q", lastCodeMount)
+	}
+
+	// 6. 畸形 JSON 结果文件与超限文件、零值 ContainerExecutor、符号链接防护
+	malformedRunner := &fakeContainerRunner{
+		onRun: func(_ context.Context, _ string, args []string, _ []byte, _, _ io.Writer) error {
+			outDir := findMountOutDir(args)
+			return os.WriteFile(filepath.Join(outDir, resultFileName), []byte("{bad-json"), 0o600)
+		},
+	}
+	malExec := NewContainerExecutor(ContainerConfig{Engine: "docker", Runner: malformedRunner})
+	resMal := malExec.Execute(context.Background(), relArt, nil)
+	if resMal.Success || !strings.Contains(resMal.ErrorMessage, "malformed container result JSON") {
+		t.Fatalf("expected malformed JSON error message, got %+v", resMal)
+	}
+
+	// 合法结果但容器退出码非零 -> ContainerError
+	exitErrRunner := &fakeContainerRunner{
+		onRun: func(_ context.Context, _ string, args []string, _ []byte, _, _ io.Writer) error {
+			outDir := findMountOutDir(args)
+			raw, _ := json.Marshal(harnessResult{Success: true, Output: map[string]any{"ok": true}})
+			_ = os.WriteFile(filepath.Join(outDir, resultFileName), raw, 0o600)
+			return errors.New("exit status 137")
+		},
+	}
+	exitExec := NewContainerExecutor(ContainerConfig{Engine: "docker", Runner: exitErrRunner})
+	if resExit := exitExec.Execute(context.Background(), relArt, nil); resExit.Success || resExit.ErrorType != "ContainerError" {
+		t.Fatalf("expected ContainerError on non-zero exit after result, got %+v", resExit)
+	}
+
+	// 零值 &ContainerExecutor{} 在已取消 context 下不会 panic
+	zeroExec := &ContainerExecutor{}
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if resZero := zeroExec.Execute(canceledCtx, relArt, nil); resZero.Success || resZero.ErrorType != "ContextCanceled" {
+		t.Fatalf("expected safe ContextCanceled on zero-value ContainerExecutor, got %+v", resZero)
+	}
+
+	// readLimitedFile 拒绝目录（非常规文件）
+	if _, err := readLimitedFile(t.TempDir(), maxResultFileBytes); err == nil {
+		t.Fatal("expected readLimitedFile to reject directory non-regular path")
+	}
+}
+

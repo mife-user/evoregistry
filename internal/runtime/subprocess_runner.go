@@ -604,11 +604,24 @@ func prepareRuntimeFiles(tmpDir, lang, modName, funcName, extHint, sourceCode st
 }
 
 func readLimitedFile(path string, maxBytes int64) ([]byte, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	// 严禁打开符号链接、FIFO 命名管道或设备文件，防止阻塞挂起协程或宿主机文件越权读取。
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("result path %q is not a regular file (mode=%s)", path, info.Mode())
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
+	if stat, statErr := f.Stat(); statErr != nil {
+		return nil, statErr
+	} else if !stat.Mode().IsRegular() {
+		return nil, fmt.Errorf("result file %q changed to non-regular mode", path)
+	}
 	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
 	if err != nil {
 		return nil, err

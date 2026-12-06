@@ -104,6 +104,9 @@ func runServer(args []string) {
 		)
 		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			slog.Error("HTTP 服务异常退出", "error", err)
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			_ = application.Close(shutdownCtx)
+			cancel()
 			os.Exit(1)
 		}
 	}()
@@ -122,6 +125,7 @@ func runMCPStdio(args []string) {
 	containerEngine := fs.String("container-engine", "auto", "Tier 1 容器引擎：auto | docker | podman")
 	containerNetwork := fs.String("container-network", "", "Tier 1 容器隔离网络名称")
 	containerProxyHost := fs.String("container-proxy-host", "", "容器访问宿主机 Egress Proxy 主机名")
+	egressAddr := fs.String("egress-addr", "127.0.0.1:0", "透明出向代理监听地址（Linux 容器网桥访问可设为 0.0.0.0:0）")
 	llmProvider := fs.String("llm-provider", "deterministic_local", "Darwin 修复模型提供方：deterministic_local | openai | openai_compatible | anthropic")
 	llmModel := fs.String("llm-model", "", "Darwin 修复使用的模型名称")
 	llmBaseURL := fs.String("llm-base-url", "", "Darwin OpenAI 兼容或 Anthropic 自定义 API BaseURL")
@@ -136,6 +140,9 @@ func runMCPStdio(args []string) {
 	}
 	cfg.ContainerNetwork = *containerNetwork
 	cfg.ContainerProxyHost = *containerProxyHost
+	if *egressAddr != "" {
+		cfg.EgressProxyAddr = *egressAddr
+	}
 	if *llmProvider != "" {
 		cfg.LLMProvider = *llmProvider
 	}

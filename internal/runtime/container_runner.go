@@ -9,6 +9,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
+	"net"
 	"net/url"
 	"os"
 	"os/exec"
@@ -37,7 +39,7 @@ const (
 )
 
 var (
-	ociImagePattern    = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/-]*(?::[A-Za-z0-9_.-]+)?(?:@sha256:[a-fA-F0-9]{64})?$`)
+	ociImagePattern    = regexp.MustCompile(`^(?:[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?(?::\d+)?/)?[A-Za-z0-9][A-Za-z0-9._/-]*(?::[A-Za-z0-9_.-]+)?(?:@sha256:[a-fA-F0-9]{64})?$`)
 	containerSafeToken = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.:/-]*$`)
 )
 
@@ -61,23 +63,25 @@ func (execCommandRunner) Run(ctx context.Context, name string, args []string, st
 
 // ContainerConfig 配置基于 Docker / Rootless Podman 的 Tier 1 强隔离容器执行器。
 type ContainerConfig struct {
-	Engine             string // "auto" | "docker" | "podman"
-	Binary             string
-	NetworkName        string
-	ProxyHost          string
-	DisableHostGateway bool
-	DefaultPythonImage string
-	DefaultNodeImage   string
-	User               string
-	CPUs               string
-	PIDsLimit          int
-	TmpfsSizeMB        int
-	DefaultTimeout     time.Duration
-	MaxOutputBytes     int
-	Egress             EgressHook
-	ReplayVCR          bool
-	WorkBaseDir        string
-	Runner             CommandRunner
+	Engine                 string // "auto" | "docker" | "podman"
+	Binary                 string
+	NetworkName            string
+	RequireIsolatedNetwork bool // 为 true 且工具声明了 egress_allowlist 时，必须显式配置 NetworkName，否则 fail-closed 拒绝启动
+	ProxyHost              string
+	DisableHostGateway     bool
+	AllowedImagePrefixes   []string // 可选允许镜像前缀白名单
+	DefaultPythonImage     string
+	DefaultNodeImage       string
+	User                   string
+	CPUs                   string
+	PIDsLimit              int
+	TmpfsSizeMB            int
+	DefaultTimeout         time.Duration
+	MaxOutputBytes         int
+	Egress                 EgressHook
+	ReplayVCR              bool
+	WorkBaseDir            string
+	Runner                 CommandRunner
 }
 
 // ContainerExecutor 实现基于只读根文件系统、禁用特权与隔离网桥的 Tier 1 容器执行器。
@@ -87,6 +91,10 @@ type ContainerExecutor struct {
 
 // NewContainerExecutor 创建容器执行器并填充安全默认基线参数。
 func NewContainerExecutor(cfg ContainerConfig) *ContainerExecutor {
+	return &ContainerExecutor{cfg: normalizeContainerConfig(cfg)}
+}
+
+func normalizeContainerConfig(cfg ContainerConfig) ContainerConfig {
 	if strings.TrimSpace(cfg.Engine) == "" {
 		cfg.Engine = "auto"
 	} else {
@@ -119,7 +127,7 @@ func NewContainerExecutor(cfg ContainerConfig) *ContainerExecutor {
 	if cfg.Runner == nil {
 		cfg.Runner = execCommandRunner{}
 	}
-	return &ContainerExecutor{cfg: cfg}
+	return cfg
 }
 
 // WithReplayVCR 派生仅切换 VCR 回放标志的容器执行器副本（用于沙盒安全回放）。
@@ -135,29 +143,31 @@ func (e *ContainerExecutor) EngineName() string {
 	if err == nil && eng != "" {
 		return eng
 	}
-	if e.cfg.Engine == "docker" || e.cfg.Engine == "podman" {
-		return e.cfg.Engine
+	cfg := normalizeContainerConfig(e.cfg)
+	if cfg.Engine == "docker" || cfg.Engine == "podman" {
+		return cfg.Engine
 	}
 	return "docker"
 }
 
 func (e *ContainerExecutor) resolveEngine() (engine, bin string, err error) {
-	customRunner := e.hasCustomRunner()
-	switch e.cfg.Engine {
+	cfg := normalizeContainerConfig(e.cfg)
+	customRunner := e.hasCustomRunner(cfg)
+	switch cfg.Engine {
 	case "docker", "podman":
-		if strings.TrimSpace(e.cfg.Binary) != "" {
-			return e.cfg.Engine, strings.TrimSpace(e.cfg.Binary), nil
+		if strings.TrimSpace(cfg.Binary) != "" {
+			return cfg.Engine, strings.TrimSpace(cfg.Binary), nil
 		}
-		if p, lookErr := exec.LookPath(e.cfg.Engine); lookErr == nil {
-			return e.cfg.Engine, p, nil
+		if p, lookErr := exec.LookPath(cfg.Engine); lookErr == nil {
+			return cfg.Engine, p, nil
 		}
 		if customRunner {
-			return e.cfg.Engine, e.cfg.Engine, nil
+			return cfg.Engine, cfg.Engine, nil
 		}
-		return "", "", fmt.Errorf("container engine %q not found in PATH", e.cfg.Engine)
+		return "", "", fmt.Errorf("container engine %q not found in PATH", cfg.Engine)
 	case "auto":
-		if strings.TrimSpace(e.cfg.Binary) != "" {
-			b := strings.TrimSpace(e.cfg.Binary)
+		if strings.TrimSpace(cfg.Binary) != "" {
+			b := strings.TrimSpace(cfg.Binary)
 			base := strings.ToLower(filepath.Base(b))
 			if strings.Contains(base, "podman") {
 				return "podman", b, nil
@@ -174,21 +184,21 @@ func (e *ContainerExecutor) resolveEngine() (engine, bin string, err error) {
 		}
 		return "", "", errors.New("no container engine (docker or podman) found in PATH")
 	default:
-		return "", "", fmt.Errorf("unsupported container engine %q", e.cfg.Engine)
+		return "", "", fmt.Errorf("unsupported container engine %q", cfg.Engine)
 	}
 }
 
-func (e *ContainerExecutor) hasCustomRunner() bool {
-	if e.cfg.Runner == nil {
+func (e *ContainerExecutor) hasCustomRunner(cfg ContainerConfig) bool {
+	if cfg.Runner == nil {
 		return false
 	}
-	_, isDefault := e.cfg.Runner.(execCommandRunner)
+	_, isDefault := cfg.Runner.(execCommandRunner)
 	return !isDefault
 }
 
-func (e *ContainerExecutor) effectiveProxyHost(engine string) string {
-	if strings.TrimSpace(e.cfg.ProxyHost) != "" {
-		return strings.TrimSpace(e.cfg.ProxyHost)
+func (e *ContainerExecutor) effectiveProxyHost(cfg ContainerConfig, engine string) string {
+	if strings.TrimSpace(cfg.ProxyHost) != "" {
+		return strings.TrimSpace(cfg.ProxyHost)
 	}
 	if engine == "podman" {
 		return "host.containers.internal"
@@ -198,6 +208,7 @@ func (e *ContainerExecutor) effectiveProxyHost(engine string) string {
 
 // Execute 在只读根文件系统、禁用 Linux Capabilities、强制非特权及受控网络的隔离容器中执行工具代码。
 func (e *ContainerExecutor) Execute(ctx context.Context, artifact v1.ToolArtifact, input map[string]any) ExecutionResult {
+	cfg := normalizeContainerConfig(e.cfg)
 	if err := ctx.Err(); err != nil {
 		return ExecutionResult{
 			Success:      false,
@@ -218,7 +229,7 @@ func (e *ContainerExecutor) Execute(ctx context.Context, artifact v1.ToolArtifac
 	}
 
 	lang := detectRuntimeLanguage(artifact.RuntimeFingerprint.BaseImage, extHint)
-	image, err := e.resolveImage(lang, artifact.RuntimeFingerprint.BaseImage)
+	image, err := e.resolveImage(cfg, lang, artifact.RuntimeFingerprint.BaseImage)
 	if err != nil {
 		return ExecutionResult{
 			Success:      false,
@@ -238,19 +249,56 @@ func (e *ContainerExecutor) Execute(ctx context.Context, artifact v1.ToolArtifac
 		}
 	}
 
-	if e.cfg.NetworkName != "" && !containerSafeToken.MatchString(e.cfg.NetworkName) {
+	if cfg.NetworkName != "" && !containerSafeToken.MatchString(cfg.NetworkName) {
 		return ExecutionResult{
 			Success:      false,
 			ErrorType:    "ContainerConfigError",
-			ErrorMessage: fmt.Sprintf("invalid container network name %q", e.cfg.NetworkName),
+			ErrorMessage: fmt.Sprintf("invalid container network name %q", cfg.NetworkName),
+			DurationMS:   1,
+		}
+	}
+	if cfg.ProxyHost != "" && !containerSafeToken.MatchString(strings.Trim(cfg.ProxyHost, "[]")) {
+		return ExecutionResult{
+			Success:      false,
+			ErrorType:    "ContainerConfigError",
+			ErrorMessage: fmt.Sprintf("invalid container proxy host %q", cfg.ProxyHost),
+			DurationMS:   1,
+		}
+	}
+
+	hasAllowlist := len(artifact.SecurityManifest.EgressAllowlist) > 0
+	if hasAllowlist && cfg.RequireIsolatedNetwork && strings.TrimSpace(cfg.NetworkName) == "" {
+		return ExecutionResult{
+			Success:      false,
+			ErrorType:    "ContainerConfigError",
+			ErrorMessage: "egress_allowlist requires explicit isolated container network when RequireIsolatedNetwork is enabled",
+			DurationMS:   1,
+		}
+	}
+	if hasAllowlist && cfg.Egress == nil {
+		return ExecutionResult{
+			Success:      false,
+			ErrorType:    "EgressSetupError",
+			ErrorMessage: "egress proxy hook is required when security_manifest.egress_allowlist is non-empty (fail-closed)",
 			DurationMS:   1,
 		}
 	}
 
 	start := time.Now()
 
-	if e.cfg.WorkBaseDir != "" {
-		if err := os.MkdirAll(e.cfg.WorkBaseDir, 0o700); err != nil {
+	workBase := cfg.WorkBaseDir
+	if workBase != "" {
+		absBase, absErr := filepath.Abs(workBase)
+		if absErr != nil {
+			return ExecutionResult{
+				Success:      false,
+				ErrorType:    "SandboxSetupError",
+				ErrorMessage: fmt.Sprintf("resolve work base dir: %v", absErr),
+				DurationMS:   MeasureExecution(start),
+			}
+		}
+		workBase = absBase
+		if err := os.MkdirAll(workBase, 0o700); err != nil {
 			return ExecutionResult{
 				Success:      false,
 				ErrorType:    "SandboxSetupError",
@@ -260,7 +308,7 @@ func (e *ContainerExecutor) Execute(ctx context.Context, artifact v1.ToolArtifac
 		}
 	}
 
-	tmpDir, err := os.MkdirTemp(e.cfg.WorkBaseDir, "evoreg-ctr-*")
+	tmpDir, err := os.MkdirTemp(workBase, "evoreg-ctr-*")
 	if err != nil {
 		return ExecutionResult{
 			Success:      false,
@@ -269,7 +317,10 @@ func (e *ContainerExecutor) Execute(ctx context.Context, artifact v1.ToolArtifac
 			DurationMS:   MeasureExecution(start),
 		}
 	}
-	defer os.RemoveAll(tmpDir)
+	if absTmp, absErr := filepath.Abs(tmpDir); absErr == nil {
+		tmpDir = absTmp
+	}
+	defer removeTempDirBestEffort(tmpDir)
 
 	codeDir := filepath.Join(tmpDir, "code")
 	outDir := filepath.Join(tmpDir, "out")
@@ -289,12 +340,11 @@ func (e *ContainerExecutor) Execute(ctx context.Context, artifact v1.ToolArtifac
 			DurationMS:   MeasureExecution(start),
 		}
 	}
-	// 覆盖进程 umask 确保容器内非 root 用户 (65534:65534) 可写结果文件
 	_ = os.Chmod(codeDir, 0o755)
 	_ = os.Chmod(outDir, 0o777)
 
-	// 防止 --mount CSV 参数注入：宿主机挂载路径绝不允许包含逗号或换行符
-	if strings.ContainsAny(codeDir, ",\r\n") || strings.ContainsAny(outDir, ",\r\n") {
+	// 防止 --mount CSV 参数注入：宿主机挂载路径绝不允许包含逗号、双引号或换行符
+	if strings.ContainsAny(codeDir, ",\"\r\n") || strings.ContainsAny(outDir, ",\"\r\n") {
 		return ExecutionResult{
 			Success:      false,
 			ErrorType:    "SandboxSetupError",
@@ -326,15 +376,21 @@ func (e *ContainerExecutor) Execute(ctx context.Context, artifact v1.ToolArtifac
 		}
 	}
 
-	hasAllowlist := len(artifact.SecurityManifest.EgressAllowlist) > 0
 	var egressSess *EgressSession
-	if hasAllowlist && e.cfg.Egress != nil {
-		sess, err := e.cfg.Egress.Prepare(artifact, e.cfg.ReplayVCR)
-		if err != nil {
+	if hasAllowlist {
+		sess, err := cfg.Egress.Prepare(artifact, cfg.ReplayVCR)
+		if err != nil || sess == nil || strings.TrimSpace(sess.ProxyURL) == "" {
+			if sess != nil && sess.Finish != nil {
+				_ = sess.Finish()
+			}
+			errMsg := "egress session failed to supply proxy URL (fail-closed)"
+			if err != nil {
+				errMsg = err.Error()
+			}
 			return ExecutionResult{
 				Success:      false,
 				ErrorType:    "EgressSetupError",
-				ErrorMessage: err.Error(),
+				ErrorMessage: errMsg,
 				DurationMS:   MeasureExecution(start),
 			}
 		}
@@ -353,8 +409,8 @@ func (e *ContainerExecutor) Execute(ctx context.Context, artifact v1.ToolArtifac
 	defer finishEgress()
 
 	containerName := newContainerName()
-	proxyHost := e.effectiveProxyHost(engine)
-	args, err := e.buildDockerArgs(engine, containerName, image, codeDir, outDir, artifact, egressSess, proxyHost, containerCmd)
+	proxyHost := e.effectiveProxyHost(cfg, engine)
+	args, err := e.buildDockerArgs(cfg, engine, containerName, image, codeDir, outDir, artifact, egressSess, proxyHost, containerCmd)
 	if err != nil {
 		return ExecutionResult{
 			Success:      false,
@@ -364,21 +420,21 @@ func (e *ContainerExecutor) Execute(ctx context.Context, artifact v1.ToolArtifac
 		}
 	}
 
-	timeout := e.cfg.DefaultTimeout
+	timeout := cfg.DefaultTimeout
 	if artifact.RuntimeFingerprint.TimeoutMS > 0 {
 		timeout = time.Duration(artifact.RuntimeFingerprint.TimeoutMS) * time.Millisecond
 	}
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	stdoutBuf := newLimitedBuffer(e.cfg.MaxOutputBytes)
-	stderrBuf := newLimitedBuffer(e.cfg.MaxOutputBytes)
-	runErr := e.cfg.Runner.Run(runCtx, binPath, args, inBytes, stdoutBuf, stderrBuf)
+	stdoutBuf := newLimitedBuffer(cfg.MaxOutputBytes)
+	stderrBuf := newLimitedBuffer(cfg.MaxOutputBytes)
+	runErr := cfg.Runner.Run(runCtx, binPath, args, inBytes, stdoutBuf, stderrBuf)
 	durationMS := MeasureExecution(start)
 
-	if runCtx.Err() != nil {
+	if runErr != nil && runCtx.Err() != nil {
 		cleanCtx, cleanCancel := context.WithTimeout(context.Background(), containerCleanupTimeout)
-		_ = e.cfg.Runner.Run(cleanCtx, binPath, []string{"rm", "-f", containerName}, nil, io.Discard, io.Discard)
+		_ = cfg.Runner.Run(cleanCtx, binPath, []string{"rm", "-f", containerName}, nil, io.Discard, io.Discard)
 		cleanCancel()
 	}
 
@@ -394,32 +450,35 @@ func (e *ContainerExecutor) Execute(ctx context.Context, artifact v1.ToolArtifac
 		}
 	}
 
-	if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
-		return ExecutionResult{
-			Success:      false,
-			ErrorType:    "TimeoutError",
-			ErrorMessage: fmt.Sprintf("container execution exceeded timeout %s", timeout),
-			StackTrace:   strings.TrimSpace(stderrBuf.String()),
-			DurationMS:   durationMS,
-			HTTPExchange: summary.LastExchange,
+	if runErr != nil {
+		if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
+			return ExecutionResult{
+				Success:      false,
+				ErrorType:    "TimeoutError",
+				ErrorMessage: fmt.Sprintf("container execution exceeded timeout %s", timeout),
+				StackTrace:   strings.TrimSpace(stderrBuf.String()),
+				DurationMS:   durationMS,
+				HTTPExchange: summary.LastExchange,
+			}
 		}
-	}
-	if errors.Is(runCtx.Err(), context.Canceled) {
-		return ExecutionResult{
-			Success:      false,
-			ErrorType:    "ContextCanceled",
-			ErrorMessage: runCtx.Err().Error(),
-			StackTrace:   strings.TrimSpace(stderrBuf.String()),
-			DurationMS:   durationMS,
-			HTTPExchange: summary.LastExchange,
+		if errors.Is(runCtx.Err(), context.Canceled) {
+			return ExecutionResult{
+				Success:      false,
+				ErrorType:    "ContextCanceled",
+				ErrorMessage: runCtx.Err().Error(),
+				StackTrace:   strings.TrimSpace(stderrBuf.String()),
+				DurationMS:   durationMS,
+				HTTPExchange: summary.LastExchange,
+			}
 		}
 	}
 
 	resPath := filepath.Join(outDir, resultFileName)
 	rawRes, readErr := readLimitedFile(resPath, maxResultFileBytes)
+	var unmarshalErr error
 	if readErr == nil && len(rawRes) > 0 {
 		var parsed harnessResult
-		if jsonErr := json.Unmarshal(rawRes, &parsed); jsonErr == nil {
+		if unmarshalErr = json.Unmarshal(rawRes, &parsed); unmarshalErr == nil {
 			if parsed.Success {
 				if runErr != nil {
 					return ExecutionResult{
@@ -460,6 +519,8 @@ func (e *ContainerExecutor) Execute(ctx context.Context, artifact v1.ToolArtifac
 	errMsg := "container failed without structured output"
 	if readErr != nil && !errors.Is(readErr, os.ErrNotExist) {
 		errMsg = readErr.Error()
+	} else if unmarshalErr != nil {
+		errMsg = fmt.Sprintf("malformed container result JSON: %v", unmarshalErr)
 	} else if runErr != nil {
 		errMsg = runErr.Error()
 	}
@@ -479,22 +540,35 @@ func (e *ContainerExecutor) Execute(ctx context.Context, artifact v1.ToolArtifac
 	}
 }
 
-func (e *ContainerExecutor) resolveImage(lang, raw string) (string, error) {
+func (e *ContainerExecutor) resolveImage(cfg ContainerConfig, lang, raw string) (string, error) {
 	img := strings.TrimSpace(raw)
 	if img == "" {
 		if lang == "node" {
-			img = e.cfg.DefaultNodeImage
+			img = cfg.DefaultNodeImage
 		} else {
-			img = e.cfg.DefaultPythonImage
+			img = cfg.DefaultPythonImage
 		}
 	}
 	if strings.HasPrefix(img, "-") || !ociImagePattern.MatchString(img) {
 		return "", fmt.Errorf("invalid OCI image reference %q", img)
 	}
+	if len(cfg.AllowedImagePrefixes) > 0 {
+		matched := false
+		for _, prefix := range cfg.AllowedImagePrefixes {
+			if p := strings.TrimSpace(prefix); p != "" && strings.HasPrefix(img, p) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return "", fmt.Errorf("image %q is not in allowed_image_prefixes", img)
+		}
+	}
 	return img, nil
 }
 
 func (e *ContainerExecutor) buildDockerArgs(
+	cfg ContainerConfig,
 	engine, containerName, image, codeDir, outDir string,
 	artifact v1.ToolArtifact,
 	egressSess *EgressSession,
@@ -518,15 +592,16 @@ func (e *ContainerExecutor) buildDockerArgs(
 		"--rm",
 		"-i",
 		"--name", containerName,
+		"--entrypoint=",
 		"--read-only",
 		"--cap-drop=ALL",
 		"--security-opt=no-new-privileges:true",
-		"--pids-limit=" + strconv.Itoa(e.cfg.PIDsLimit),
+		"--pids-limit=" + strconv.Itoa(cfg.PIDsLimit),
 		"--memory=" + memFlag,
 		"--memory-swap=" + memFlag,
-		"--cpus=" + e.cfg.CPUs,
-		"--user=" + e.cfg.User,
-		"--tmpfs", fmt.Sprintf("/tmp:rw,noexec,nosuid,size=%dm", e.cfg.TmpfsSizeMB),
+		"--cpus=" + cfg.CPUs,
+		"--user=" + cfg.User,
+		"--tmpfs", fmt.Sprintf("/tmp:rw,noexec,nosuid,size=%dm", cfg.TmpfsSizeMB),
 		"-w", "/workspace/code",
 		"--mount", fmt.Sprintf("type=bind,source=%s,target=/workspace/code,readonly", codeDir),
 		"--mount", fmt.Sprintf("type=bind,source=%s,target=/workspace/out", outDir),
@@ -536,10 +611,10 @@ func (e *ContainerExecutor) buildDockerArgs(
 	if !hasAllowlist {
 		args = append(args, "--network=none")
 	} else {
-		if e.cfg.NetworkName != "" {
-			args = append(args, "--network="+e.cfg.NetworkName)
+		if cfg.NetworkName != "" {
+			args = append(args, "--network="+cfg.NetworkName)
 		}
-		if engine == "docker" && !e.cfg.DisableHostGateway && proxyHost == "host.docker.internal" {
+		if engine == "docker" && !cfg.DisableHostGateway && proxyHost == "host.docker.internal" {
 			args = append(args, "--add-host=host.docker.internal:host-gateway")
 		}
 	}
@@ -584,11 +659,14 @@ func rewriteProxyHostForContainer(proxyURL, containerHost string) (string, error
 	}
 	host := u.Hostname()
 	port := u.Port()
-	if containerHost != "" && (host == "127.0.0.1" || host == "localhost" || host == "::1" || host == "0.0.0.0" || host == "") {
+	cleanTarget := strings.Trim(containerHost, "[]")
+	if cleanTarget != "" && (host == "127.0.0.1" || host == "localhost" || host == "::1" || host == "0.0.0.0" || host == "") {
 		if port != "" {
-			u.Host = containerHost + ":" + port
+			u.Host = net.JoinHostPort(cleanTarget, port)
+		} else if strings.Contains(cleanTarget, ":") {
+			u.Host = "[" + cleanTarget + "]"
 		} else {
-			u.Host = containerHost
+			u.Host = cleanTarget
 		}
 	}
 	return u.String(), nil
@@ -632,6 +710,24 @@ func prepareContainerRuntimeFiles(codeDir, lang, modName, funcName, extHint, sou
 		funcName,
 		"/workspace/out/" + resultFileName,
 	}, nil
+}
+
+func removeTempDirBestEffort(tmpDir string) {
+	if err := os.RemoveAll(tmpDir); err == nil {
+		return
+	}
+	_ = filepath.WalkDir(tmpDir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if d.IsDir() {
+			_ = os.Chmod(path, 0o755)
+		} else {
+			_ = os.Chmod(path, 0o644)
+		}
+		return nil
+	})
+	_ = os.RemoveAll(tmpDir)
 }
 
 func newContainerName() string {

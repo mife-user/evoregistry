@@ -3,6 +3,7 @@ package sandbox
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -10,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/evoregistry/evoregistry/internal/alias"
+	"github.com/evoregistry/evoregistry/internal/egress"
 	"github.com/evoregistry/evoregistry/internal/events"
 	"github.com/evoregistry/evoregistry/internal/gateway"
 	"github.com/evoregistry/evoregistry/internal/ledger"
@@ -129,5 +131,101 @@ func TestContainerDriverSandboxReplayAndAttestation(t *testing.T) {
 	}
 	if atts[1].Stage != "sandbox_runner" || atts[1].Details["driver"] != "tier1-container-docker" {
 		t.Fatalf("expected sandbox attestation with tier1-container-docker driver, got %+v", atts[1])
+	}
+}
+
+type failingCmdRunner struct{}
+
+func (failingCmdRunner) Run(_ context.Context, _ string, args []string, _ []byte, _, _ io.Writer) error {
+	for i := 0; i < len(args)-1; i++ {
+		if args[i] == "--mount" && strings.Contains(args[i+1], "target=/workspace/out") {
+			for _, part := range strings.Split(args[i+1], ",") {
+				if strings.HasPrefix(part, "source=") {
+					outDir := strings.TrimPrefix(part, "source=")
+					raw, _ := json.Marshal(map[string]any{
+						"success":       false,
+						"error_type":    "KeyError",
+						"error_message": "'annual_revenue'",
+					})
+					_ = os.WriteFile(filepath.Join(outDir, "_evoreg_result.json"), raw, 0o600)
+					return errors.New("exit status 1")
+				}
+			}
+		}
+	}
+	return errors.New("exit status 1")
+}
+
+type realProxyEgressHook struct {
+	proxy *egress.TransparentProxy
+}
+
+func (h *realProxyEgressHook) Prepare(artifact v1.ToolArtifact, replayVCR bool) (*runtime.EgressSession, error) {
+	id, u, err := h.proxy.StartSession(artifact, replayVCR)
+	if err != nil {
+		return nil, err
+	}
+	return &runtime.EgressSession{
+		ProxyURL: u,
+		Finish: func() runtime.EgressSummary {
+			s := h.proxy.EndSession(id)
+			return runtime.EgressSummary{LastExchange: s.LastExchange, BlockedError: s.BlockedError}
+		},
+	}, nil
+}
+
+func TestContainerDriverFailureAndNilSafetyWithTransparentProxy(t *testing.T) {
+	// 1. NewContainerDriver(nil) 不 panic
+	nilDrv := NewContainerDriver(nil)
+	if nilDrv.Name() == "" {
+		t.Fatal("expected non-empty driver name for NewContainerDriver(nil)")
+	}
+
+	// 2. 联动真实 TransparentProxy，验证容器回放失败正确签发 ArtifactTestFailed
+	vcr := egress.NewVCRStore()
+	proxy := egress.NewTransparentProxy(vcr)
+	if err := proxy.Start("127.0.0.1:0"); err != nil {
+		t.Fatal(err)
+	}
+	defer proxy.Close(context.Background())
+
+	st, _ := store.NewMemoryWALStore("")
+	bus := events.NewMemoryBus(64)
+	led := ledger.NewService(st, bus)
+	rt := alias.NewRouter(st, bus)
+	gw := gateway.NewSecurityGateway(st, led)
+	gw.RegisterSubscriptions(bus)
+
+	ctrExec := runtime.NewContainerExecutor(runtime.ContainerConfig{
+		Engine: "docker",
+		Egress: &realProxyEgressHook{proxy: proxy},
+		Runner: failingCmdRunner{},
+	})
+	sb := NewRunner(NewContainerDriver(ctrExec), st, led, rt)
+	sb.RegisterSubscriptions(bus)
+
+	art := v1.ToolArtifact{
+		Name:            "tool:ctr_fail_sandbox",
+		CreatedBy:       "human:test",
+		ActorRole:       v1.ActorHuman,
+		SideEffectLevel: v1.SideEffectIdempotentWrite,
+		SecurityManifest: v1.SecurityManifest{
+			EgressAllowlist: []string{`^https://api\.sec\.gov/.*`},
+		},
+		Payload: v1.ToolPayload{
+			Entrypoint: "main:execute",
+			SourceCode: "def execute(p): return {'revenue_usd': 1}",
+		},
+	}
+	rec, err := led.SubmitArtifact(context.Background(), art, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec.State != model.ArtifactTestFailed {
+		t.Fatalf("expected ArtifactTestFailed on container replay failure, got %s", rec.State)
+	}
+	atts := led.ListAttestations(rec.Artifact.ContentHash)
+	if len(atts) != 2 || atts[1].Verdict != "failed" || atts[1].Details["driver"] != "tier1-container-docker" {
+		t.Fatalf("expected failed sandbox attestation with container driver, got %+v", atts)
 	}
 }

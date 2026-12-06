@@ -3,6 +3,7 @@ package model
 import (
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/evoregistry/evoregistry/internal/hash"
 	v1 "github.com/evoregistry/evoregistry/pkg/api/v1"
@@ -133,5 +134,28 @@ func ValidateMutationLocks(parent, candidate v1.ToolArtifact) error {
 		return errors.New("schema lock violation: darwin cannot alter input_schema or output_schema")
 	}
 
+	return nil
+}
+
+// ValidateAliasRef 严格校验语义别名引用格式（如 tool:name@stable），禁止大小写 sha256: 哈希硬编码与畸形空段。
+func ValidateAliasRef(ref string) error {
+	trimmed := strings.TrimSpace(ref)
+	if trimmed == "" || trimmed != ref {
+		return fmt.Errorf("invalid alias ref %q: empty or surrounding whitespace", ref)
+	}
+	if strings.ContainsAny(trimmed, " \t\r\n") {
+		return fmt.Errorf("invalid alias ref %q: contains whitespace", ref)
+	}
+	lower := strings.ToLower(trimmed)
+	if strings.Contains(lower, "sha256:") || strings.HasPrefix(lower, "sha512:") {
+		return fmt.Errorf("alias ref %q violates alias-only rule (content hash forbidden)", ref)
+	}
+	parts := strings.Split(trimmed, "@")
+	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+		return fmt.Errorf("invalid alias ref %q: expected <tool>@<tag>", ref)
+	}
+	if strings.HasSuffix(parts[0], ":") {
+		return fmt.Errorf("invalid alias ref %q: missing tool name before ':'", ref)
+	}
 	return nil
 }

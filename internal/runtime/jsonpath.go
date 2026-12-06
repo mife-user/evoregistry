@@ -212,8 +212,14 @@ func deepCopyValue(v any) any {
 	case nil, bool, string, int, int64, uint64, float64:
 		return val
 	case map[string]any:
+		if val == nil {
+			return map[string]any(nil)
+		}
 		return deepCopyMap(val)
 	case []any:
+		if val == nil {
+			return []any(nil)
+		}
 		cp := make([]any, len(val))
 		for i, item := range val {
 			cp[i] = deepCopyValue(item)
@@ -222,9 +228,36 @@ func deepCopyValue(v any) any {
 	default:
 		rv := reflect.ValueOf(v)
 		switch rv.Kind() {
+		case reflect.Ptr:
+			if rv.IsNil() {
+				return v
+			}
+			elemCopy := deepCopyValue(rv.Elem().Interface())
+			outPtr := reflect.New(rv.Type().Elem())
+			if elemCopy != nil {
+				if cv := reflect.ValueOf(elemCopy); cv.Type().AssignableTo(rv.Type().Elem()) {
+					outPtr.Elem().Set(cv)
+				} else {
+					outPtr.Elem().Set(rv.Elem())
+				}
+			}
+			return outPtr.Interface()
+		case reflect.Array:
+			out := reflect.New(rv.Type()).Elem()
+			for i := 0; i < rv.Len(); i++ {
+				copied := deepCopyValue(rv.Index(i).Interface())
+				if copied == nil {
+					out.Index(i).Set(reflect.Zero(rv.Type().Elem()))
+				} else if cv := reflect.ValueOf(copied); cv.Type().AssignableTo(rv.Type().Elem()) {
+					out.Index(i).Set(cv)
+				} else {
+					out.Index(i).Set(rv.Index(i))
+				}
+			}
+			return out.Interface()
 		case reflect.Map:
 			if rv.IsNil() {
-				return nil
+				return v
 			}
 			out := reflect.MakeMapWithSize(rv.Type(), rv.Len())
 			iter := rv.MapRange()
@@ -241,7 +274,7 @@ func deepCopyValue(v any) any {
 			return out.Interface()
 		case reflect.Slice:
 			if rv.IsNil() {
-				return nil
+				return v
 			}
 			out := reflect.MakeSlice(rv.Type(), rv.Len(), rv.Len())
 			for i := 0; i < rv.Len(); i++ {
@@ -252,6 +285,22 @@ func deepCopyValue(v any) any {
 					out.Index(i).Set(cv)
 				} else {
 					out.Index(i).Set(rv.Index(i))
+				}
+			}
+			return out.Interface()
+		case reflect.Struct:
+			out := reflect.New(rv.Type()).Elem()
+			out.Set(rv)
+			for i := 0; i < rv.NumField(); i++ {
+				f := out.Field(i)
+				if !f.CanSet() {
+					continue
+				}
+				copied := deepCopyValue(rv.Field(i).Interface())
+				if copied != nil {
+					if cv := reflect.ValueOf(copied); cv.Type().AssignableTo(f.Type()) {
+						f.Set(cv)
+					}
 				}
 			}
 			return out.Interface()

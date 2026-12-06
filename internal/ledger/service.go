@@ -185,8 +185,8 @@ func (s *Service) TransitionWithAttestation(
 // ValidateSkillReferences 强制校验 Skill DAG 仅可引用语义别名 (@Alias)，严禁硬编码底层哈希。
 func ValidateSkillReferences(skill v1.SkillSpec) error {
 	for _, n := range skill.Nodes {
-		if strings.Contains(n.ToolRef, "sha256:") || !strings.Contains(n.ToolRef, "@") {
-			return fmt.Errorf("skill node %q violates alias-only rule: %q must reference @Alias", n.ID, n.ToolRef)
+		if err := model.ValidateAliasRef(n.ToolRef); err != nil {
+			return fmt.Errorf("skill node %q violates alias-only rule: %w", n.ID, err)
 		}
 	}
 	return nil

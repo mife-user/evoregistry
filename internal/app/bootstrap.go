@@ -6,8 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/evoregistry/evoregistry/internal/alias"
@@ -29,7 +31,10 @@ import (
 	"github.com/evoregistry/evoregistry/web/console"
 )
 
-const Version = "0.1.0-mvp (arch-v4.0)"
+const (
+	Version                    = "0.1.0-mvp (arch-v4.0)"
+	defaultSkillMaxConcurrency = 16
+)
 
 // Application 聚合四平面六组件，支撑 --dev 单进程 All-in-One 模式与全链路端到端验证。
 type Application struct {
@@ -52,8 +57,9 @@ type Application struct {
 	Provider       *darwin.DeterministicRepairProvider
 	ActiveProvider darwin.LLMProvider
 	Darwin         *darwin.Worker
-	Policy      *policy.Engine
-	MCP         *mcp.Server
+	Policy         *policy.Engine
+	MCP            *mcp.Server
+	mirrorWG       *sync.WaitGroup
 }
 
 type proxyEgressHook struct {
@@ -178,6 +184,7 @@ func NewAllInOne(cfg config.Config) (*Application, error) {
 		},
 	})
 	mcpSrv := mcp.NewServer(st, rt, prodExec, tel)
+	mirrorWG := &sync.WaitGroup{}
 	skillEngine := runtime.NewSkillOrchestrator(runtime.AliasCallFunc(func(callCtx context.Context, aliasURI string, args map[string]any) runtime.ExecutionResult {
 		dec, err := rt.Resolve(aliasURI)
 		if err != nil {
@@ -198,11 +205,28 @@ func NewAllInOne(cfg config.Config) (*Application, error) {
 			}
 		}
 		res := prodExec.Execute(callCtx, rec.Artifact, args)
-		if tel != nil {
-			tel.RecordExecution(callCtx, dec.AliasURI, rec.Artifact.Name, rec.Artifact.ContentHash, dec.IsCandidate, args, res)
+		// 编排级取消（如兄弟节点 fail_fast 或调用方撤回）不得污染目标健康工具的 SLA 统计或触发伪自愈
+		isOrchCancel := callCtx.Err() != nil && res.ErrorType == "ContextCanceled"
+		if tel != nil && !isOrchCancel {
+			telCtx := context.WithoutCancel(callCtx)
+			tel.RecordExecution(telCtx, dec.AliasURI, rec.Artifact.Name, rec.Artifact.ContentHash, dec.IsCandidate, args, res)
+		}
+		if dec.MirrorHash != "" && rec.Artifact.SideEffectLevel == v1.SideEffectReadOnly && callCtx.Err() == nil {
+			if mirrorRec, ok := st.GetArtifact(dec.MirrorHash); ok {
+				mirrorWG.Add(1)
+				go func(art v1.ToolArtifact) {
+					defer mirrorWG.Done()
+					mCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+					defer cancel()
+					mRes := prodExec.Execute(mCtx, art, args)
+					if tel != nil {
+						tel.RecordExecution(mCtx, dec.AliasURI, art.Name, art.ContentHash, true, args, mRes)
+					}
+				}(mirrorRec.Artifact)
+			}
 		}
 		return res
-	}), 0)
+	}), defaultSkillMaxConcurrency)
 
 	// 挂载事件闭环订阅关系
 	gw.RegisterSubscriptions(bus)
@@ -234,6 +258,7 @@ func NewAllInOne(cfg config.Config) (*Application, error) {
 		Darwin:         dw,
 		Policy:         pol,
 		MCP:            mcpSrv,
+		mirrorWG:       mirrorWG,
 	}
 
 	if err := app.seedDefaultDemoTool(); err != nil {
@@ -245,7 +270,7 @@ func NewAllInOne(cfg config.Config) (*Application, error) {
 	return app, nil
 }
 
-// Close 优雅释放后台监听资源（Outbox 补偿协程与透明出向代理）。
+// Close 优雅释放后台监听资源（Outbox 补偿协程、透明出向代理与在途影子镜像任务）。
 func (a *Application) Close(ctx context.Context) error {
 	var errs []error
 	if a.OutboxRelay != nil {
@@ -256,6 +281,22 @@ func (a *Application) Close(ctx context.Context) error {
 	if a.EgressProxy != nil {
 		if err := a.EgressProxy.Close(ctx); err != nil {
 			errs = append(errs, err)
+		}
+	}
+	if a.mirrorWG != nil {
+		waitDone := make(chan struct{})
+		go func() {
+			a.mirrorWG.Wait()
+			close(waitDone)
+		}()
+		if ctx == nil {
+			<-waitDone
+		} else {
+			select {
+			case <-waitDone:
+			case <-ctx.Done():
+				errs = append(errs, ctx.Err())
+			}
 		}
 	}
 	return errors.Join(errs...)
@@ -414,21 +455,15 @@ func (a *Application) Handler() http.Handler {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 			return
 		}
-		if strings.TrimSpace(sk.Name) == "" {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "skill name is required"})
+		if strings.TrimSpace(sk.Name) == "" || strings.TrimSpace(sk.Name) != sk.Name || strings.ContainsAny(sk.Name, "/\\?#") {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid skill name (cannot be empty or contain /, \\, ?, #)"})
 			return
 		}
 		if _, err := runtime.ValidateSkillDAG(sk); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 			return
 		}
-		canon, err := hash.CanonicalJSON(map[string]any{
-			"name":           sk.Name,
-			"description":    sk.Description,
-			"timeout_ms":     sk.TimeoutMS,
-			"nodes":          sk.Nodes,
-			"output_mapping": sk.OutputMapping,
-		})
+		canon, err := hash.CanonicalJSON(normalizeSkillHashMaterial(sk))
 		if err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 			return
@@ -459,15 +494,28 @@ func (a *Application) Handler() http.Handler {
 		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 		var input map[string]any
 		if r.Body != nil {
-			if err := json.NewDecoder(r.Body).Decode(&input); err != nil && err.Error() != "EOF" {
+			dec := json.NewDecoder(r.Body)
+			if err := dec.Decode(&input); err != nil && !errors.Is(err, io.EOF) {
 				writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 				return
+			} else if err == nil {
+				var trailing any
+				if err2 := dec.Decode(&trailing); !errors.Is(err2, io.EOF) {
+					writeJSON(w, http.StatusBadRequest, map[string]any{"error": "unexpected trailing JSON payload"})
+					return
+				}
 			}
 		}
 		res := a.SkillEngine.Execute(r.Context(), sk, input)
 		status := http.StatusOK
 		if !res.Success {
-			status = http.StatusBadGateway
+			if strings.Contains(res.Error, "InputMappingError") {
+				status = http.StatusBadRequest
+			} else if strings.Contains(res.Error, "deadline exceeded") {
+				status = http.StatusGatewayTimeout
+			} else {
+				status = http.StatusBadGateway
+			}
 		}
 		writeJSON(w, status, res)
 	})
@@ -664,6 +712,46 @@ func (a *Application) authorizeAdmin(w http.ResponseWriter, r *http.Request) boo
 		return false
 	}
 	return true
+}
+
+func normalizeSkillHashMaterial(sk v1.SkillSpec) map[string]any {
+	normNodes := make([]map[string]any, len(sk.Nodes))
+	for i, n := range sk.Nodes {
+		item := map[string]any{
+			"id":       n.ID,
+			"tool_ref": n.ToolRef,
+		}
+		if len(n.DependsOn) > 0 {
+			item["depends_on"] = n.DependsOn
+		}
+		if n.TimeoutMS > 0 {
+			item["timeout_ms"] = n.TimeoutMS
+		}
+		if len(n.InputMapping) > 0 {
+			item["input_mapping"] = n.InputMapping
+		}
+		if n.OnFailure != "" {
+			item["on_failure"] = n.OnFailure
+		}
+		if len(n.FallbackOutput) > 0 {
+			item["fallback_output"] = n.FallbackOutput
+		}
+		normNodes[i] = item
+	}
+	mat := map[string]any{
+		"name":  sk.Name,
+		"nodes": normNodes,
+	}
+	if sk.Description != "" {
+		mat["description"] = sk.Description
+	}
+	if sk.TimeoutMS > 0 {
+		mat["timeout_ms"] = sk.TimeoutMS
+	}
+	if len(sk.OutputMapping) > 0 {
+		mat["output_mapping"] = sk.OutputMapping
+	}
+	return mat
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

@@ -346,3 +346,173 @@ func TestSkillOrchestratorFailurePoliciesAndTimeouts(t *testing.T) {
 	}
 	_ = filepath.Clean(".")
 }
+
+func TestSkillOrchestratorGlobalTimeoutBlocksFallbackAndSkip(t *testing.T) {
+	var leafCalled atomic.Bool
+	orch := NewSkillOrchestrator(AliasCallFunc(func(ctx context.Context, aliasURI string, _ map[string]any) ExecutionResult {
+		if aliasURI == "tool:leaf@stable" {
+			leafCalled.Store(true)
+			return ExecutionResult{Success: true, Output: map[string]any{"ok": true}}
+		}
+		<-ctx.Done()
+		return ExecutionResult{Success: false, ErrorType: "TimeoutError", ErrorMessage: ctx.Err().Error()}
+	}), 0)
+
+	sk := v1.SkillSpec{
+		Name:      "skill:global_timeout_fallback",
+		TimeoutMS: 30,
+		Nodes: []v1.SkillNode{
+			{
+				ID:             "root",
+				ToolRef:        "tool:slow@stable",
+				OnFailure:      v1.SkillFailureFallbackValue,
+				FallbackOutput: map[string]any{"ok": true},
+			},
+			{
+				ID:        "leaf",
+				ToolRef:   "tool:leaf@stable",
+				DependsOn: []string{"root"},
+			},
+		},
+	}
+	res := orch.Execute(context.Background(), sk, nil)
+	if res.Success {
+		t.Fatalf("expected global timeout to fail Skill even with fallback_value, got %+v", res)
+	}
+	if leafCalled.Load() {
+		t.Fatal("expected downstream leaf NOT to execute after global skill timeout")
+	}
+}
+
+func TestSkillOrchestratorLargeDAGConcurrencyLimitPanicAndSkipConvergence(t *testing.T) {
+	// 1. 60 节点扇出压测 + 严格验证峰值并发度 <= maxConcurrency(5)
+	var active, peak atomic.Int32
+	orch := NewSkillOrchestrator(AliasCallFunc(func(_ context.Context, _ string, _ map[string]any) ExecutionResult {
+		cur := active.Add(1)
+		for {
+			p := peak.Load()
+			if cur <= p || peak.CompareAndSwap(p, cur) {
+				break
+			}
+		}
+		time.Sleep(3 * time.Millisecond)
+		active.Add(-1)
+		return ExecutionResult{Success: true, Output: map[string]any{"v": 1}}
+	}), 5)
+
+	nodes := make([]v1.SkillNode, 0, 60)
+	for i := 0; i < 60; i++ {
+		nodes = append(nodes, v1.SkillNode{
+			ID:      "n" + string(rune('a'+i/26)) + string(rune('a'+i%26)),
+			ToolRef: "tool:worker@stable",
+		})
+	}
+	res := orch.Execute(context.Background(), v1.SkillSpec{Name: "skill:fanout60", Nodes: nodes}, nil)
+	if !res.Success || len(res.NodeResults) != 60 {
+		t.Fatalf("expected 60-node fanout success, got success=%v err=%s count=%d", res.Success, res.Error, len(res.NodeResults))
+	}
+	if peak.Load() > 5 {
+		t.Fatalf("expected peak concurrency <= 5, got %d", peak.Load())
+	}
+
+	// 2. AliasCaller panic 恢复（不得死锁 Execute）
+	panicOrch := NewSkillOrchestrator(AliasCallFunc(func(_ context.Context, _ string, _ map[string]any) ExecutionResult {
+		panic("boom inside caller")
+	}), 0)
+	resPanic := panicOrch.Execute(context.Background(), v1.SkillSpec{
+		Name:  "skill:panic",
+		Nodes: []v1.SkillNode{{ID: "p", ToolRef: "tool:p@stable"}},
+	}, nil)
+	if resPanic.Success || resPanic.NodeResults["p"].ErrorType != "PanicError" {
+		t.Fatalf("expected PanicError recovered cleanly, got %+v", resPanic)
+	}
+
+	// 3. 多跳 Skip 收敛：A(skip) -> B -> C 与 D(ok) -> C
+	var cCalled atomic.Bool
+	skipOrch := NewSkillOrchestrator(AliasCallFunc(func(_ context.Context, aliasURI string, _ map[string]any) ExecutionResult {
+		switch aliasURI {
+		case "tool:a@stable":
+			return ExecutionResult{Success: false, ErrorType: "Err", ErrorMessage: "a failed"}
+		case "tool:c@stable":
+			cCalled.Store(true)
+			return ExecutionResult{Success: true, Output: map[string]any{"c": 1}}
+		default:
+			return ExecutionResult{Success: true, Output: map[string]any{"ok": true}}
+		}
+	}), 0)
+	resSkip := skipOrch.Execute(context.Background(), v1.SkillSpec{
+		Name: "skill:skip_diamond",
+		Nodes: []v1.SkillNode{
+			{ID: "A", ToolRef: "tool:a@stable", OnFailure: v1.SkillFailureSkip},
+			{ID: "B", ToolRef: "tool:b@stable", DependsOn: []string{"A"}},
+			{ID: "D", ToolRef: "tool:d@stable"},
+			{ID: "C", ToolRef: "tool:c@stable", DependsOn: []string{"B", "D"}},
+			{ID: "E", ToolRef: "tool:e@stable"},
+		},
+	}, nil)
+	if !resSkip.Success || cCalled.Load() {
+		t.Fatalf("expected multi-hop skip convergence without running C, got success=%v cCalled=%v res=%+v", resSkip.Success, cCalled.Load(), resSkip)
+	}
+	if resSkip.NodeResults["B"].Status != SkillNodeSkipped || resSkip.NodeResults["C"].Status != SkillNodeSkipped || resSkip.NodeResults["D"].Status != SkillNodeSucceeded {
+		t.Fatalf("unexpected skip statuses: %+v", resSkip.NodeResults)
+	}
+	if _, hasE := resSkip.Output["E"]; !hasE {
+		t.Fatalf("expected independent leaf E in output, got %+v", resSkip.Output)
+	}
+
+	// 4. ValidateSkillDAG 补充校验：环、SHA256 大小写、畸形别名、非祖先引用、负超时
+	badSpecs := []v1.SkillSpec{
+		{Name: "empty", Nodes: nil},
+		{Name: "empty-id", Nodes: []v1.SkillNode{{ID: " ", ToolRef: "tool:a@stable"}}},
+		{Name: "neg-timeout", TimeoutMS: -1, Nodes: []v1.SkillNode{{ID: "a", ToolRef: "tool:a@stable"}}},
+		{Name: "upper-sha", Nodes: []v1.SkillNode{{ID: "a", ToolRef: "SHA256:deadbeef@stable"}}},
+		{Name: "malformed-alias", Nodes: []v1.SkillNode{{ID: "a", ToolRef: "@stable"}}},
+		{
+			Name: "cycle",
+			Nodes: []v1.SkillNode{
+				{ID: "a", ToolRef: "tool:a@stable", DependsOn: []string{"b"}},
+				{ID: "b", ToolRef: "tool:b@stable", DependsOn: []string{"a"}},
+			},
+		},
+		{
+			Name: "non-ancestor-ref",
+			Nodes: []v1.SkillNode{
+				{ID: "a", ToolRef: "tool:a@stable"},
+				{ID: "b", ToolRef: "tool:b@stable", InputMapping: map[string]string{"x": "$.nodes.a.output.v"}},
+			},
+		},
+		{
+			Name: "bad-output-jsonpath",
+			Nodes: []v1.SkillNode{
+				{ID: "a", ToolRef: "tool:a@stable"},
+			},
+			OutputMapping: map[string]string{"x": "$['unclosed]"},
+		},
+	}
+	for _, sp := range badSpecs {
+		if _, err := ValidateSkillDAG(sp); err == nil {
+			t.Errorf("expected ValidateSkillDAG to reject %s", sp.Name)
+		}
+	}
+
+	// 5. JSONPath 与深拷贝数组/指针/结构体隔离补充验证
+	type sampleStruct struct {
+		Items []int
+	}
+	origStruct := &sampleStruct{Items: []int{1, 2, 3}}
+	if rootVal, err := EvalJSONPath(map[string]any{"s": origStruct}, "$"); err != nil {
+		t.Fatal(err)
+	} else {
+		copiedPtr := rootVal.(map[string]any)["s"].(*sampleStruct)
+		copiedPtr.Items[0] = 999
+		if origStruct.Items[0] != 1 {
+			t.Fatalf("expected struct/ptr deep copy isolation, original mutated to %v", origStruct.Items[0])
+		}
+	}
+	for _, badExpr := range []string{"$[", "$['abc]", "$[abc]", "$.input[0]", "$.items[-99]"} {
+		if _, err := EvalJSONPath(map[string]any{"input": map[string]any{"a": 1}, "items": []any{1}}, badExpr); err == nil {
+			t.Errorf("expected EvalJSONPath error for %q", badExpr)
+		}
+	}
+}
+

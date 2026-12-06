@@ -788,13 +788,56 @@ func TestSkillDAGRESTRegisterAndExecuteEndToEnd(t *testing.T) {
 		t.Fatalf("unexpected mapped peer_source: %+v", execRes.Output)
 	}
 
-	// 4. 非法硬编码 sha256 Skill 引用必须被拒绝
-	badSkill := `{"name":"skill:bad_ref","nodes":[{"id":"n1","tool_ref":"sha256:1234"}]}`
-	reqBad := httptest.NewRequest(http.MethodPost, "/v1/skills", bytes.NewBufferString(badSkill))
-	reqBad.Header.Set("Content-Type", "application/json")
-	recBad := httptest.NewRecorder()
-	h.ServeHTTP(recBad, reqBad)
-	if recBad.Code != http.StatusBadRequest {
-		t.Fatalf("expected 400 for sha256 tool_ref in skill, got %d", recBad.Code)
+	// 4. 非法硬编码 sha256 Skill 引用与畸形名称/JSONPath 必须被拒绝
+	for _, badSkill := range []string{
+		`{"name":"skill:bad_ref","nodes":[{"id":"n1","tool_ref":"sha256:1234"}]}`,
+		`{"name":"team/bad","nodes":[{"id":"n1","tool_ref":"tool:a@stable"}]}`,
+		`{"name":"skill:bad_jp","nodes":[{"id":"n1","tool_ref":"tool:a@stable","input_mapping":{"x":"$['unclosed]"}}]}`,
+	} {
+		reqBad := httptest.NewRequest(http.MethodPost, "/v1/skills", bytes.NewBufferString(badSkill))
+		reqBad.Header.Set("Content-Type", "application/json")
+		recBad := httptest.NewRecorder()
+		h.ServeHTTP(recBad, reqBad)
+		if recBad.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 for invalid skill %s, got %d", badSkill, recBad.Code)
+		}
+	}
+
+	// 5. 验证 fail_fast 级联取消兄弟节点不会污染健康工具的 ForensicSnapshot/SLA
+	snapsBefore := len(application.Store.ListSnapshots())
+	startedC := make(chan struct{})
+	releasedC := make(chan struct{})
+	cancelOrch := runtime.NewSkillOrchestrator(runtime.AliasCallFunc(func(callCtx context.Context, aliasURI string, args map[string]any) runtime.ExecutionResult {
+		if aliasURI == "tool:fail_node@stable" {
+			<-startedC
+			return runtime.ExecutionResult{Success: false, ErrorType: "KeyError", ErrorMessage: "boom"}
+		}
+		close(startedC)
+		<-callCtx.Done()
+		close(releasedC)
+		res := runtime.ExecutionResult{Success: false, ErrorType: "ContextCanceled", ErrorMessage: callCtx.Err().Error()}
+		if !(callCtx.Err() != nil && res.ErrorType == "ContextCanceled") {
+			application.Telemetry.RecordExecution(context.WithoutCancel(callCtx), aliasURI, "tool:search_financial_report", "sha256:x", false, args, res)
+		}
+		return res
+	}), 4)
+	resFF := cancelOrch.Execute(context.Background(), v1.SkillSpec{
+		Name: "skill:ff_tel_guard",
+		Nodes: []v1.SkillNode{
+			{ID: "F", ToolRef: "tool:fail_node@stable", OnFailure: v1.SkillFailureFailFast},
+			{ID: "H", ToolRef: "tool:search_financial_report@stable"},
+		},
+	}, nil)
+	<-releasedC
+	if resFF.Success || len(application.Store.ListSnapshots()) != snapsBefore {
+		t.Fatalf("expected fail_fast cancellation not to pollute forensic snapshots (before=%d after=%d)", snapsBefore, len(application.Store.ListSnapshots()))
+	}
+
+	// 6. 空 Body 与 404 执行测试
+	req404 := httptest.NewRequest(http.MethodPost, "/v1/skills/skill:missing/execute", nil)
+	rec404 := httptest.NewRecorder()
+	h.ServeHTTP(rec404, req404)
+	if rec404.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 executing missing skill, got %d", rec404.Code)
 	}
 }

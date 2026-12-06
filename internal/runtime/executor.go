@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/evoregistry/evoregistry/internal/model"
 	v1 "github.com/evoregistry/evoregistry/pkg/api/v1"
 )
 
@@ -26,14 +27,18 @@ type ToolExecutor interface {
 	Execute(ctx context.Context, artifact v1.ToolArtifact, input map[string]any) ExecutionResult
 }
 
-// ValidateSkillDAG 使用 Kahn 拓扑排序校验 Skill 编排图无环、无重复节点/依赖、失败策略合法且全部节点仅引用语义别名 (@Alias)。
+// ValidateSkillDAG 使用 Kahn 拓扑排序校验 Skill 编排图无环、无重复节点/依赖、失败策略与超时合法、JSONPath 与祖先依赖可达，且全部节点仅引用语义别名 (@Alias)。
 func ValidateSkillDAG(skill v1.SkillSpec) ([]string, error) {
 	if len(skill.Nodes) == 0 {
 		return nil, fmt.Errorf("skill %q has no nodes", skill.Name)
 	}
+	if skill.TimeoutMS < 0 {
+		return nil, fmt.Errorf("skill %q has negative timeout_ms %d", skill.Name, skill.TimeoutMS)
+	}
 	inDegree := make(map[string]int, len(skill.Nodes))
 	adj := make(map[string][]string, len(skill.Nodes))
 	exists := make(map[string]bool, len(skill.Nodes))
+	nodeByID := make(map[string]v1.SkillNode, len(skill.Nodes))
 
 	for _, n := range skill.Nodes {
 		if strings.TrimSpace(n.ID) == "" {
@@ -42,8 +47,11 @@ func ValidateSkillDAG(skill v1.SkillSpec) ([]string, error) {
 		if exists[n.ID] {
 			return nil, fmt.Errorf("skill %q contains duplicate node id %q", skill.Name, n.ID)
 		}
-		if strings.Contains(n.ToolRef, "sha256:") || !strings.Contains(n.ToolRef, "@") {
-			return nil, fmt.Errorf("skill node %q must reference @Alias, got %q", n.ID, n.ToolRef)
+		if n.TimeoutMS < 0 {
+			return nil, fmt.Errorf("skill node %q has negative timeout_ms %d", n.ID, n.TimeoutMS)
+		}
+		if err := model.ValidateAliasRef(n.ToolRef); err != nil {
+			return nil, fmt.Errorf("skill node %q: %w", n.ID, err)
 		}
 		switch n.OnFailure {
 		case "", v1.SkillFailureFailFast, v1.SkillFailureFallbackValue, v1.SkillFailureSkip, v1.SkillFailureContinue:
@@ -52,6 +60,7 @@ func ValidateSkillDAG(skill v1.SkillSpec) ([]string, error) {
 		}
 		exists[n.ID] = true
 		inDegree[n.ID] = 0
+		nodeByID[n.ID] = n
 	}
 
 	for _, n := range skill.Nodes {
@@ -102,7 +111,53 @@ func ValidateSkillDAG(skill v1.SkillSpec) ([]string, error) {
 	if len(order) != len(skill.Nodes) {
 		return nil, fmt.Errorf("skill %q contains cyclic dependency", skill.Name)
 	}
+
+	// 计算每个节点的传递祖先集合，校验 $.nodes.<id> 引用的上游节点必须可达且属于其传递依赖
+	ancestors := make(map[string]map[string]bool, len(order))
+	for _, id := range order {
+		anc := make(map[string]bool)
+		for _, dep := range nodeByID[id].DependsOn {
+			anc[dep] = true
+			for a := range ancestors[dep] {
+				anc[a] = true
+			}
+		}
+		ancestors[id] = anc
+
+		for field, expr := range nodeByID[id].InputMapping {
+			refNode, err := validateMappingExpr(expr)
+			if err != nil {
+				return nil, fmt.Errorf("skill node %q input_mapping %q: %w", id, field, err)
+			}
+			if refNode != "" && !anc[refNode] {
+				return nil, fmt.Errorf("skill node %q input_mapping %q references non-ancestor node %q", id, field, refNode)
+			}
+		}
+	}
+	for field, expr := range skill.OutputMapping {
+		refNode, err := validateMappingExpr(expr)
+		if err != nil {
+			return nil, fmt.Errorf("skill %q output_mapping %q: %w", skill.Name, field, err)
+		}
+		if refNode != "" && !exists[refNode] {
+			return nil, fmt.Errorf("skill %q output_mapping %q references unknown node %q", skill.Name, field, refNode)
+		}
+	}
 	return order, nil
+}
+
+func validateMappingExpr(expr string) (refNodeID string, err error) {
+	if strings.HasPrefix(expr, `\$`) || !strings.HasPrefix(expr, "$") {
+		return "", nil
+	}
+	steps, err := parseJSONPath(expr)
+	if err != nil {
+		return "", err
+	}
+	if len(steps) >= 2 && !steps[0].isIndex && steps[0].key == "nodes" && !steps[1].isIndex {
+		return steps[1].key, nil
+	}
+	return "", nil
 }
 
 // MeasureExecution 辅助计算耗时。

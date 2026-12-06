@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"time"
@@ -147,11 +148,56 @@ func (o *SkillOrchestrator) Execute(ctx context.Context, skill v1.SkillSpec, inp
 		scopeSnap := snapshotScope()
 		go func() {
 			nodeStart := time.Now()
+			defer func() {
+				if rec := recover(); rec != nil {
+					doneCh <- nodeOutcome{
+						id: node.ID,
+						result: SkillNodeResult{
+							NodeID:       node.ID,
+							ToolRef:      node.ToolRef,
+							Status:       SkillNodeFailed,
+							ErrorType:    "PanicError",
+							ErrorMessage: fmt.Sprintf("node panic: %v", rec),
+							DurationMS:   MeasureExecution(nodeStart),
+						},
+					}
+				}
+			}()
+
+			if dagCtx.Err() != nil {
+				doneCh <- nodeOutcome{
+					id: node.ID,
+					result: SkillNodeResult{
+						NodeID:       node.ID,
+						ToolRef:      node.ToolRef,
+						Status:       SkillNodeCanceled,
+						ErrorType:    "ContextCanceled",
+						ErrorMessage: dagCtx.Err().Error(),
+						DurationMS:   MeasureExecution(nodeStart),
+					},
+				}
+				return
+			}
+
 			if sem != nil {
 				select {
 				case sem <- struct{}{}:
 					defer func() { <-sem }()
 				case <-dagCtx.Done():
+					doneCh <- nodeOutcome{
+						id: node.ID,
+						result: SkillNodeResult{
+							NodeID:       node.ID,
+							ToolRef:      node.ToolRef,
+							Status:       SkillNodeCanceled,
+							ErrorType:    "ContextCanceled",
+							ErrorMessage: dagCtx.Err().Error(),
+							DurationMS:   MeasureExecution(nodeStart),
+						},
+					}
+					return
+				}
+				if dagCtx.Err() != nil {
 					doneCh <- nodeOutcome{
 						id: node.ID,
 						result: SkillNodeResult{
@@ -195,6 +241,7 @@ func (o *SkillOrchestrator) Execute(ctx context.Context, skill v1.SkillSpec, inp
 				nodeCtx, cancelNode = context.WithTimeout(dagCtx, time.Duration(node.TimeoutMS)*time.Millisecond)
 			}
 			execRes := o.caller.CallAlias(nodeCtx, node.ToolRef, nodeInput)
+			nodeErr := nodeCtx.Err()
 			if cancelNode != nil {
 				cancelNode()
 			}
@@ -214,7 +261,7 @@ func (o *SkillOrchestrator) Execute(ctx context.Context, skill v1.SkillSpec, inp
 			}
 
 			status := SkillNodeFailed
-			if dagCtx.Err() != nil && nodeCtx.Err() != nil && execRes.ErrorType == "ContextCanceled" {
+			if dagCtx.Err() != nil && nodeErr != nil && (execRes.ErrorType == "ContextCanceled" || errors.Is(dagCtx.Err(), context.Canceled)) {
 				status = SkillNodeCanceled
 			}
 			doneCh <- nodeOutcome{
@@ -263,13 +310,22 @@ func (o *SkillOrchestrator) Execute(ctx context.Context, skill v1.SkillSpec, inp
 		node := nodesByID[ev.id]
 		res := ev.result
 
+		// 若全局 skillCtx（整体超时或外部取消）已终止，绝不允许被节点局部策略掩盖并继续拉起下游
+		if !aborted && skillCtx.Err() != nil {
+			aborted = true
+			if fatalErr == "" {
+				fatalErr = skillCtx.Err().Error()
+			}
+			cancelDAG()
+		}
+
 		if res.Status == SkillNodeSucceeded {
 			out.NodeResults[ev.id] = res
 			completedScope[ev.id] = map[string]any{
 				"status": string(res.Status),
 				"output": deepCopyMap(res.Output),
 			}
-			if !aborted {
+			if !aborted && dagCtx.Err() == nil {
 				for _, childID := range children[ev.id] {
 					if finished[childID] || started[childID] {
 						continue
@@ -290,6 +346,9 @@ func (o *SkillOrchestrator) Execute(ctx context.Context, skill v1.SkillSpec, inp
 		}
 
 		if aborted {
+			if res.Status == SkillNodeFailed && dagCtx.Err() != nil {
+				res.Status = SkillNodeCanceled
+			}
 			out.NodeResults[ev.id] = res
 			continue
 		}
@@ -344,7 +403,7 @@ func (o *SkillOrchestrator) Execute(ctx context.Context, skill v1.SkillSpec, inp
 		}
 	}
 
-	// 为因 fail_fast 取消而尚未启动的节点补充 canceled 终态记录
+	// 为因 fail_fast 或全局超时取消而尚未启动的节点补充 canceled 终态记录
 	for _, id := range order {
 		if !finished[id] {
 			n := nodesByID[id]
@@ -362,9 +421,13 @@ func (o *SkillOrchestrator) Execute(ctx context.Context, skill v1.SkillSpec, inp
 		}
 	}
 
-	if aborted {
+	if aborted || skillCtx.Err() != nil {
 		out.Success = false
-		out.Error = fatalErr
+		if fatalErr != "" {
+			out.Error = fatalErr
+		} else if skillCtx.Err() != nil {
+			out.Error = skillCtx.Err().Error()
+		}
 		out.DurationMS = MeasureExecution(start)
 		return out
 	}

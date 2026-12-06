@@ -153,7 +153,7 @@ func (s *MemoryWALStore) replayWAL() error {
 		case "skill":
 			var sk v1.SkillSpec
 			if json.Unmarshal(e.Data, &sk) == nil && sk.Name != "" {
-				s.skills[sk.Name] = sk
+				s.skills[sk.Name] = cloneSkillSpec(sk)
 			}
 		case "outbox":
 			var ob OutboxRecord
@@ -173,9 +173,17 @@ func (s *MemoryWALStore) replayWAL() error {
 	if info, statErr := f.Stat(); statErr == nil && info.Size() > 0 {
 		var last [1]byte
 		if _, readErr := f.ReadAt(last[:], info.Size()-1); readErr == nil && last[0] != '\n' {
-			if wf, openErr := os.OpenFile(s.walPath, os.O_APPEND|os.O_WRONLY, 0o644); openErr == nil {
-				_, _ = wf.Write([]byte{'\n'})
-				_ = wf.Close()
+			wf, openErr := os.OpenFile(s.walPath, os.O_APPEND|os.O_WRONLY, 0o644)
+			if openErr != nil {
+				return fmt.Errorf("repair wal trailing newline open: %w", openErr)
+			}
+			_, writeErr := wf.Write([]byte{'\n'})
+			closeErr := wf.Close()
+			if writeErr != nil {
+				return fmt.Errorf("repair wal trailing newline write: %w", writeErr)
+			}
+			if closeErr != nil {
+				return fmt.Errorf("repair wal trailing newline close: %w", closeErr)
 			}
 		}
 	}
@@ -400,10 +408,11 @@ func (s *MemoryWALStore) ListEvolutionRuns() []v1.EvolutionRun {
 func (s *MemoryWALStore) PutSkill(skill v1.SkillSpec) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if err := s.appendWAL("skill", skill); err != nil {
+	cp := cloneSkillSpec(skill)
+	if err := s.appendWAL("skill", cp); err != nil {
 		return err
 	}
-	s.skills[skill.Name] = skill
+	s.skills[cp.Name] = cp
 	return nil
 }
 
@@ -411,7 +420,10 @@ func (s *MemoryWALStore) GetSkill(name string) (v1.SkillSpec, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	sk, ok := s.skills[name]
-	return sk, ok
+	if !ok {
+		return v1.SkillSpec{}, false
+	}
+	return cloneSkillSpec(sk), true
 }
 
 func (s *MemoryWALStore) ListSkills() []v1.SkillSpec {
@@ -419,12 +431,59 @@ func (s *MemoryWALStore) ListSkills() []v1.SkillSpec {
 	defer s.mu.RUnlock()
 	out := make([]v1.SkillSpec, 0, len(s.skills))
 	for _, sk := range s.skills {
-		out = append(out, sk)
+		out = append(out, cloneSkillSpec(sk))
 	}
 	sort.Slice(out, func(i, j int) bool {
 		return out[i].Name < out[j].Name
 	})
 	return out
+}
+
+func cloneSkillSpec(sk v1.SkillSpec) v1.SkillSpec {
+	cp := sk
+	if sk.OutputMapping != nil {
+		cp.OutputMapping = make(map[string]string, len(sk.OutputMapping))
+		for k, v := range sk.OutputMapping {
+			cp.OutputMapping[k] = v
+		}
+	}
+	if sk.Nodes != nil {
+		cp.Nodes = make([]v1.SkillNode, len(sk.Nodes))
+		for i, n := range sk.Nodes {
+			nc := n
+			if n.DependsOn != nil {
+				nc.DependsOn = append([]string(nil), n.DependsOn...)
+			}
+			if n.InputMapping != nil {
+				nc.InputMapping = make(map[string]string, len(n.InputMapping))
+				for k, v := range n.InputMapping {
+					nc.InputMapping[k] = v
+				}
+			}
+			if n.FallbackOutput != nil {
+				nc.FallbackOutput = cloneAnyMap(n.FallbackOutput)
+			}
+			cp.Nodes[i] = nc
+		}
+	}
+	return cp
+}
+
+func cloneAnyMap(m map[string]any) map[string]any {
+	cp := make(map[string]any, len(m))
+	for k, v := range m {
+		switch tv := v.(type) {
+		case map[string]any:
+			cp[k] = cloneAnyMap(tv)
+		case []any:
+			sl := make([]any, len(tv))
+			copy(sl, tv)
+			cp[k] = sl
+		default:
+			cp[k] = tv
+		}
+	}
+	return cp
 }
 
 func (s *MemoryWALStore) ListOutbox() []OutboxRecord {

@@ -24,7 +24,7 @@
 
 - [x] **Phase 0 (`v0.0.1-skeleton`)**：PRD 深度评估、v4.0 四平面架构重构、Go 单二进制骨架、全量单测与端到端自愈/3 次熔断闭环验证 —— **`✅ 已完成 (100%)`**
 - [x] **Phase 1 (`v0.1.0-mvp`)**：MVP 生产硬化（跨平台 Python/Node 受限子进程执行器、HTTP/HTTPS CONNECT 透明 Egress 代理、OpenAI/Anthropic HTTP LLMProvider、隔离态 Python AST 审计、WAL/Outbox 重放与 SLO 压测） —— **`✅ 已完成 (100%)`**
-- [-] **Phase 2 (`v0.2.0`)**：Transactional Outbox 后台补偿与死信队列（`P2-02` ✅）、Tier 1 Docker/Podman `ContainerDriver`（`P2-04` ✅）、Skill DAG 并发编排与 JSONPath 引擎（`P2-05` ✅）、MCP Streamable HTTP / SSE 长连接推送（`P2-06` ✅）；`P2-01`（纯 Go 关系存储 & YAML 解析）与 `P2-03`（纯 Go JSON Schema 2020-12 校验器）全自研推进中 —— **`🚧 进行中 (4/6, 67%)`**
+- [x] **Phase 2 (`v0.2.0`)**：100% 纯 Go MIT 零依赖实现 6+1 关系型 DDL/`SQLStore`/崩溃安全 `EmbeddedStore` 与 YAML 1.2 解析器（`P2-01` ✅）、Transactional Outbox 后台补偿与死信队列（`P2-02` ✅）、纯 Go 严格 JSON Schema Draft 2020-12 校验器及三平面集成（`P2-03` ✅）、Tier 1 Docker/Podman `ContainerDriver`（`P2-04` ✅）、Skill DAG 并发编排与 JSONPath 引擎（`P2-05` ✅）、MCP Streamable HTTP / SSE 长连接推送（`P2-06` ✅） —— **`✅ 已完成 (100%, 6/6)`**
 - [ ] **Phase 3 ~ 4 (`v0.3.0 ~ v1.0.0`)**：NATS 分布式云原生拆分布署、Firecracker MicroVM 与企业级 GA —— **`⏳ 待启动`**
 
 ---
@@ -69,7 +69,8 @@ Evoregistry/
 │   ├── policy/            # BYO 企业 Webhook 策略路由引擎
 │   ├── runtime/           # 生产数据面执行器与 Skill DAG 校验
 │   ├── sandbox/           # 阅后即焚真实崩溃回放沙盒
-│   ├── store/             # Store 接口与 Memory+WAL 持久化实现
+│   ├── schema/            # 纯 Go MIT JSON Schema Draft 2020-12 编译与校验器
+│   ├── store/             # Store 接口与 Memory+WAL / EmbeddedStore / SQLStore 持久化实现
 │   └── telemetry/         # PII/凭证脱敏引擎与滑动窗口健康治理
 ├── web/console/           # 零外链单文件内嵌可视化控制台
 ├── configs/               # dev / prod / BYO registry-policy 配置模板
@@ -81,7 +82,7 @@ Evoregistry/
 
 ## 快速构建、测试与本地运行（零外部网络依赖）
 
-> 当前 `v0.1.0-mvp` 版本 100% 基于 Go 标准库构建，无需下载任何第三方依赖包即可离线完成编译、全量竞态测试与本地体验。
+> 当前 `v0.2.0` 版本 100% 基于 Go 标准库构建（零任何第三方依赖，完全符合 MIT 开源协议），无需联网下载依赖即可离线完成编译、全量竞态测试与本地运行。
 
 ```powershell
 # 1. 静态检查

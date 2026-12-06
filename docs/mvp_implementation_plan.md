@@ -183,16 +183,16 @@ CREATE INDEX idx_outbox_pending ON outbox_events(status, created_at);
 
 ---
 
-## 5. 依赖引入与安全合规策略
+## 5. 依赖引入与 MIT 开源合规策略
 
-1. **当前骨架基线（Zero-Network Baseline）**：
-   - `go.mod` 保持零第三方依赖，仅依赖 Go 标准库，确保离线安全编译、全量单测与本地 `--dev` 演示开箱即用。
-2. **后续生产迭代按需引入的推荐开源依赖清单（须获团队/用户显式授权后方可拉取）**：
-   - 嵌入式单机数据库：`modernc.org/sqlite`（纯 Go 无 CGO SQLite 驱动）；
-   - 生产分布式数据库：`github.com/jackc/pgx/v5`（PostgreSQL 高性能驱动）；
-   - 生产分布式事件总线：`github.com/nats-io/nats.go`（NATS JetStream）；
-   - 严格 JSON Schema Draft 2020-12 校验：`github.com/santhosh-tekuri/jsonschema/v6`；
-   - YAML 配置与策略文件解析：`gopkg.in/yaml.v3`。
+1. **纯 Go 标准库零依赖基线（Zero-Dependency MIT Baseline）**：
+   - 本项目以 **MIT License** 开源，严格执行**“任何第三方直接及传递依赖必须为纯 MIT 协议，否则一律自研实现”**原则。
+   - `go.mod` 保持零第三方外部依赖，仅依赖 Go 标准库，确保离线安全编译、全量单测与本地 `--dev` / 生产模式开箱即用。
+2. **第三方库协议审计与纯 Go MIT 自研替代决策**：
+   - `modernc.org/sqlite`（主包 BSD-3-Clause）→ **不引入**，自研标准 `database/sql` 6+1 表方言适配器 + 带 CRC32 与压缩快照的 `EmbeddedStore`；
+   - `gopkg.in/yaml.v3`（MIT + Apache-2.0 混合协议）→ **不引入**，自研纯 Go 零依赖 YAML 1.2 子集解析器；
+   - `github.com/santhosh-tekuri/jsonschema/v6`（Apache-2.0）→ **不引入**，自研纯 Go 严格 JSON Schema Draft 2020-12 校验器；
+   - `github.com/nats-io/nats.go`（Apache-2.0）与含 BSD-3-Clause 传递依赖（`golang.org/x/*`）的驱动 → **不引入**，后续优先自研纯 MIT 轻量客户端或基于标准库传输实现。
 
 ---
 

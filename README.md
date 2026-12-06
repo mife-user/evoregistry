@@ -1,6 +1,10 @@
 # EvoRegistry（智体工具舱）v4.0
 
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](file:///D:/vscode/AI/Evoregistry/LICENSE)
+
 **EvoRegistry** 是面向多智能体（Multi-Agent）生产环境的工具资产治理、零信任执行与有界自愈演进基础设施（智能体时代的 `npm + Git + CI/CD`）。
+
+> **开源协议与依赖合规红线**：本项目基于 **[MIT License](file:///D:/vscode/AI/Evoregistry/LICENSE)** 开源。所有直接及传递依赖必须严格为**纯 MIT 协议**，否则一律采用纯 Go 标准库自研实现（当前 `go.mod` 保持 100% 零第三方依赖）。
 
 ---
 
@@ -20,7 +24,7 @@
 
 - [x] **Phase 0 (`v0.0.1-skeleton`)**：PRD 深度评估、v4.0 四平面架构重构、Go 单二进制骨架、全量单测与端到端自愈/3 次熔断闭环验证 —— **`✅ 已完成 (100%)`**
 - [x] **Phase 1 (`v0.1.0-mvp`)**：MVP 生产硬化（跨平台 Python/Node 受限子进程执行器、HTTP/HTTPS CONNECT 透明 Egress 代理、OpenAI/Anthropic HTTP LLMProvider、隔离态 Python AST 审计、WAL/Outbox 重放与 SLO 压测） —— **`✅ 已完成 (100%)`**
-- [-] **Phase 2 (`v0.2.0`)**：Transactional Outbox 后台补偿与死信队列（`P2-02` ✅）、Tier 1 Docker/Podman `ContainerDriver`（`P2-04` ✅）、Skill DAG 并发编排与 JSONPath 引擎（`P2-05` ✅）、MCP Streamable HTTP / SSE 长连接推送（`P2-06` ✅）；`P2-01`（SQLite/YAML）与 `P2-03`（JSON Schema v6）待联网依赖授权 —— **`🚧 进行中 (4/6, 67%)`**
+- [-] **Phase 2 (`v0.2.0`)**：Transactional Outbox 后台补偿与死信队列（`P2-02` ✅）、Tier 1 Docker/Podman `ContainerDriver`（`P2-04` ✅）、Skill DAG 并发编排与 JSONPath 引擎（`P2-05` ✅）、MCP Streamable HTTP / SSE 长连接推送（`P2-06` ✅）；`P2-01`（纯 Go 关系存储 & YAML 解析）与 `P2-03`（纯 Go JSON Schema 2020-12 校验器）全自研推进中 —— **`🚧 进行中 (4/6, 67%)`**
 - [ ] **Phase 3 ~ 4 (`v0.3.0 ~ v1.0.0`)**：NATS 分布式云原生拆分布署、Firecracker MicroVM 与企业级 GA —— **`⏳ 待启动`**
 
 ---
@@ -100,3 +104,9 @@ go build -o bin/evoregistry.exe ./cmd/evoregistry
 - 可视化控制台：`http://127.0.0.1:8080/`
 - 健康检查：`GET http://127.0.0.1:8080/v1/health`
 - MCP HTTP 端点：`POST http://127.0.0.1:8080/mcp`
+
+---
+
+## 开源协议
+
+本项目采用 **[MIT License](file:///D:/vscode/AI/Evoregistry/LICENSE)** 开源，并严格执行纯 MIT 依赖合规策略（非纯 MIT 第三方库一律自研替代）。

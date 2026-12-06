@@ -93,9 +93,9 @@ flowchart LR
 
 ### Phase 2：持久化存储、容器隔离与完整 Skill DAG 编排 (`v0.2.0`) — `🚧 进行中 (4/6)`
 
-- [!] **P2-01** `⛔ 待授权`：引入无 CGO SQLite 驱动（`modernc.org/sqlite`）与 YAML 解析库（`gopkg.in/yaml.v3`），落地 [mvp_implementation_plan.md](file:///D:/vscode/AI/Evoregistry/docs/mvp_implementation_plan.md) 第 3 章的 6 张关系表 DDL（须获用户联网下载依赖授权）
+- [ ] **P2-01** `⏳ 待启动`：纯 Go MIT 自研实现 6+1 关系表事务存储（`database/sql` 方言适配器 + 带 CRC32 与原子压缩快照的 `EmbeddedStore`）及零依赖 YAML 1.2 子集解析器，替代 BSD-3-Clause `modernc.org/sqlite` 与混合协议 `gopkg.in/yaml.v3`
 - [x] **P2-02** `✅ 已完成 (2026-12-06)`：实现 `Transactional Outbox` 后台轮询补偿协程与死信队列重试机制，确保进程异常崩溃重启后状态机零卡死 → [outbox_relay.go](file:///D:/vscode/AI/Evoregistry/internal/ledger/outbox_relay.go)、[memory_wal.go](file:///D:/vscode/AI/Evoregistry/internal/store/memory_wal.go)
-- [!] **P2-03** `⛔ 待授权`：引入严格 JSON Schema Draft 2020-12 校验器（`jsonschema/v6`），升级沙盒输出断言与入参预检精度
+- [ ] **P2-03** `⏳ 待启动`：纯 Go MIT 自研严格 JSON Schema Draft 2020-12 校验器，升级沙盒输出断言、注册预检与 MCP/Skill 入参校验精度，替代 Apache-2.0 `jsonschema/v6`
 - [x] **P2-04** `✅ 已完成 (2026-12-06)`：实现 Tier 1 `ContainerDriver`（基于 Docker / Rootless Podman 只读根文件系统、禁用特权与自定义隔离网桥对接 Egress Proxy） → [container_runner.go](file:///D:/vscode/AI/Evoregistry/internal/runtime/container_runner.go)、[container_driver.go](file:///D:/vscode/AI/Evoregistry/internal/sandbox/container_driver.go)
 - [x] **P2-05** `✅ 已完成 (2026-12-06)`：实现 `Skill` 多节点 DAG 并发编排执行引擎（支持 JSONPath 节点间数据映射、分支失败降级策略与超时传播） → [skill_dag.go](file:///D:/vscode/AI/Evoregistry/internal/runtime/skill_dag.go)、[jsonpath.go](file:///D:/vscode/AI/Evoregistry/internal/runtime/jsonpath.go)
 - [x] **P2-06** `✅ 已完成 (2026-12-06)`：扩展 MCP Server 支持 SSE / Streamable HTTP 长连接与 `notifications/tools/list_changed` 路由变更主动推送 → [sse.go](file:///D:/vscode/AI/Evoregistry/internal/mcp/sse.go)、[server.go](file:///D:/vscode/AI/Evoregistry/internal/mcp/server.go)、[router.go](file:///D:/vscode/AI/Evoregistry/internal/alias/router.go)
@@ -104,7 +104,7 @@ flowchart LR
 
 ### Phase 3：分布式云原生拆分与高阶自治治理 (`v0.3.0`) — `⏳ 待启动 (0/5)`
 
-- [!] **P3-01** `⛔ 待授权`：引入 PostgreSQL (`pgx/v5`) 与 NATS JetStream (`nats.go`) 适配器，支持多副本高可用控制面与可靠事件流
+- [ ] **P3-01** `⏳ 待启动`：提供纯 Go MIT 兼容的 PostgreSQL 线协议与分布式事件总线（NATS/HTTP Webhook）适配器，支持多副本高可用控制面与可靠事件流（仅允许纯 MIT 含传递依赖，或自研实现）
 - [ ] **P3-02** `⏳ 待启动`：打通 `core` / `runtime` / `gateway` / `sandbox` / `telemetry` / `worker` 六个微服务子命令的完整远程 RPC/HTTP 通信与 [docker-compose.yml](file:///D:/vscode/AI/Evoregistry/deployments/docker-compose.yml) 生产级联调
 - [ ] **P3-03** `⏳ 待启动`：将 Darwin 演化互斥锁升级为分布式锁（PostgreSQL Advisory Lock / Redis Redlock），补充全局 Token 预算配额与熔断告警限流
 - [ ] **P3-04** `⏳ 待启动`：完善 `idempotent_write` / `non_idempotent` 写操作工具的持久化 VCR 录制回放库与人工审批解封工作流

@@ -3,7 +3,9 @@ package config
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
+	"sort"
 	"strings"
 	"time"
 
@@ -38,16 +40,33 @@ func LoadConfigFile(path string) (Config, error) {
 		if b, ok := asBool(srv["enable_console"]); ok {
 			cfg.EnableConsole = b
 		}
+		if tok, ok := asString(srv["admin_token"]); ok && tok != "" {
+			cfg.AdminToken = tok
+		}
+	}
+	if authMap, ok := asMap(root["auth"]); ok && cfg.AdminToken == "" {
+		if tok, ok := asString(authMap["admin_token"]); ok && tok != "" {
+			cfg.AdminToken = tok
+		}
 	}
 	if st, ok := asMap(root["storage"]); ok {
 		if drv, ok := asString(st["driver"]); ok && drv != "" {
 			cfg.StorageDriver = drv
+		}
+		if dsn, ok := asString(st["dsn"]); ok {
+			cfg.StorageDSN = dsn
 		}
 		if wp, ok := asString(st["wal_path"]); ok {
 			cfg.WALPath = wp
 		}
 		if dd, ok := asString(st["data_dir"]); ok {
 			cfg.DataDir = dd
+		}
+		if ops, ok := asInt(st["auto_compact_ops"]); ok && ops > 0 {
+			cfg.EmbeddedAutoCompactOps = ops
+		}
+		if df, ok := asBool(st["disable_fsync"]); ok {
+			cfg.EmbeddedDisableFsync = df
 		}
 		if pollMS, ok := asInt(st["outbox_poll_interval_ms"]); ok && pollMS > 0 {
 			cfg.Outbox.PollInterval = time.Duration(pollMS) * time.Millisecond
@@ -66,7 +85,11 @@ func LoadConfigFile(path string) (Config, error) {
 		if ms, ok := asInt(tel["min_samples"]); ok && ms > 0 {
 			cfg.Telemetry.MinSamples = ms
 		}
-		if rate, ok := asFloat(tel["sla_success_rate"]); ok && rate > 0 {
+		if rawRate, exists := tel["sla_success_rate"]; exists {
+			rate, ok := asFloat(rawRate)
+			if !ok || rate <= 0 || rate > 1 {
+				return Config{}, fmt.Errorf("config %q invalid telemetry.sla_success_rate %v (expected 0 < rate <= 1)", path, rawRate)
+			}
 			cfg.Telemetry.SLASuccessRate = rate
 		}
 		if pc, ok := asInt(tel["probation_window_calls"]); ok && pc > 0 {
@@ -86,6 +109,15 @@ func LoadConfigFile(path string) (Config, error) {
 			case "mock":
 				cfg.ExecutorMode = "mock"
 			}
+		}
+		if eng, ok := asString(sb["container_engine"]); ok && eng != "" {
+			cfg.ContainerEngine = eng
+		}
+		if netName, ok := asString(sb["container_network"]); ok {
+			cfg.ContainerNetwork = netName
+		}
+		if proxyHost, ok := asString(sb["container_proxy_host"]); ok {
+			cfg.ContainerProxyHost = proxyHost
 		}
 	}
 	if dw, ok := asMap(root["darwin"]); ok {
@@ -121,8 +153,15 @@ func LoadPolicyFile(path string) ([]policy.Rule, error) {
 	if !ok {
 		return nil, fmt.Errorf("policy %q missing pipelines mapping", path)
 	}
+	keys := make([]string, 0, len(pipelines))
+	for nsPattern := range pipelines {
+		keys = append(keys, nsPattern)
+	}
+	sort.Strings(keys)
+
 	var rules []policy.Rule
-	for nsPattern, rawList := range pipelines {
+	for _, nsPattern := range keys {
+		rawList := pipelines[nsPattern]
 		items, ok := rawList.([]any)
 		if !ok {
 			return nil, fmt.Errorf("policy pipeline %q must be a sequence", nsPattern)
@@ -225,6 +264,9 @@ func asInt(v any) (int, bool) {
 	case int64:
 		return int(tv), true
 	case float64:
+		if math.Trunc(tv) != tv || math.IsNaN(tv) || math.IsInf(tv, 0) {
+			return 0, false
+		}
 		return int(tv), true
 	default:
 		return 0, false

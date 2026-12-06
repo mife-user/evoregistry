@@ -439,53 +439,6 @@ func (s *MemoryWALStore) ListSkills() []v1.SkillSpec {
 	return out
 }
 
-func cloneSkillSpec(sk v1.SkillSpec) v1.SkillSpec {
-	cp := sk
-	if sk.OutputMapping != nil {
-		cp.OutputMapping = make(map[string]string, len(sk.OutputMapping))
-		for k, v := range sk.OutputMapping {
-			cp.OutputMapping[k] = v
-		}
-	}
-	if sk.Nodes != nil {
-		cp.Nodes = make([]v1.SkillNode, len(sk.Nodes))
-		for i, n := range sk.Nodes {
-			nc := n
-			if n.DependsOn != nil {
-				nc.DependsOn = append([]string(nil), n.DependsOn...)
-			}
-			if n.InputMapping != nil {
-				nc.InputMapping = make(map[string]string, len(n.InputMapping))
-				for k, v := range n.InputMapping {
-					nc.InputMapping[k] = v
-				}
-			}
-			if n.FallbackOutput != nil {
-				nc.FallbackOutput = cloneAnyMap(n.FallbackOutput)
-			}
-			cp.Nodes[i] = nc
-		}
-	}
-	return cp
-}
-
-func cloneAnyMap(m map[string]any) map[string]any {
-	cp := make(map[string]any, len(m))
-	for k, v := range m {
-		switch tv := v.(type) {
-		case map[string]any:
-			cp[k] = cloneAnyMap(tv)
-		case []any:
-			sl := make([]any, len(tv))
-			copy(sl, tv)
-			cp[k] = sl
-		default:
-			cp[k] = tv
-		}
-	}
-	return cp
-}
-
 func (s *MemoryWALStore) ListOutbox() []OutboxRecord {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -547,6 +500,11 @@ func (s *MemoryWALStore) TryClaimOutbox(eventID string, ttl time.Duration) bool 
 	now := time.Now().UTC()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	for id, u := range s.outboxLeases {
+		if !u.After(now) {
+			delete(s.outboxLeases, id)
+		}
+	}
 	if until, ok := s.outboxLeases[eventID]; ok && until.After(now) {
 		return false
 	}
@@ -641,15 +599,3 @@ func (s *MemoryWALStore) RequeueDeadLetter(eventID string) (OutboxRecord, error)
 	return cloneOutboxRecord(rec), nil
 }
 
-func cloneOutboxRecord(rec OutboxRecord) OutboxRecord {
-	cp := rec
-	if rec.NextAttemptAt != nil {
-		t := *rec.NextAttemptAt
-		cp.NextAttemptAt = &t
-	}
-	if rec.DispatchedAt != nil {
-		t := *rec.DispatchedAt
-		cp.DispatchedAt = &t
-	}
-	return cp
-}

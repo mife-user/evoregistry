@@ -2,8 +2,8 @@ package config
 
 import (
 	"fmt"
+	"math"
 	"os"
-	"regexp"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -15,8 +15,6 @@ type yamlLine struct {
 	text   string
 }
 
-var envPlaceholderPattern = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}`)
-
 // ParseYAML 解析纯 Go 零外部依赖的 YAML 1.2 子集，支持映射、块/行内序列、行内映射、单双引号转义、块标量 (| / >) 与注释剥离。
 func ParseYAML(input string) (any, error) {
 	input = strings.TrimPrefix(input, "\xef\xbb\xbf")
@@ -26,11 +24,6 @@ func ParseYAML(input string) (any, error) {
 	lines := make([]yamlLine, 0, len(rawLines))
 	for idx, raw := range rawLines {
 		lineNo := idx + 1
-		if strings.HasPrefix(strings.TrimSpace(raw), "---") || strings.TrimSpace(raw) == "..." {
-			if strings.TrimSpace(raw) == "---" || strings.TrimSpace(raw) == "..." {
-				continue
-			}
-		}
 		indent := 0
 		for indent < len(raw) {
 			if raw[indent] == ' ' {
@@ -44,6 +37,9 @@ func ParseYAML(input string) (any, error) {
 		trimmed := stripYAMLComment(raw[indent:])
 		trimmed = strings.TrimRight(trimmed, " \t")
 		if trimmed == "" {
+			continue
+		}
+		if indent == 0 && (trimmed == "---" || trimmed == "...") {
 			continue
 		}
 		lines = append(lines, yamlLine{
@@ -93,22 +89,80 @@ func ExpandEnvVars(v any) any {
 	}
 }
 
-// ExpandEnvString 展开单个字符串中的 ${VAR} 与 ${VAR:-default} 占位符。
+// ExpandEnvString 展开单个字符串中的 ${VAR} 与 ${VAR:-default} 占位符，并支持 $${VAR} 字面量转义。
 func ExpandEnvString(s string) string {
-	return envPlaceholderPattern.ReplaceAllStringFunc(s, func(match string) string {
-		groups := envPlaceholderPattern.FindStringSubmatch(match)
-		if len(groups) < 2 {
-			return match
+	if !strings.Contains(s, "${") {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); {
+		if i+2 < len(s) && s[i] == '$' && s[i+1] == '$' && s[i+2] == '{' {
+			b.WriteString("${")
+			i += 3
+			continue
 		}
-		val, ok := os.LookupEnv(groups[1])
-		if ok && val != "" {
-			return val
+		if i+1 < len(s) && s[i] == '$' && s[i+1] == '{' {
+			end := findEnvCloseBrace(s, i+2)
+			if end > i+2 {
+				expr := s[i+2 : end]
+				name := expr
+				defVal := ""
+				hasDef := false
+				if idx := strings.Index(expr, ":-"); idx >= 0 {
+					name = expr[:idx]
+					defVal = expr[idx+2:]
+					hasDef = true
+				}
+				if isValidEnvIdent(name) {
+					if val, ok := os.LookupEnv(name); ok && val != "" {
+						b.WriteString(val)
+					} else if hasDef {
+						b.WriteString(defVal)
+					}
+					i = end + 1
+					continue
+				}
+			}
 		}
-		if len(groups) >= 3 && strings.Contains(match, ":-") {
-			return groups[2]
+		b.WriteByte(s[i])
+		i++
+	}
+	return b.String()
+}
+
+func isValidEnvIdent(name string) bool {
+	if len(name) == 0 {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		isLetter := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_'
+		isDigit := c >= '0' && c <= '9'
+		if i == 0 && !isLetter {
+			return false
 		}
-		return ""
-	})
+		if !isLetter && !isDigit {
+			return false
+		}
+	}
+	return true
+}
+
+func findEnvCloseBrace(s string, start int) int {
+	depth := 1
+	for i := start; i < len(s); i++ {
+		switch s[i] {
+		case '{':
+			depth++
+		case '}':
+			depth--
+			if depth == 0 {
+				return i
+			}
+		}
+	}
+	return -1
 }
 
 type yamlParser struct {
@@ -174,7 +228,7 @@ func (p *yamlParser) parseSequence(seqIndent int) ([]any, error) {
 			m := make(map[string]any)
 			p.pos++
 			if valPart == "" {
-				if p.pos < len(p.lines) && p.lines[p.pos].indent > itemIndent {
+				if p.pos < len(p.lines) && (p.lines[p.pos].indent > itemIndent || (p.lines[p.pos].indent == itemIndent && isSeqLine(p.lines[p.pos].text))) {
 					nested, err := p.parseNode(p.lines[p.pos].indent)
 					if err != nil {
 						return nil, err
@@ -310,12 +364,18 @@ func (p *yamlParser) parseBlockScalar(headerLineNum, parentIndent int, header st
 	}
 	blockIndent := p.lines[p.pos].indent
 
-	// 按 rawLines 收集属于块标量的连续行（保留空行）
+	// 按 rawLines 收集属于块标量的连续行（保留空行并忽略首行内容之前的纯注释行）
 	var rawBlockLines []string
 	startRawIdx := headerLineNum // 1-based lineNum 即下一行 0-based index
 	lastNonEmptyRawIdx := startRawIdx - 1
 	for idx := startRawIdx; idx < len(p.rawLines); idx++ {
 		raw := p.rawLines[idx]
+		if idx < nextNonEmptyIdx {
+			if strings.TrimSpace(raw) == "" {
+				rawBlockLines = append(rawBlockLines, "")
+			}
+			continue
+		}
 		if strings.TrimSpace(raw) == "" {
 			rawBlockLines = append(rawBlockLines, "")
 			continue
@@ -330,7 +390,6 @@ func (p *yamlParser) parseBlockScalar(headerLineNum, parentIndent int, header st
 		rawBlockLines = append(rawBlockLines, raw[blockIndent:])
 		lastNonEmptyRawIdx = idx
 	}
-	_ = nextNonEmptyIdx
 
 	// 推进 p.pos 跳过已被块标量消费的行
 	for p.pos < len(p.lines) && p.lines[p.pos].num-1 <= lastNonEmptyRawIdx {
@@ -437,6 +496,10 @@ func stripYAMLComment(s string) string {
 }
 
 func splitMappingKeyValue(s string) (key, valPart string, ok bool) {
+	return splitMappingKeyValueMode(s, false)
+}
+
+func splitMappingKeyValueMode(s string, allowTightColon bool) (key, valPart string, ok bool) {
 	if s == "" {
 		return "", "", false
 	}
@@ -485,7 +548,7 @@ func splitMappingKeyValue(s string) (key, valPart string, ok bool) {
 		if after == "" {
 			return decodedKey, "", true
 		}
-		if after[0] != ' ' {
+		if !allowTightColon && after[0] != ' ' {
 			return "", "", false
 		}
 		return decodedKey, strings.TrimSpace(after), true
@@ -497,7 +560,7 @@ func splitMappingKeyValue(s string) (key, valPart string, ok bool) {
 	}
 	for i := 0; i < len(s); i++ {
 		if s[i] == ':' {
-			if i == len(s)-1 || s[i+1] == ' ' {
+			if allowTightColon || i == len(s)-1 || s[i+1] == ' ' {
 				k := strings.TrimSpace(s[:i])
 				if k == "" {
 					return "", "", false
@@ -534,7 +597,7 @@ func parseYAMLScalarOrFlow(raw string, lineNo int) (any, error) {
 	if iv, err := strconv.ParseInt(s, 10, 64); err == nil {
 		return iv, nil
 	}
-	if fv, err := strconv.ParseFloat(s, 64); err == nil {
+	if fv, err := strconv.ParseFloat(s, 64); err == nil && !math.IsNaN(fv) && !math.IsInf(fv, 0) {
 		return fv, nil
 	}
 	return s, nil
@@ -550,7 +613,20 @@ func parseQuotedString(s string, lineNo int) (string, error) {
 			return "", fmt.Errorf("yaml line %d: unterminated single-quoted string", lineNo)
 		}
 		inner := s[1 : len(s)-1]
-		return strings.ReplaceAll(inner, "''", "'"), nil
+		var b strings.Builder
+		b.Grow(len(inner))
+		for i := 0; i < len(inner); i++ {
+			if inner[i] == '\'' {
+				if i+1 < len(inner) && inner[i+1] == '\'' {
+					b.WriteByte('\'')
+					i++
+					continue
+				}
+				return "", fmt.Errorf("yaml line %d: unescaped single quote in string", lineNo)
+			}
+			b.WriteByte(inner[i])
+		}
+		return b.String(), nil
 	}
 	if s[len(s)-1] != '"' {
 		return "", fmt.Errorf("yaml line %d: unterminated double-quoted string", lineNo)
@@ -559,6 +635,9 @@ func parseQuotedString(s string, lineNo int) (string, error) {
 	var b strings.Builder
 	b.Grow(len(inner))
 	for i := 0; i < len(inner); i++ {
+		if inner[i] == '"' {
+			return "", fmt.Errorf("yaml line %d: unescaped double quote in string", lineNo)
+		}
 		if inner[i] != '\\' {
 			b.WriteByte(inner[i])
 			continue
@@ -638,7 +717,7 @@ func parseFlowMap(s string, lineNo int) (map[string]any, error) {
 	}
 	out := make(map[string]any, len(parts))
 	for _, p := range parts {
-		k, vPart, ok := splitMappingKeyValue(p)
+		k, vPart, ok := splitMappingKeyValueMode(p, true)
 		if !ok {
 			return nil, fmt.Errorf("yaml line %d: invalid flow map entry %q", lineNo, p)
 		}

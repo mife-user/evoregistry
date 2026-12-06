@@ -104,7 +104,11 @@ func NewAllInOne(cfg config.Config) (*Application, error) {
 		if dataDir == "" {
 			dataDir = "./data/embedded"
 		}
-		st, err = store.NewEmbeddedStore(store.EmbeddedConfig{DataDir: dataDir})
+		st, err = store.NewEmbeddedStore(store.EmbeddedConfig{
+			DataDir:        dataDir,
+			AutoCompactOps: cfg.EmbeddedAutoCompactOps,
+			DisableFsync:   cfg.EmbeddedDisableFsync,
+		})
 	default:
 		return nil, fmt.Errorf("unsupported storage_driver %q (expected memory_wal or embedded)", cfg.StorageDriver)
 	}
@@ -357,6 +361,11 @@ func (a *Application) Close(ctx context.Context) error {
 			case <-ctx.Done():
 				errs = append(errs, ctx.Err())
 			}
+		}
+	}
+	if closer, ok := a.Store.(io.Closer); ok {
+		if err := closer.Close(); err != nil {
+			errs = append(errs, err)
 		}
 	}
 	return errors.Join(errs...)

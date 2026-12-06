@@ -38,6 +38,14 @@ func NewSQLStore(db *sql.DB, dialect SQLDialect) *SQLStore {
 	}
 }
 
+// Close 关闭底层数据库连接池（实现 io.Closer）。
+func (s *SQLStore) Close() error {
+	if s.db != nil {
+		return s.db.Close()
+	}
+	return nil
+}
+
 // InitSchema 幂等初始化 6+1 关系表与索引。
 func (s *SQLStore) InitSchema(ctx context.Context) error {
 	if s.db == nil {
@@ -61,34 +69,50 @@ func (s *SQLStore) rebind(query string) string {
 	var b strings.Builder
 	b.Grow(len(query) + 16)
 	idx := 1
+	inSingle := false
 	for i := 0; i < len(query); i++ {
-		if query[i] == '?' {
+		ch := query[i]
+		if inSingle {
+			b.WriteByte(ch)
+			if ch == '\'' {
+				if i+1 < len(query) && query[i+1] == '\'' {
+					i++
+					b.WriteByte('\'')
+				} else {
+					inSingle = false
+				}
+			}
+			continue
+		}
+		if ch == '\'' {
+			inSingle = true
+			b.WriteByte(ch)
+			continue
+		}
+		if ch == '?' {
 			b.WriteByte('$')
 			b.WriteString(strconv.Itoa(idx))
 			idx++
 		} else {
-			b.WriteByte(query[i])
+			b.WriteByte(ch)
 		}
 	}
 	return b.String()
 }
 
 func (s *SQLStore) PutArtifact(rec ArtifactRecord, outbox *cloudevents.Event) error {
+	if strings.TrimSpace(rec.Artifact.ContentHash) == "" {
+		return errors.New("artifact content_hash is required")
+	}
+	if outbox != nil && strings.TrimSpace(outbox.ID) == "" {
+		return errors.New("outbox event id is required")
+	}
 	ctx := context.Background()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-
-	var existing string
-	err = tx.QueryRowContext(ctx, s.rebind(`SELECT content_hash FROM artifacts WHERE content_hash = ?`), rec.Artifact.ContentHash).Scan(&existing)
-	if err == nil {
-		return fmt.Errorf("artifact %s already exists (immutable ledger)", rec.Artifact.ContentHash)
-	}
-	if !errors.Is(err, sql.ErrNoRows) {
-		return err
-	}
 
 	now := time.Now().UTC()
 	artBytes, err := json.Marshal(rec.Artifact)
@@ -100,10 +124,11 @@ func (s *SQLStore) PutArtifact(rec ArtifactRecord, outbox *cloudevents.Event) er
 		createdAt = now
 	}
 
-	_, err = tx.ExecContext(ctx, s.rebind(`INSERT INTO artifacts (
+	res, err := tx.ExecContext(ctx, s.rebind(`INSERT INTO artifacts (
 		content_hash, tool_name, parent_hash, actor_role, created_by, side_effect_level,
 		state, schema_fingerprint, artifact_json, created_at, updated_at
-	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`),
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	ON CONFLICT(content_hash) DO NOTHING`),
 		rec.Artifact.ContentHash,
 		rec.Artifact.Name,
 		rec.Artifact.ParentHash,
@@ -118,6 +143,10 @@ func (s *SQLStore) PutArtifact(rec ArtifactRecord, outbox *cloudevents.Event) er
 	)
 	if err != nil {
 		return err
+	}
+	affected, err := res.RowsAffected()
+	if err == nil && affected == 0 {
+		return fmt.Errorf("artifact %s already exists (immutable ledger)", rec.Artifact.ContentHash)
 	}
 
 	if outbox != nil {
@@ -189,6 +218,9 @@ func (s *SQLStore) ListArtifacts() []ArtifactRecord {
 			UpdatedAt: updatedAt.UTC(),
 		})
 	}
+	if rows.Err() != nil {
+		return nil
+	}
 	sort.Slice(out, func(i, j int) bool {
 		return out[i].Artifact.CreatedAt.After(out[j].Artifact.CreatedAt)
 	})
@@ -196,6 +228,27 @@ func (s *SQLStore) ListArtifacts() []ArtifactRecord {
 }
 
 func (s *SQLStore) UpdateArtifactState(contentHash string, to model.ArtifactState, att *v1.Attestation, outbox *cloudevents.Event) (ArtifactRecord, error) {
+	if outbox != nil && strings.TrimSpace(outbox.ID) == "" {
+		return ArtifactRecord{}, errors.New("outbox event id is required")
+	}
+	now := time.Now().UTC()
+	var attCopy *v1.Attestation
+	if att != nil {
+		c := cloneAttestation(*att)
+		if strings.TrimSpace(c.ID) == "" {
+			return ArtifactRecord{}, errors.New("attestation id is required")
+		}
+		if strings.TrimSpace(c.ContentHash) == "" {
+			c.ContentHash = contentHash
+		} else if c.ContentHash != contentHash {
+			return ArtifactRecord{}, fmt.Errorf("attestation foreign key mismatch: %s != %s", c.ContentHash, contentHash)
+		}
+		if c.IssuedAt.IsZero() {
+			c.IssuedAt = now
+		}
+		attCopy = &c
+	}
+
 	ctx := context.Background()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -214,7 +267,7 @@ func (s *SQLStore) UpdateArtifactState(contentHash string, to model.ArtifactStat
 	}
 
 	curState := model.ArtifactState(stateStr)
-	if curState == to && (att != nil || outbox != nil) {
+	if curState == to && (attCopy != nil || outbox != nil) {
 		return ArtifactRecord{}, fmt.Errorf("%w: artifact %s already in state %s", ErrArtifactTransitionConflict, contentHash, to)
 	}
 	if err := model.ValidateArtifactTransition(curState, to); err != nil {
@@ -226,25 +279,20 @@ func (s *SQLStore) UpdateArtifactState(contentHash string, to model.ArtifactStat
 		return ArtifactRecord{}, err
 	}
 
-	now := time.Now().UTC()
 	if _, err := tx.ExecContext(ctx, s.rebind(`UPDATE artifacts SET state = ?, updated_at = ? WHERE content_hash = ?`),
 		string(to), now, contentHash); err != nil {
 		return ArtifactRecord{}, err
 	}
 
-	if att != nil {
-		detailsBytes, err := json.Marshal(att.Details)
+	if attCopy != nil {
+		detailsBytes, err := json.Marshal(attCopy.Details)
 		if err != nil {
 			return ArtifactRecord{}, err
-		}
-		issuedAt := att.IssuedAt
-		if issuedAt.IsZero() {
-			issuedAt = now
 		}
 		if _, err := tx.ExecContext(ctx, s.rebind(`INSERT INTO attestations (
 			id, content_hash, stage, verdict, summary, details_json, issued_by, issued_at
 		) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`),
-			att.ID, att.ContentHash, att.Stage, att.Verdict, att.Summary, string(detailsBytes), att.IssuedBy, issuedAt.UTC(),
+			attCopy.ID, attCopy.ContentHash, attCopy.Stage, attCopy.Verdict, attCopy.Summary, string(detailsBytes), attCopy.IssuedBy, attCopy.IssuedAt.UTC(),
 		); err != nil {
 			return ArtifactRecord{}, err
 		}
@@ -276,21 +324,27 @@ func (s *SQLStore) ListAttestations(contentHash string) []v1.Attestation {
 	var out []v1.Attestation
 	for rows.Next() {
 		var a v1.Attestation
-		var detailsJSON string
+		var detailsJSON sql.NullString
 		var issuedAt time.Time
 		if rows.Scan(&a.ID, &a.ContentHash, &a.Stage, &a.Verdict, &a.Summary, &detailsJSON, &a.IssuedBy, &issuedAt) != nil {
 			continue
 		}
-		if detailsJSON != "" && detailsJSON != "null" {
-			_ = json.Unmarshal([]byte(detailsJSON), &a.Details)
+		if detailsJSON.Valid && detailsJSON.String != "" && detailsJSON.String != "null" {
+			_ = json.Unmarshal([]byte(detailsJSON.String), &a.Details)
 		}
 		a.IssuedAt = issuedAt.UTC()
 		out = append(out, a)
+	}
+	if rows.Err() != nil {
+		return nil
 	}
 	return out
 }
 
 func (s *SQLStore) PutRoute(route v1.AliasRoute) error {
+	if strings.TrimSpace(route.AliasURI) == "" {
+		return errors.New("route alias_uri is required")
+	}
 	now := time.Now().UTC()
 	_, err := s.db.Exec(s.rebind(`INSERT INTO alias_routes (
 		alias_uri, tool_name, primary_hash, candidate_hash, fallback_hash, mode, canary_weight, side_effect_level, updated_at
@@ -312,14 +366,16 @@ func (s *SQLStore) PutRoute(route v1.AliasRoute) error {
 
 func (s *SQLStore) GetRoute(aliasURI string) (v1.AliasRoute, bool) {
 	var r v1.AliasRoute
-	var sideEffect string
+	var candHash, fallHash, sideEffect sql.NullString
 	var updatedAt time.Time
 	err := s.db.QueryRow(s.rebind(`SELECT alias_uri, tool_name, primary_hash, candidate_hash, fallback_hash, mode, canary_weight, side_effect_level, updated_at FROM alias_routes WHERE alias_uri = ?`), aliasURI).
-		Scan(&r.AliasURI, &r.ToolName, &r.PrimaryHash, &r.CandidateHash, &r.FallbackHash, &r.Mode, &r.CanaryWeight, &sideEffect, &updatedAt)
+		Scan(&r.AliasURI, &r.ToolName, &r.PrimaryHash, &candHash, &fallHash, &r.Mode, &r.CanaryWeight, &sideEffect, &updatedAt)
 	if err != nil {
 		return v1.AliasRoute{}, false
 	}
-	r.SideEffect = v1.SideEffectLevel(sideEffect)
+	r.CandidateHash = candHash.String
+	r.FallbackHash = fallHash.String
+	r.SideEffect = v1.SideEffectLevel(sideEffect.String)
 	r.UpdatedAt = updatedAt.UTC()
 	return r, true
 }
@@ -334,19 +390,27 @@ func (s *SQLStore) ListRoutes() []v1.AliasRoute {
 	var out []v1.AliasRoute
 	for rows.Next() {
 		var r v1.AliasRoute
-		var sideEffect string
+		var candHash, fallHash, sideEffect sql.NullString
 		var updatedAt time.Time
-		if rows.Scan(&r.AliasURI, &r.ToolName, &r.PrimaryHash, &r.CandidateHash, &r.FallbackHash, &r.Mode, &r.CanaryWeight, &sideEffect, &updatedAt) != nil {
+		if rows.Scan(&r.AliasURI, &r.ToolName, &r.PrimaryHash, &candHash, &fallHash, &r.Mode, &r.CanaryWeight, &sideEffect, &updatedAt) != nil {
 			continue
 		}
-		r.SideEffect = v1.SideEffectLevel(sideEffect)
+		r.CandidateHash = candHash.String
+		r.FallbackHash = fallHash.String
+		r.SideEffect = v1.SideEffectLevel(sideEffect.String)
 		r.UpdatedAt = updatedAt.UTC()
 		out = append(out, r)
+	}
+	if rows.Err() != nil {
+		return nil
 	}
 	return out
 }
 
 func (s *SQLStore) PutSnapshot(snap v1.ForensicSnapshot) error {
+	if strings.TrimSpace(snap.IncidentID) == "" {
+		return errors.New("snapshot incident_id is required")
+	}
 	inBytes, err := json.Marshal(snap.InputPayload)
 	if err != nil {
 		return err
@@ -382,17 +446,18 @@ func (s *SQLStore) PutSnapshot(snap v1.ForensicSnapshot) error {
 
 func scanSnapshot(scanner interface{ Scan(...any) error }) (v1.ForensicSnapshot, error) {
 	var snap v1.ForensicSnapshot
-	var inJSON, exJSON string
+	var inJSON, stackTrace, exJSON sql.NullString
 	var capturedAt time.Time
-	if err := scanner.Scan(&snap.IncidentID, &snap.ToolName, &snap.FailedHash, &snap.ErrorSignature, &inJSON, &snap.ErrorType, &snap.StackTrace, &exJSON, &capturedAt); err != nil {
+	if err := scanner.Scan(&snap.IncidentID, &snap.ToolName, &snap.FailedHash, &snap.ErrorSignature, &inJSON, &snap.ErrorType, &stackTrace, &exJSON, &capturedAt); err != nil {
 		return v1.ForensicSnapshot{}, err
 	}
-	if inJSON != "" && inJSON != "null" {
-		_ = json.Unmarshal([]byte(inJSON), &snap.InputPayload)
+	snap.StackTrace = stackTrace.String
+	if inJSON.Valid && inJSON.String != "" && inJSON.String != "null" {
+		_ = json.Unmarshal([]byte(inJSON.String), &snap.InputPayload)
 	}
-	if exJSON != "" && exJSON != "null" {
+	if exJSON.Valid && exJSON.String != "" && exJSON.String != "null" {
 		var ex v1.HTTPExchange
-		if json.Unmarshal([]byte(exJSON), &ex) == nil {
+		if json.Unmarshal([]byte(exJSON.String), &ex) == nil {
 			snap.HTTPExchange = &ex
 		}
 	}
@@ -431,10 +496,16 @@ func (s *SQLStore) ListSnapshots() []v1.ForensicSnapshot {
 			out = append(out, snap)
 		}
 	}
+	if rows.Err() != nil {
+		return nil
+	}
 	return out
 }
 
 func (s *SQLStore) PutEvolutionRun(run v1.EvolutionRun) error {
+	if strings.TrimSpace(run.RunID) == "" || strings.TrimSpace(run.ToolName) == "" || strings.TrimSpace(run.ParentHash) == "" {
+		return errors.New("evolution run requires run_id, tool_name, and parent_hash")
+	}
 	now := time.Now().UTC()
 	createdAt := run.CreatedAt
 	if createdAt.IsZero() {
@@ -471,16 +542,17 @@ func (s *SQLStore) PutEvolutionRun(run v1.EvolutionRun) error {
 
 func scanEvolutionRun(scanner interface{ Scan(...any) error }) (v1.EvolutionRun, error) {
 	var r v1.EvolutionRun
-	var candJSON, procJSON string
+	var candJSON, procJSON, lastFeedback sql.NullString
 	var createdAt, updatedAt time.Time
-	if err := scanner.Scan(&r.RunID, &r.LockKey, &r.ToolName, &r.AliasURI, &r.ParentHash, &r.SnapshotID, &r.State, &r.AttemptCount, &candJSON, &procJSON, &r.LastFeedback, &createdAt, &updatedAt); err != nil {
+	if err := scanner.Scan(&r.RunID, &r.LockKey, &r.ToolName, &r.AliasURI, &r.ParentHash, &r.SnapshotID, &r.State, &r.AttemptCount, &candJSON, &procJSON, &lastFeedback, &createdAt, &updatedAt); err != nil {
 		return v1.EvolutionRun{}, err
 	}
-	if candJSON != "" && candJSON != "null" {
-		_ = json.Unmarshal([]byte(candJSON), &r.CandidateHashes)
+	r.LastFeedback = lastFeedback.String
+	if candJSON.Valid && candJSON.String != "" && candJSON.String != "null" {
+		_ = json.Unmarshal([]byte(candJSON.String), &r.CandidateHashes)
 	}
-	if procJSON != "" && procJSON != "null" {
-		_ = json.Unmarshal([]byte(procJSON), &r.ProcessedEventIDs)
+	if procJSON.Valid && procJSON.String != "" && procJSON.String != "null" {
+		_ = json.Unmarshal([]byte(procJSON.String), &r.ProcessedEventIDs)
 	}
 	r.CreatedAt = createdAt.UTC()
 	r.UpdatedAt = updatedAt.UTC()
@@ -509,10 +581,16 @@ func (s *SQLStore) ListEvolutionRuns() []v1.EvolutionRun {
 			out = append(out, r)
 		}
 	}
+	if rows.Err() != nil {
+		return nil
+	}
 	return out
 }
 
 func (s *SQLStore) PutSkill(skill v1.SkillSpec) error {
+	if strings.TrimSpace(skill.Name) == "" {
+		return errors.New("skill name is required")
+	}
 	specBytes, err := json.Marshal(skill)
 	if err != nil {
 		return err
@@ -559,20 +637,25 @@ func (s *SQLStore) ListSkills() []v1.SkillSpec {
 			out = append(out, sk)
 		}
 	}
+	if rows.Err() != nil {
+		return nil
+	}
 	return out
 }
 
 func scanOutboxRecord(scanner interface{ Scan(...any) error }) (OutboxRecord, error) {
 	var rec OutboxRecord
 	var payloadJSON string
+	var lastErr sql.NullString
 	var nextAt, dispatchedAt sql.NullTime
 	var createdAt, updatedAt time.Time
-	if err := scanner.Scan(&payloadJSON, &rec.Status, &rec.RetryCount, &rec.LastError, &nextAt, &createdAt, &updatedAt, &dispatchedAt); err != nil {
+	if err := scanner.Scan(&payloadJSON, &rec.Status, &rec.RetryCount, &lastErr, &nextAt, &createdAt, &updatedAt, &dispatchedAt); err != nil {
 		return OutboxRecord{}, err
 	}
 	if err := json.Unmarshal([]byte(payloadJSON), &rec.Event); err != nil {
 		return OutboxRecord{}, err
 	}
+	rec.LastError = lastErr.String
 	rec.CreatedAt = createdAt.UTC()
 	rec.UpdatedAt = updatedAt.UTC()
 	if nextAt.Valid {
@@ -599,6 +682,9 @@ func (s *SQLStore) ListOutbox() []OutboxRecord {
 			out = append(out, rec)
 		}
 	}
+	if rows.Err() != nil {
+		return nil
+	}
 	return out
 }
 
@@ -617,15 +703,29 @@ func (s *SQLStore) ListPendingOutbox(now time.Time) []OutboxRecord {
 	if err != nil {
 		return nil
 	}
-	defer rows.Close()
 
-	s.leaseMu.Lock()
-	var out []OutboxRecord
+	var scanned []OutboxRecord
 	for rows.Next() {
 		rec, err := scanOutboxRecord(rows)
 		if err != nil {
 			continue
 		}
+		scanned = append(scanned, rec)
+	}
+	rowsErr := rows.Err()
+	_ = rows.Close()
+	if rowsErr != nil {
+		return nil
+	}
+
+	s.leaseMu.Lock()
+	for id, until := range s.leases {
+		if !until.After(now) {
+			delete(s.leases, id)
+		}
+	}
+	out := make([]OutboxRecord, 0, len(scanned))
+	for _, rec := range scanned {
 		if until, ok := s.leases[rec.Event.ID]; ok && until.After(now) {
 			continue
 		}
@@ -645,6 +745,11 @@ func (s *SQLStore) TryClaimOutbox(eventID string, ttl time.Duration) bool {
 	now := time.Now().UTC()
 	s.leaseMu.Lock()
 	defer s.leaseMu.Unlock()
+	for id, until := range s.leases {
+		if !until.After(now) {
+			delete(s.leases, id)
+		}
+	}
 	if until, ok := s.leases[eventID]; ok && until.After(now) {
 		return false
 	}

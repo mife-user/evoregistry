@@ -1,6 +1,7 @@
 package config
 
 import (
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -123,15 +124,127 @@ block_fold: >
 		t.Fatalf("unexpected ExpandEnvString: %q", got)
 	}
 
-	// 错误语法必须带行号拒绝
+	// 错语法必须带行号拒绝
 	for _, bad := range []string{
 		"\tkey: val",
 		"key: [1, 2",
 		"key: \"unterminated",
 		"a: 1\n  bad_indent: 2",
+		`key: "a" "b"`,
+		`key: 'a' 'b'`,
 	} {
 		if _, err := ParseYAML(bad); err == nil {
 			t.Errorf("expected ParseYAML error for %q", bad)
+		}
+	}
+}
+
+func TestParseYAMLEdgeCasesConfigValidationAndPolicyDeterminism(t *testing.T) {
+	// 1. UTF-8 BOM + CRLF + 同缩进嵌套序列 (- depends_on:\n  - fetch) + 流式紧缩冒号 + nan/inf 字符串 + 块标量前导注释
+	bomCRLF := "\xef\xbb\xbf---\r\n" +
+		"tight: {\"a\":1,\"b\":[2,3]}\r\n" +
+		"word_nan: nan\r\n" +
+		"word_inf: inf\r\n" +
+		"win_path: C:\\tools\\demo\r\n" +
+		"notes: |+\r\n" +
+		"  # pre-comment skipped cleanly\r\n" +
+		"  first\r\n\r\n" +
+		"  second\r\n" +
+		"nodes:\r\n" +
+		"  - id: n2\r\n" +
+		"    depends_on:\r\n" +
+		"    - n1\r\n" +
+		"    - n0\r\n" +
+		"...\r\n"
+	parsed, err := ParseYAML(bomCRLF)
+	if err != nil {
+		t.Fatalf("ParseYAML BOM/CRLF/nested-seq failed: %v", err)
+	}
+	m := parsed.(map[string]any)
+	tight := m["tight"].(map[string]any)
+	if tight["a"] != int64(1) {
+		t.Fatalf("expected tight flow map a=1, got %+v", tight)
+	}
+	if m["word_nan"] != "nan" || m["word_inf"] != "inf" || m["win_path"] != `C:\tools\demo` {
+		t.Fatalf("unexpected scalars: %+v", m)
+	}
+	nodes := m["nodes"].([]any)
+	n2 := nodes[0].(map[string]any)
+	deps := n2["depends_on"].([]any)
+	if len(deps) != 2 || deps[0] != "n1" || deps[1] != "n0" {
+		t.Fatalf("expected same-indent depends_on parsed, got %+v", deps)
+	}
+
+	// 2. Skill YAML 含 "nan" 值也能正常 json.Marshal -> SkillSpec
+	skYAML := "name: skill:nan_safe\ndescription: nan\nnodes:\n  - id: s1\n    tool_ref: tool:a@stable\n    depends_on:\n    - s0\n"
+	sk, err := ParseSkillYAML([]byte(skYAML))
+	if err != nil || sk.Description != "nan" || len(sk.Nodes[0].DependsOn) != 1 {
+		t.Fatalf("ParseSkillYAML failed: err=%v sk=%+v", err, sk)
+	}
+
+	// 3. 转义环境变量 $${ESCAPED} 与无默认值未定义变量
+	if got := ExpandEnvString("$${LITERAL_VAR}-${UNSET_PLAIN_XYZ}-${SET_OR_DEF:-dflt}"); got != "${LITERAL_VAR}--dflt" {
+		t.Fatalf("unexpected ExpandEnvString: %q", got)
+	}
+
+	// 4. LoadConfigFile 加载 admin_token、sandbox container、embedded 参数并拦截非法 SLA
+	dir := t.TempDir()
+	goodPath := filepath.Join(dir, "good.yaml")
+	goodContent := `
+server:
+  addr: 127.0.0.1:9090
+  admin_token: sec-token
+storage:
+  driver: embedded
+  data_dir: ./tmp-emb
+  auto_compact_ops: 64
+  disable_fsync: true
+sandbox:
+  driver: container
+  container_engine: podman
+  container_network: iso-net
+  container_proxy_host: host.containers.internal
+telemetry:
+  sla_success_rate: 0.99
+`
+	if err := os.WriteFile(goodPath, []byte(goodContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadConfigFile(goodPath)
+	if err != nil {
+		t.Fatalf("LoadConfigFile failed: %v", err)
+	}
+	if cfg.AdminToken != "sec-token" || cfg.EmbeddedAutoCompactOps != 64 || !cfg.EmbeddedDisableFsync ||
+		cfg.ContainerEngine != "podman" || cfg.ContainerNetwork != "iso-net" || cfg.ContainerProxyHost != "host.containers.internal" {
+		t.Fatalf("unexpected extended LoadConfigFile fields: %+v", cfg)
+	}
+
+	badPath := filepath.Join(dir, "bad-sla.yaml")
+	if err := os.WriteFile(badPath, []byte("telemetry:\n  sla_success_rate: 1.5\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadConfigFile(badPath); err == nil {
+		t.Fatal("expected LoadConfigFile to reject sla_success_rate > 1")
+	}
+
+	// 5. LoadPolicyFile 按 namespace key 排序保证顺序确定性
+	polPath := filepath.Join(dir, "policy.yaml")
+	polContent := `
+pipelines:
+  "z/*":
+    - trigger: evolution_quarantined
+      plugin: p_z
+  "a/*":
+    - trigger: evolution_quarantined
+      plugin: p_a
+`
+	if err := os.WriteFile(polPath, []byte(polContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 5; i++ {
+		rules, err := LoadPolicyFile(polPath)
+		if err != nil || len(rules) != 2 || rules[0].NamespacePattern != "a/*" || rules[1].NamespacePattern != "z/*" {
+			t.Fatalf("expected deterministic sorted policy rules, got err=%v rules=%+v", err, rules)
 		}
 	}
 }

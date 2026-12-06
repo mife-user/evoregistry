@@ -40,39 +40,55 @@ func main() {
 	}
 }
 
-func runServer(args []string) {
-	fs := flag.NewFlagSet("server", flag.ExitOnError)
-	configPath := fs.String("config", "", "可选 YAML 配置文件路径（如 configs/config.dev.yaml）")
-	policyPath := fs.String("policy", "", "可选 BYO 策略路由 YAML 文件路径（如 configs/registry-policy.example.yaml）")
-	devMode := fs.Bool("dev", false, "启动模式 A：单进程 All-in-One 本地研发模式（内置控制台与全组件内存总线）")
-	addr := fs.String("addr", "127.0.0.1:8080", "HTTP 控制面与 MCP 监听地址")
-	storageDriver := fs.String("storage", "memory_wal", "持久化存储引擎：memory_wal | embedded")
-	walPath := fs.String("wal", "", "可选本地 JSONL WAL 持久化路径（留空则纯内存运行）")
-	dataDir := fs.String("data-dir", "", "embedded 存储引擎数据目录（默认 ./data/embedded）")
-	executorMode := fs.String("executor", "mock", "工具执行驱动模式：mock（演示模拟）、subprocess（Tier 0 子进程）或 container（Tier 1 容器沙盒）")
-	containerEngine := fs.String("container-engine", "auto", "Tier 1 容器引擎：auto | docker | podman")
-	containerNetwork := fs.String("container-network", "", "Tier 1 容器隔离网络名称（留空使用引擎默认网络，无白名单自动强制 --network=none）")
-	containerProxyHost := fs.String("container-proxy-host", "", "容器内部访问宿主机 Egress Proxy 的主机名（默认 docker=host.docker.internal, podman=host.containers.internal）")
-	egressAddr := fs.String("egress-addr", "127.0.0.1:0", "透明出向代理监听地址（subprocess/container 模式自动启用）")
-	llmProvider := fs.String("llm-provider", "deterministic_local", "Darwin 修复模型提供方：deterministic_local | openai | openai_compatible | anthropic")
-	llmModel := fs.String("llm-model", "", "Darwin 修复使用的模型名称（留空使用对应提供方默认模型）")
-	llmBaseURL := fs.String("llm-base-url", "", "Darwin OpenAI 兼容或 Anthropic 自定义 API BaseURL")
-	_ = fs.Parse(args)
+type runtimeFlagSet struct {
+	configPath         *string
+	policyPath         *string
+	storageDriver      *string
+	walPath            *string
+	dataDir            *string
+	adminToken         *string
+	executorMode       *string
+	containerEngine    *string
+	containerNetwork   *string
+	containerProxyHost *string
+	egressAddr         *string
+	llmProvider        *string
+	llmModel           *string
+	llmBaseURL         *string
+}
 
+func registerRuntimeFlags(fs *flag.FlagSet) *runtimeFlagSet {
+	return &runtimeFlagSet{
+		configPath:         fs.String("config", "", "可选 YAML 配置文件路径（如 configs/config.dev.yaml）"),
+		policyPath:         fs.String("policy", "", "可选 BYO 策略路由 YAML 文件路径（如 configs/registry-policy.example.yaml）"),
+		storageDriver:      fs.String("storage", "memory_wal", "持久化存储引擎：memory_wal | embedded"),
+		walPath:            fs.String("wal", "", "可选本地 JSONL WAL 持久化路径（留空则纯内存运行）"),
+		dataDir:            fs.String("data-dir", "", "embedded 存储引擎数据目录（默认 ./data/embedded）"),
+		adminToken:         fs.String("admin-token", "", "可选控制面写接口 Bearer 鉴权令牌"),
+		executorMode:       fs.String("executor", "mock", "工具执行驱动模式：mock（演示模拟）、subprocess（Tier 0 子进程）或 container（Tier 1 容器沙盒）"),
+		containerEngine:    fs.String("container-engine", "auto", "Tier 1 容器引擎：auto | docker | podman"),
+		containerNetwork:   fs.String("container-network", "", "Tier 1 容器隔离网络名称（留空使用引擎默认网络，无白名单自动强制 --network=none）"),
+		containerProxyHost: fs.String("container-proxy-host", "", "容器内部访问宿主机 Egress Proxy 的主机名（默认 docker=host.docker.internal, podman=host.containers.internal）"),
+		egressAddr:         fs.String("egress-addr", "127.0.0.1:0", "透明出向代理监听地址（subprocess/container 模式自动启用）"),
+		llmProvider:        fs.String("llm-provider", "deterministic_local", "Darwin 修复模型提供方：deterministic_local | openai | openai_compatible | anthropic"),
+		llmModel:           fs.String("llm-model", "", "Darwin 修复使用的模型名称（留空使用对应提供方默认模型）"),
+		llmBaseURL:         fs.String("llm-base-url", "", "Darwin OpenAI 兼容或 Anthropic 自定义 API BaseURL"),
+	}
+}
+
+func resolveConfigFromFlags(fs *flag.FlagSet, rf *runtimeFlagSet) (config.Config, map[string]bool, error) {
 	cfg := config.DefaultDevConfig()
-	if *configPath != "" {
-		loaded, err := config.LoadConfigFile(*configPath)
+	if *rf.configPath != "" {
+		loaded, err := config.LoadConfigFile(*rf.configPath)
 		if err != nil {
-			slog.Error("加载 YAML 配置文件失败", "path", *configPath, "error", err)
-			os.Exit(1)
+			return config.Config{}, nil, fmt.Errorf("load config %q: %w", *rf.configPath, err)
 		}
 		cfg = loaded
 	}
-	if *policyPath != "" {
-		rules, err := config.LoadPolicyFile(*policyPath)
+	if *rf.policyPath != "" {
+		rules, err := config.LoadPolicyFile(*rf.policyPath)
 		if err != nil {
-			slog.Error("加载 YAML 策略文件失败", "path", *policyPath, "error", err)
-			os.Exit(1)
+			return config.Config{}, nil, fmt.Errorf("load policy %q: %w", *rf.policyPath, err)
 		}
 		cfg.PolicyRules = rules
 	}
@@ -80,46 +96,64 @@ func runServer(args []string) {
 	setFlags := make(map[string]bool)
 	fs.Visit(func(f *flag.Flag) { setFlags[f.Name] = true })
 
-	if *configPath == "" && !*devMode {
+	if setFlags["storage"] {
+		cfg.StorageDriver = *rf.storageDriver
+	}
+	if setFlags["wal"] {
+		cfg.WALPath = *rf.walPath
+	}
+	if setFlags["data-dir"] {
+		cfg.DataDir = *rf.dataDir
+	}
+	if setFlags["admin-token"] {
+		cfg.AdminToken = *rf.adminToken
+	}
+	if setFlags["executor"] {
+		cfg.ExecutorMode = *rf.executorMode
+	}
+	if setFlags["container-engine"] {
+		cfg.ContainerEngine = *rf.containerEngine
+	}
+	if setFlags["container-network"] {
+		cfg.ContainerNetwork = *rf.containerNetwork
+	}
+	if setFlags["container-proxy-host"] {
+		cfg.ContainerProxyHost = *rf.containerProxyHost
+	}
+	if setFlags["egress-addr"] {
+		cfg.EgressProxyAddr = *rf.egressAddr
+	}
+	if setFlags["llm-provider"] {
+		cfg.LLMProvider = *rf.llmProvider
+	}
+	if setFlags["llm-model"] {
+		cfg.LLMModel = *rf.llmModel
+	}
+	if setFlags["llm-base-url"] {
+		cfg.LLMBaseURL = *rf.llmBaseURL
+	}
+	return cfg, setFlags, nil
+}
+
+func runServer(args []string) {
+	fs := flag.NewFlagSet("server", flag.ExitOnError)
+	rf := registerRuntimeFlags(fs)
+	devMode := fs.Bool("dev", false, "启动模式 A：单进程 All-in-One 本地研发模式（内置控制台与全组件内存总线）")
+	addr := fs.String("addr", "127.0.0.1:8080", "HTTP 控制面与 MCP 监听地址")
+	_ = fs.Parse(args)
+
+	cfg, setFlags, err := resolveConfigFromFlags(fs, rf)
+	if err != nil {
+		slog.Error("加载配置失败", "error", err)
+		os.Exit(1)
+	}
+	if *rf.configPath == "" && !*devMode {
 		cfg.Mode = "standalone"
 	} else if setFlags["dev"] && *devMode {
 		cfg.Mode = "dev"
 	}
-	if setFlags["addr"] || *configPath == "" {
+	if setFlags["addr"] || *rf.configPath == "" {
 		cfg.ListenAddr = *addr
-	}
-	if setFlags["storage"] {
-		cfg.StorageDriver = *storageDriver
-	}
-	if setFlags["wal"] {
-		cfg.WALPath = *walPath
-	}
-	if setFlags["data-dir"] {
-		cfg.DataDir = *dataDir
-	}
-	if setFlags["executor"] {
-		cfg.ExecutorMode = *executorMode
-	}
-	if setFlags["container-engine"] {
-		cfg.ContainerEngine = *containerEngine
-	}
-	if setFlags["container-network"] {
-		cfg.ContainerNetwork = *containerNetwork
-	}
-	if setFlags["container-proxy-host"] {
-		cfg.ContainerProxyHost = *containerProxyHost
-	}
-	if setFlags["egress-addr"] {
-		cfg.EgressProxyAddr = *egressAddr
-	}
-	if setFlags["llm-provider"] {
-		cfg.LLMProvider = *llmProvider
-	}
-	if setFlags["llm-model"] {
-		cfg.LLMModel = *llmModel
-	}
-	if setFlags["llm-base-url"] {
-		cfg.LLMBaseURL = *llmBaseURL
 	}
 
 	application, err := app.NewAllInOne(cfg)
@@ -165,33 +199,14 @@ func runServer(args []string) {
 
 func runMCPStdio(args []string) {
 	fs := flag.NewFlagSet("mcp-stdio", flag.ExitOnError)
-	executorMode := fs.String("executor", "mock", "工具执行驱动模式：mock | subprocess | container")
-	containerEngine := fs.String("container-engine", "auto", "Tier 1 容器引擎：auto | docker | podman")
-	containerNetwork := fs.String("container-network", "", "Tier 1 容器隔离网络名称")
-	containerProxyHost := fs.String("container-proxy-host", "", "容器访问宿主机 Egress Proxy 主机名")
-	egressAddr := fs.String("egress-addr", "127.0.0.1:0", "透明出向代理监听地址（Linux 容器网桥访问可设为 0.0.0.0:0）")
-	llmProvider := fs.String("llm-provider", "deterministic_local", "Darwin 修复模型提供方：deterministic_local | openai | openai_compatible | anthropic")
-	llmModel := fs.String("llm-model", "", "Darwin 修复使用的模型名称")
-	llmBaseURL := fs.String("llm-base-url", "", "Darwin OpenAI 兼容或 Anthropic 自定义 API BaseURL")
+	rf := registerRuntimeFlags(fs)
 	_ = fs.Parse(args)
 
-	cfg := config.DefaultDevConfig()
-	if *executorMode != "" {
-		cfg.ExecutorMode = *executorMode
+	cfg, _, err := resolveConfigFromFlags(fs, rf)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "config error: %v\n", err)
+		os.Exit(1)
 	}
-	if *containerEngine != "" {
-		cfg.ContainerEngine = *containerEngine
-	}
-	cfg.ContainerNetwork = *containerNetwork
-	cfg.ContainerProxyHost = *containerProxyHost
-	if *egressAddr != "" {
-		cfg.EgressProxyAddr = *egressAddr
-	}
-	if *llmProvider != "" {
-		cfg.LLMProvider = *llmProvider
-	}
-	cfg.LLMModel = *llmModel
-	cfg.LLMBaseURL = *llmBaseURL
 	application, err := app.NewAllInOne(cfg)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "init error: %v\n", err)

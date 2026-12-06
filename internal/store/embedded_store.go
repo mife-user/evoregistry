@@ -2,10 +2,13 @@ package store
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"hash/crc32"
+	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"sort"
@@ -32,14 +35,14 @@ type EmbeddedConfig struct {
 }
 
 type embeddedSnapshotPayload struct {
-	CheckpointSeq uint64                        `json:"checkpoint_seq"`
-	Artifacts     map[string]ArtifactRecord     `json:"artifacts"`
-	Attestations  map[string][]v1.Attestation   `json:"attestations"`
-	Routes        map[string]v1.AliasRoute      `json:"routes"`
+	CheckpointSeq uint64                         `json:"checkpoint_seq"`
+	Artifacts     map[string]ArtifactRecord      `json:"artifacts"`
+	Attestations  map[string][]v1.Attestation    `json:"attestations"`
+	Routes        map[string]v1.AliasRoute       `json:"routes"`
 	Snapshots     map[string]v1.ForensicSnapshot `json:"snapshots"`
-	Runs          map[string]v1.EvolutionRun    `json:"runs"`
-	Skills        map[string]v1.SkillSpec       `json:"skills"`
-	Outbox        map[string]OutboxRecord       `json:"outbox"`
+	Runs          map[string]v1.EvolutionRun     `json:"runs"`
+	Skills        map[string]v1.SkillSpec        `json:"skills"`
+	Outbox        map[string]OutboxRecord        `json:"outbox"`
 }
 
 type embeddedSnapshotEnvelope struct {
@@ -47,30 +50,35 @@ type embeddedSnapshotEnvelope struct {
 	Payload json.RawMessage `json:"payload"`
 }
 
-type embeddedDeltaFrame struct {
-	CRC32 uint32     `json:"crc32"`
+type embeddedDeltaPayload struct {
 	Seq   uint64     `json:"seq"`
 	Batch []walEntry `json:"batch"`
+}
+
+type embeddedDeltaFrame struct {
+	CRC32   uint32          `json:"crc32"`
+	Payload json.RawMessage `json:"payload"`
 }
 
 // EmbeddedStore 是零依赖纯 Go 事务存储引擎：
 // 结合 7 表关系约束、CRC32 增量帧（delta.wal）+ fsync 与原子检查点压缩快照（snapshot.json），
 // 在保持纯 MIT 标准库零外部依赖的同时实现崩溃强一致恢复与有界磁盘体积。
 type EmbeddedStore struct {
-	mu             sync.RWMutex
-	cfg            EmbeddedConfig
-	snapshotPath   string
-	deltaPath      string
-	seq            uint64
-	opsSinceComp   int
-	artifacts      map[string]ArtifactRecord
-	attestations   map[string][]v1.Attestation
-	routes         map[string]v1.AliasRoute
-	snapshots      map[string]v1.ForensicSnapshot
-	runs           map[string]v1.EvolutionRun
-	skills         map[string]v1.SkillSpec
-	outbox         map[string]OutboxRecord
-	outboxLeases   map[string]time.Time
+	mu           sync.RWMutex
+	cfg          EmbeddedConfig
+	snapshotPath string
+	deltaPath    string
+	seq          uint64
+	opsSinceComp int
+	artifacts    map[string]ArtifactRecord
+	attestations map[string][]v1.Attestation
+	seenAtt      map[string]bool
+	routes       map[string]v1.AliasRoute
+	snapshots    map[string]v1.ForensicSnapshot
+	runs         map[string]v1.EvolutionRun
+	skills       map[string]v1.SkillSpec
+	outbox       map[string]OutboxRecord
+	outboxLeases map[string]time.Time
 }
 
 // NewEmbeddedStore 初始化并从 snapshot.json + delta.wal 恢复纯 Go 持久化存储引擎。
@@ -90,6 +98,7 @@ func NewEmbeddedStore(cfg EmbeddedConfig) (*EmbeddedStore, error) {
 		deltaPath:    filepath.Join(cfg.DataDir, embeddedDeltaFile),
 		artifacts:    make(map[string]ArtifactRecord),
 		attestations: make(map[string][]v1.Attestation),
+		seenAtt:      make(map[string]bool),
 		routes:       make(map[string]v1.AliasRoute),
 		snapshots:    make(map[string]v1.ForensicSnapshot),
 		runs:         make(map[string]v1.EvolutionRun),
@@ -105,12 +114,16 @@ func NewEmbeddedStore(cfg EmbeddedConfig) (*EmbeddedStore, error) {
 
 func (s *EmbeddedStore) recover() error {
 	var checkpointSeq uint64
-	if rawSnap, err := os.ReadFile(s.snapshotPath); err == nil && len(rawSnap) > 0 {
+	rawSnap, err := os.ReadFile(s.snapshotPath)
+	if err == nil {
+		if len(rawSnap) == 0 {
+			return fmt.Errorf("corrupt embedded snapshot: empty file")
+		}
 		var env embeddedSnapshotEnvelope
 		if uErr := json.Unmarshal(rawSnap, &env); uErr != nil {
 			return fmt.Errorf("corrupt embedded snapshot envelope: %w", uErr)
 		}
-		if crc32.ChecksumIEEE(env.Payload) != env.CRC32 {
+		if len(env.Payload) == 0 || crc32.ChecksumIEEE(env.Payload) != env.CRC32 {
 			return fmt.Errorf("embedded snapshot crc32 checksum mismatch")
 		}
 		var payload embeddedSnapshotPayload
@@ -140,8 +153,16 @@ func (s *EmbeddedStore) recover() error {
 		if payload.Outbox != nil {
 			s.outbox = payload.Outbox
 		}
-	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
+	}
+
+	for _, list := range s.attestations {
+		for _, a := range list {
+			if a.ID != "" {
+				s.seenAtt[a.ID] = true
+			}
+		}
 	}
 
 	f, err := os.Open(s.deltaPath)
@@ -151,80 +172,150 @@ func (s *EmbeddedStore) recover() error {
 	if err != nil {
 		return err
 	}
-	defer f.Close()
 
-	seenAtt := make(map[string]bool)
-	for _, list := range s.attestations {
-		for _, a := range list {
-			if a.ID != "" {
-				seenAtt[a.ID] = true
-			}
-		}
-	}
-
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
-	for sc.Scan() {
-		var frame embeddedDeltaFrame
-		if json.Unmarshal(sc.Bytes(), &frame) != nil {
-			continue
-		}
-		batchRaw, err := json.Marshal(frame.Batch)
-		if err != nil || crc32.ChecksumIEEE(batchRaw) != frame.CRC32 {
-			// CRC 校验失败（断电截断或位损坏），跳过该残帧
-			continue
-		}
-		if frame.Seq <= checkpointSeq {
-			continue
-		}
-		if frame.Seq > s.seq {
-			s.seq = frame.Seq
-		}
-		for _, e := range frame.Batch {
-			s.applyEntryLocked(e, seenAtt)
-		}
-		s.opsSinceComp++
-	}
-	if err := sc.Err(); err != nil {
-		return err
-	}
-	if info, statErr := f.Stat(); statErr == nil && info.Size() > 0 {
+	var deltaSize int64
+	var endsWithNewline bool
+	if info, statErr := f.Stat(); statErr != nil {
+		_ = f.Close()
+		return statErr
+	} else if info.Size() > 0 {
+		deltaSize = info.Size()
 		var last [1]byte
-		if _, readErr := f.ReadAt(last[:], info.Size()-1); readErr == nil && last[0] != '\n' {
-			wf, openErr := os.OpenFile(s.deltaPath, os.O_APPEND|os.O_WRONLY, 0o644)
-			if openErr != nil {
-				return fmt.Errorf("repair embedded delta newline: %w", openErr)
+		if _, readAtErr := f.ReadAt(last[:], deltaSize-1); readAtErr != nil {
+			_ = f.Close()
+			return readAtErr
+		}
+		endsWithNewline = last[0] == '\n'
+	}
+
+	r := bufio.NewReaderSize(f, 64*1024)
+	lineNo := 0
+	var offset int64
+	var validOffset int64
+	needTruncate := false
+	lastValidEndedWithNewline := true
+	for {
+		rawLine, readErr := r.ReadBytes('\n')
+		if readErr != nil && !errors.Is(readErr, io.EOF) {
+			_ = f.Close()
+			return readErr
+		}
+		trimmed := bytes.TrimSpace(rawLine)
+		if len(trimmed) > 0 {
+			lineNo++
+			isEOF := errors.Is(readErr, io.EOF)
+			frame, parseErr := decodeDeltaFrame(trimmed)
+			if parseErr != nil {
+				if isEOF {
+					needTruncate = true
+					break
+				}
+				tail, tailErr := io.ReadAll(r)
+				if tailErr == nil && len(bytes.TrimSpace(tail)) == 0 {
+					// 仅当末尾残帧位于文件尾部时容忍断电截断并在恢复后裁除尾部残字节
+					needTruncate = true
+					break
+				}
+				_ = f.Close()
+				return fmt.Errorf("corrupt embedded delta frame at line %d: %w", lineNo, parseErr)
 			}
-			_, wErr := wf.Write([]byte{'\n'})
-			cErr := wf.Close()
-			if wErr != nil {
-				return wErr
+			if frame.Seq > checkpointSeq {
+				if frame.Seq > s.seq {
+					s.seq = frame.Seq
+				}
+				for _, e := range frame.Batch {
+					s.applyEntryLocked(e)
+				}
+				s.opsSinceComp++
 			}
-			if cErr != nil {
-				return cErr
-			}
+		}
+		offset += int64(len(rawLine))
+		validOffset = offset
+		if len(rawLine) > 0 {
+			lastValidEndedWithNewline = rawLine[len(rawLine)-1] == '\n'
+		}
+		if errors.Is(readErr, io.EOF) {
+			break
+		}
+	}
+
+	if closeErr := f.Close(); closeErr != nil {
+		return closeErr
+	}
+
+	if needTruncate {
+		if truncErr := os.Truncate(s.deltaPath, validOffset); truncErr != nil {
+			return fmt.Errorf("truncate torn embedded delta tail: %w", truncErr)
+		}
+		endsWithNewline = validOffset == 0 || lastValidEndedWithNewline
+		deltaSize = validOffset
+	}
+
+	// 若断电导致 delta.wal 末行无换行符，先关闭只读句柄后再安全补齐换行并落盘，避免下一次追加粘连
+	if deltaSize > 0 && !endsWithNewline {
+		wf, openErr := os.OpenFile(s.deltaPath, os.O_APPEND|os.O_WRONLY, 0o644)
+		if openErr != nil {
+			return fmt.Errorf("repair embedded delta newline: %w", openErr)
+		}
+		_, wErr := wf.Write([]byte{'\n'})
+		var syncErr error
+		if wErr == nil && !s.cfg.DisableFsync {
+			syncErr = wf.Sync()
+		}
+		cErr := wf.Close()
+		if wErr != nil {
+			return wErr
+		}
+		if syncErr != nil {
+			return syncErr
+		}
+		if cErr != nil {
+			return cErr
+		}
+	} else if needTruncate && !s.cfg.DisableFsync {
+		if wf, openErr := os.OpenFile(s.deltaPath, os.O_RDWR, 0o644); openErr == nil {
+			_ = wf.Sync()
+			_ = wf.Close()
 		}
 	}
 	return nil
 }
 
-func (s *EmbeddedStore) applyEntryLocked(e walEntry, seenAtt map[string]bool) {
+func decodeDeltaFrame(line []byte) (embeddedDeltaPayload, error) {
+	var frame embeddedDeltaFrame
+	if err := json.Unmarshal(line, &frame); err != nil {
+		return embeddedDeltaPayload{}, err
+	}
+	if len(frame.Payload) == 0 {
+		return embeddedDeltaPayload{}, errors.New("empty delta frame payload")
+	}
+	if crc32.ChecksumIEEE(frame.Payload) != frame.CRC32 {
+		return embeddedDeltaPayload{}, errors.New("crc32 checksum mismatch")
+	}
+	var payload embeddedDeltaPayload
+	if err := json.Unmarshal(frame.Payload, &payload); err != nil {
+		return embeddedDeltaPayload{}, err
+	}
+	return payload, nil
+}
+
+func (s *EmbeddedStore) applyEntryLocked(e walEntry) {
 	switch e.Kind {
 	case "artifact":
 		var rec ArtifactRecord
 		if json.Unmarshal(e.Data, &rec) == nil && rec.Artifact.ContentHash != "" {
-			s.artifacts[rec.Artifact.ContentHash] = rec
+			s.artifacts[rec.Artifact.ContentHash] = cloneArtifactRecord(rec)
 		}
 	case "attestation":
 		var att v1.Attestation
-		if json.Unmarshal(e.Data, &att) == nil {
+		if json.Unmarshal(e.Data, &att) == nil && att.ContentHash != "" {
 			if att.ID != "" {
-				if seenAtt[att.ID] {
+				if s.seenAtt[att.ID] {
 					return
 				}
-				seenAtt[att.ID] = true
+				s.seenAtt[att.ID] = true
 			}
-			s.attestations[att.ContentHash] = append(s.attestations[att.ContentHash], att)
+			s.attestations[att.ContentHash] = append(s.attestations[att.ContentHash], cloneAttestation(att))
 		}
 	case "route":
 		var rt v1.AliasRoute
@@ -234,12 +325,12 @@ func (s *EmbeddedStore) applyEntryLocked(e walEntry, seenAtt map[string]bool) {
 	case "snapshot":
 		var snap v1.ForensicSnapshot
 		if json.Unmarshal(e.Data, &snap) == nil && snap.IncidentID != "" {
-			s.snapshots[snap.IncidentID] = snap
+			s.snapshots[snap.IncidentID] = cloneSnapshot(snap)
 		}
 	case "run":
 		var run v1.EvolutionRun
 		if json.Unmarshal(e.Data, &run) == nil && run.RunID != "" {
-			s.runs[run.RunID] = run
+			s.runs[run.RunID] = cloneEvolutionRun(run)
 		}
 	case "skill":
 		var sk v1.SkillSpec
@@ -252,7 +343,7 @@ func (s *EmbeddedStore) applyEntryLocked(e walEntry, seenAtt map[string]bool) {
 			if existing, ok := s.outbox[ob.Event.ID]; ok && existing.Status == OutboxStatusDispatched && ob.Status != OutboxStatusDispatched {
 				return
 			}
-			s.outbox[ob.Event.ID] = ob
+			s.outbox[ob.Event.ID] = cloneOutboxRecord(ob)
 		}
 	}
 }
@@ -269,15 +360,18 @@ func (s *EmbeddedStore) commitDeltaLocked(records ...walRecord) error {
 		}
 		entries = append(entries, walEntry{Kind: r.kind, Data: raw})
 	}
-	batchRaw, err := json.Marshal(entries)
+	nextSeq := s.seq + 1
+	payload := embeddedDeltaPayload{
+		Seq:   nextSeq,
+		Batch: entries,
+	}
+	payloadRaw, err := json.Marshal(payload)
 	if err != nil {
 		return err
 	}
-	nextSeq := s.seq + 1
 	frame := embeddedDeltaFrame{
-		CRC32: crc32.ChecksumIEEE(batchRaw),
-		Seq:   nextSeq,
-		Batch: entries,
+		CRC32:   crc32.ChecksumIEEE(payloadRaw),
+		Payload: payloadRaw,
 	}
 	line, err := json.Marshal(frame)
 	if err != nil {
@@ -363,8 +457,19 @@ func (s *EmbeddedStore) compactLocked() error {
 		_ = os.Remove(tmpPath)
 		return err
 	}
-	if err := os.WriteFile(s.deltaPath, nil, 0o644); err != nil {
+
+	df, err := os.OpenFile(s.deltaPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o644)
+	if err != nil {
 		return err
+	}
+	if !s.cfg.DisableFsync {
+		if syncErr := df.Sync(); syncErr != nil {
+			_ = df.Close()
+			return syncErr
+		}
+	}
+	if cErr := df.Close(); cErr != nil {
+		return cErr
 	}
 	s.opsSinceComp = 0
 	return nil
@@ -372,7 +477,11 @@ func (s *EmbeddedStore) compactLocked() error {
 
 func (s *EmbeddedStore) maybeAutoCompactLocked() {
 	if s.cfg.AutoCompactOps > 0 && s.opsSinceComp >= s.cfg.AutoCompactOps {
-		_ = s.compactLocked()
+		if err := s.compactLocked(); err != nil {
+			slog.Warn("embedded store auto-compact failed", "error", err)
+			// 重置计数以退避，避免磁盘故障时每次写入均重复失败刷盘
+			s.opsSinceComp = 0
+		}
 	}
 }
 
@@ -380,31 +489,43 @@ func (s *EmbeddedStore) PutArtifact(rec ArtifactRecord, outbox *cloudevents.Even
 	if strings.TrimSpace(rec.Artifact.ContentHash) == "" {
 		return errors.New("artifact content_hash is required")
 	}
+	if outbox != nil && strings.TrimSpace(outbox.ID) == "" {
+		return errors.New("outbox event id is required")
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if _, exists := s.artifacts[rec.Artifact.ContentHash]; exists {
 		return fmt.Errorf("artifact %s already exists (immutable ledger)", rec.Artifact.ContentHash)
 	}
+	if outbox != nil {
+		if _, exists := s.outbox[outbox.ID]; exists {
+			return fmt.Errorf("outbox event %s already exists", outbox.ID)
+		}
+	}
 	now := time.Now().UTC()
-	rec.UpdatedAt = now
-	batch := []walRecord{{kind: "artifact", payload: rec}}
+	stored := cloneArtifactRecord(rec)
+	if stored.Artifact.CreatedAt.IsZero() {
+		stored.Artifact.CreatedAt = now
+	}
+	stored.UpdatedAt = now
+	batch := []walRecord{{kind: "artifact", payload: stored}}
 	var ob *OutboxRecord
 	if outbox != nil {
-		recOb := OutboxRecord{
+		recOb := cloneOutboxRecord(OutboxRecord{
 			Event:     *outbox,
 			Status:    OutboxStatusPending,
 			CreatedAt: now,
 			UpdatedAt: now,
-		}
+		})
 		ob = &recOb
 		batch = append(batch, walRecord{kind: "outbox", payload: recOb})
 	}
 	if err := s.commitDeltaLocked(batch...); err != nil {
 		return err
 	}
-	s.artifacts[rec.Artifact.ContentHash] = rec
+	s.artifacts[stored.Artifact.ContentHash] = stored
 	if ob != nil {
-		s.outbox[outbox.ID] = *ob
+		s.outbox[ob.Event.ID] = *ob
 	}
 	s.maybeAutoCompactLocked()
 	return nil
@@ -414,7 +535,10 @@ func (s *EmbeddedStore) GetArtifact(contentHash string) (ArtifactRecord, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	rec, ok := s.artifacts[contentHash]
-	return rec, ok
+	if !ok {
+		return ArtifactRecord{}, false
+	}
+	return cloneArtifactRecord(rec), true
 }
 
 func (s *EmbeddedStore) ListArtifacts() []ArtifactRecord {
@@ -422,7 +546,7 @@ func (s *EmbeddedStore) ListArtifacts() []ArtifactRecord {
 	defer s.mu.RUnlock()
 	out := make([]ArtifactRecord, 0, len(s.artifacts))
 	for _, r := range s.artifacts {
-		out = append(out, r)
+		out = append(out, cloneArtifactRecord(r))
 	}
 	sort.Slice(out, func(i, j int) bool {
 		return out[i].Artifact.CreatedAt.After(out[j].Artifact.CreatedAt)
@@ -431,6 +555,9 @@ func (s *EmbeddedStore) ListArtifacts() []ArtifactRecord {
 }
 
 func (s *EmbeddedStore) UpdateArtifactState(contentHash string, to model.ArtifactState, att *v1.Attestation, outbox *cloudevents.Event) (ArtifactRecord, error) {
+	if outbox != nil && strings.TrimSpace(outbox.ID) == "" {
+		return ArtifactRecord{}, errors.New("outbox event id is required")
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	rec, ok := s.artifacts[contentHash]
@@ -443,39 +570,64 @@ func (s *EmbeddedStore) UpdateArtifactState(contentHash string, to model.Artifac
 	if err := model.ValidateArtifactTransition(rec.State, to); err != nil {
 		return ArtifactRecord{}, err
 	}
-	if att != nil && att.ContentHash != "" && att.ContentHash != contentHash {
-		return ArtifactRecord{}, fmt.Errorf("attestation foreign key mismatch: %s != %s", att.ContentHash, contentHash)
-	}
+
 	now := time.Now().UTC()
-	rec.State = to
-	rec.UpdatedAt = now
-	batch := []walRecord{{kind: "artifact", payload: rec}}
+	var attCopy *v1.Attestation
 	if att != nil {
-		batch = append(batch, walRecord{kind: "attestation", payload: *att})
+		c := cloneAttestation(*att)
+		if strings.TrimSpace(c.ID) == "" {
+			return ArtifactRecord{}, errors.New("attestation id is required")
+		}
+		if s.seenAtt[c.ID] {
+			return ArtifactRecord{}, fmt.Errorf("attestation id %s already exists", c.ID)
+		}
+		if strings.TrimSpace(c.ContentHash) == "" {
+			c.ContentHash = contentHash
+		} else if c.ContentHash != contentHash {
+			return ArtifactRecord{}, fmt.Errorf("attestation foreign key mismatch: %s != %s", c.ContentHash, contentHash)
+		}
+		if c.IssuedAt.IsZero() {
+			c.IssuedAt = now
+		}
+		attCopy = &c
+	}
+	if outbox != nil {
+		if _, exists := s.outbox[outbox.ID]; exists {
+			return ArtifactRecord{}, fmt.Errorf("outbox event %s already exists", outbox.ID)
+		}
+	}
+
+	updated := cloneArtifactRecord(rec)
+	updated.State = to
+	updated.UpdatedAt = now
+	batch := []walRecord{{kind: "artifact", payload: updated}}
+	if attCopy != nil {
+		batch = append(batch, walRecord{kind: "attestation", payload: *attCopy})
 	}
 	var ob *OutboxRecord
 	if outbox != nil {
-		recOb := OutboxRecord{
+		recOb := cloneOutboxRecord(OutboxRecord{
 			Event:     *outbox,
 			Status:    OutboxStatusPending,
 			CreatedAt: now,
 			UpdatedAt: now,
-		}
+		})
 		ob = &recOb
 		batch = append(batch, walRecord{kind: "outbox", payload: recOb})
 	}
 	if err := s.commitDeltaLocked(batch...); err != nil {
 		return ArtifactRecord{}, err
 	}
-	s.artifacts[contentHash] = rec
-	if att != nil {
-		s.attestations[contentHash] = append(s.attestations[contentHash], *att)
+	s.artifacts[contentHash] = updated
+	if attCopy != nil {
+		s.seenAtt[attCopy.ID] = true
+		s.attestations[contentHash] = append(s.attestations[contentHash], *attCopy)
 	}
 	if ob != nil {
-		s.outbox[outbox.ID] = *ob
+		s.outbox[ob.Event.ID] = *ob
 	}
 	s.maybeAutoCompactLocked()
-	return rec, nil
+	return cloneArtifactRecord(updated), nil
 }
 
 func (s *EmbeddedStore) ListAttestations(contentHash string) []v1.Attestation {
@@ -483,7 +635,9 @@ func (s *EmbeddedStore) ListAttestations(contentHash string) []v1.Attestation {
 	defer s.mu.RUnlock()
 	list := s.attestations[contentHash]
 	cp := make([]v1.Attestation, len(list))
-	copy(cp, list)
+	for i, a := range list {
+		cp[i] = cloneAttestation(a)
+	}
 	return cp
 }
 
@@ -528,10 +682,11 @@ func (s *EmbeddedStore) PutSnapshot(snap v1.ForensicSnapshot) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if err := s.commitDeltaLocked(walRecord{kind: "snapshot", payload: snap}); err != nil {
+	cp := cloneSnapshot(snap)
+	if err := s.commitDeltaLocked(walRecord{kind: "snapshot", payload: cp}); err != nil {
 		return err
 	}
-	s.snapshots[snap.IncidentID] = snap
+	s.snapshots[cp.IncidentID] = cp
 	s.maybeAutoCompactLocked()
 	return nil
 }
@@ -540,7 +695,10 @@ func (s *EmbeddedStore) GetSnapshot(incidentID string) (v1.ForensicSnapshot, boo
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	snap, ok := s.snapshots[incidentID]
-	return snap, ok
+	if !ok {
+		return v1.ForensicSnapshot{}, false
+	}
+	return cloneSnapshot(snap), true
 }
 
 func (s *EmbeddedStore) LatestSnapshotForHash(failedHash string) (v1.ForensicSnapshot, bool) {
@@ -556,7 +714,10 @@ func (s *EmbeddedStore) LatestSnapshotForHash(failedHash string) (v1.ForensicSna
 			}
 		}
 	}
-	return latest, found
+	if !found {
+		return v1.ForensicSnapshot{}, false
+	}
+	return cloneSnapshot(latest), true
 }
 
 func (s *EmbeddedStore) ListSnapshots() []v1.ForensicSnapshot {
@@ -564,7 +725,7 @@ func (s *EmbeddedStore) ListSnapshots() []v1.ForensicSnapshot {
 	defer s.mu.RUnlock()
 	out := make([]v1.ForensicSnapshot, 0, len(s.snapshots))
 	for _, snap := range s.snapshots {
-		out = append(out, snap)
+		out = append(out, cloneSnapshot(snap))
 	}
 	sort.Slice(out, func(i, j int) bool {
 		return out[i].CapturedAt.After(out[j].CapturedAt)
@@ -578,11 +739,12 @@ func (s *EmbeddedStore) PutEvolutionRun(run v1.EvolutionRun) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	run.UpdatedAt = time.Now().UTC()
-	if err := s.commitDeltaLocked(walRecord{kind: "run", payload: run}); err != nil {
+	cp := cloneEvolutionRun(run)
+	cp.UpdatedAt = time.Now().UTC()
+	if err := s.commitDeltaLocked(walRecord{kind: "run", payload: cp}); err != nil {
 		return err
 	}
-	s.runs[run.RunID] = run
+	s.runs[cp.RunID] = cp
 	s.maybeAutoCompactLocked()
 	return nil
 }
@@ -591,7 +753,10 @@ func (s *EmbeddedStore) GetEvolutionRun(runID string) (v1.EvolutionRun, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	r, ok := s.runs[runID]
-	return r, ok
+	if !ok {
+		return v1.EvolutionRun{}, false
+	}
+	return cloneEvolutionRun(r), true
 }
 
 func (s *EmbeddedStore) ListEvolutionRuns() []v1.EvolutionRun {
@@ -599,7 +764,7 @@ func (s *EmbeddedStore) ListEvolutionRuns() []v1.EvolutionRun {
 	defer s.mu.RUnlock()
 	out := make([]v1.EvolutionRun, 0, len(s.runs))
 	for _, r := range s.runs {
-		out = append(out, r)
+		out = append(out, cloneEvolutionRun(r))
 	}
 	sort.Slice(out, func(i, j int) bool {
 		return out[i].CreatedAt.After(out[j].CreatedAt)
@@ -706,6 +871,11 @@ func (s *EmbeddedStore) TryClaimOutbox(eventID string, ttl time.Duration) bool {
 	now := time.Now().UTC()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	for id, u := range s.outboxLeases {
+		if !u.After(now) {
+			delete(s.outboxLeases, id)
+		}
+	}
 	if until, ok := s.outboxLeases[eventID]; ok && until.After(now) {
 		return false
 	}
@@ -736,15 +906,16 @@ func (s *EmbeddedStore) MarkOutboxDispatched(eventID string) error {
 		return fmt.Errorf("outbox event %s is %s; requeue before marking dispatched", eventID, rec.Status)
 	}
 	now := time.Now().UTC()
-	rec.Status = OutboxStatusDispatched
-	rec.LastError = ""
-	rec.NextAttemptAt = nil
-	rec.UpdatedAt = now
-	rec.DispatchedAt = &now
-	if err := s.commitDeltaLocked(walRecord{kind: "outbox", payload: rec}); err != nil {
+	cp := cloneOutboxRecord(rec)
+	cp.Status = OutboxStatusDispatched
+	cp.LastError = ""
+	cp.NextAttemptAt = nil
+	cp.UpdatedAt = now
+	cp.DispatchedAt = &now
+	if err := s.commitDeltaLocked(walRecord{kind: "outbox", payload: cp}); err != nil {
 		return err
 	}
-	s.outbox[eventID] = rec
+	s.outbox[eventID] = cp
 	s.maybeAutoCompactLocked()
 	return nil
 }
@@ -760,23 +931,24 @@ func (s *EmbeddedStore) RecordOutboxFailure(eventID, lastErr string, nextAttempt
 		return cloneOutboxRecord(rec), nil
 	}
 	now := time.Now().UTC()
-	rec.RetryCount++
-	rec.LastError = lastErr
-	rec.UpdatedAt = now
-	if maxRetries > 0 && rec.RetryCount >= maxRetries {
-		rec.Status = OutboxStatusDeadLetter
-		rec.NextAttemptAt = nil
+	cp := cloneOutboxRecord(rec)
+	cp.RetryCount++
+	cp.LastError = lastErr
+	cp.UpdatedAt = now
+	if maxRetries > 0 && cp.RetryCount >= maxRetries {
+		cp.Status = OutboxStatusDeadLetter
+		cp.NextAttemptAt = nil
 	} else {
-		rec.Status = OutboxStatusPending
+		cp.Status = OutboxStatusPending
 		t := nextAttempt.UTC()
-		rec.NextAttemptAt = &t
+		cp.NextAttemptAt = &t
 	}
-	if err := s.commitDeltaLocked(walRecord{kind: "outbox", payload: rec}); err != nil {
+	if err := s.commitDeltaLocked(walRecord{kind: "outbox", payload: cp}); err != nil {
 		return OutboxRecord{}, err
 	}
-	s.outbox[eventID] = rec
+	s.outbox[eventID] = cp
 	s.maybeAutoCompactLocked()
-	return cloneOutboxRecord(rec), nil
+	return cloneOutboxRecord(cp), nil
 }
 
 func (s *EmbeddedStore) RequeueDeadLetter(eventID string) (OutboxRecord, error) {
@@ -790,15 +962,16 @@ func (s *EmbeddedStore) RequeueDeadLetter(eventID string) (OutboxRecord, error) 
 		return OutboxRecord{}, fmt.Errorf("outbox event %s is %s, not %s", eventID, rec.Status, OutboxStatusDeadLetter)
 	}
 	now := time.Now().UTC()
-	rec.Status = OutboxStatusPending
-	rec.RetryCount = 0
-	rec.LastError = ""
-	rec.NextAttemptAt = nil
-	rec.UpdatedAt = now
-	if err := s.commitDeltaLocked(walRecord{kind: "outbox", payload: rec}); err != nil {
+	cp := cloneOutboxRecord(rec)
+	cp.Status = OutboxStatusPending
+	cp.RetryCount = 0
+	cp.LastError = ""
+	cp.NextAttemptAt = nil
+	cp.UpdatedAt = now
+	if err := s.commitDeltaLocked(walRecord{kind: "outbox", payload: cp}); err != nil {
 		return OutboxRecord{}, err
 	}
-	s.outbox[eventID] = rec
+	s.outbox[eventID] = cp
 	s.maybeAutoCompactLocked()
-	return cloneOutboxRecord(rec), nil
+	return cloneOutboxRecord(cp), nil
 }

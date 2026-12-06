@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/evoregistry/evoregistry/internal/model"
+	"github.com/evoregistry/evoregistry/internal/runtime"
 	v1 "github.com/evoregistry/evoregistry/pkg/api/v1"
 	"github.com/evoregistry/evoregistry/pkg/cloudevents"
 )
@@ -29,8 +30,20 @@ type stubDBState struct {
 	artifacts    map[string]stubArtifactRow
 	attestations []stubAttRow
 	routes       map[string]v1.AliasRoute
+	snapshots    map[string]stubSnapshotRow
+	runs         map[string]stubRunRow
 	outbox       map[string]stubOutboxRow
 	skills       map[string]v1.SkillSpec
+}
+
+type stubSnapshotRow struct {
+	snap   v1.ForensicSnapshot
+	nullEx bool
+}
+
+type stubRunRow struct {
+	run          v1.EvolutionRun
+	nullFeedback bool
 }
 
 type stubArtifactRow struct {
@@ -58,6 +71,8 @@ func newStubDB(dialect SQLDialect) *sql.DB {
 	st := &stubDBState{
 		artifacts: make(map[string]stubArtifactRow),
 		routes:    make(map[string]v1.AliasRoute),
+		snapshots: make(map[string]stubSnapshotRow),
+		runs:      make(map[string]stubRunRow),
 		outbox:    make(map[string]stubOutboxRow),
 		skills:    make(map[string]v1.SkillSpec),
 	}
@@ -97,6 +112,9 @@ func (c *stubConn) ExecContext(_ context.Context, query string, args []driver.Na
 		return driver.RowsAffected(0), nil
 	case strings.HasPrefix(q, "INSERT INTO artifacts"):
 		h := args[0].Value.(string)
+		if _, exists := c.state.artifacts[h]; exists {
+			return driver.RowsAffected(0), nil
+		}
 		c.state.artifacts[h] = stubArtifactRow{
 			artJSON:   args[8].Value.(string),
 			state:     args[6].Value.(string),
@@ -177,6 +195,64 @@ func (c *stubConn) ExecContext(_ context.Context, query string, args []driver.Na
 		_ = json.Unmarshal([]byte(args[2].Value.(string)), &sk)
 		c.state.skills[sk.Name] = sk
 		return driver.RowsAffected(1), nil
+	case strings.HasPrefix(q, "INSERT INTO alias_routes"):
+		rt := v1.AliasRoute{
+			AliasURI:      args[0].Value.(string),
+			ToolName:      args[1].Value.(string),
+			PrimaryHash:   args[2].Value.(string),
+			CandidateHash: args[3].Value.(string),
+			FallbackHash:  args[4].Value.(string),
+			Mode:          args[5].Value.(string),
+			CanaryWeight:  int(args[6].Value.(int64)),
+			SideEffect:    v1.SideEffectLevel(args[7].Value.(string)),
+			UpdatedAt:     args[8].Value.(time.Time),
+		}
+		c.state.routes[rt.AliasURI] = rt
+		return driver.RowsAffected(1), nil
+	case strings.HasPrefix(q, "INSERT INTO forensic_snapshots"):
+		var inPayload map[string]any
+		_ = json.Unmarshal([]byte(args[4].Value.(string)), &inPayload)
+		var ex *v1.HTTPExchange
+		if rawEx := args[7].Value.(string); rawEx != "" {
+			var parsed v1.HTTPExchange
+			if json.Unmarshal([]byte(rawEx), &parsed) == nil {
+				ex = &parsed
+			}
+		}
+		snap := v1.ForensicSnapshot{
+			IncidentID:     args[0].Value.(string),
+			ToolName:       args[1].Value.(string),
+			FailedHash:     args[2].Value.(string),
+			ErrorSignature: args[3].Value.(string),
+			InputPayload:   inPayload,
+			ErrorType:      args[5].Value.(string),
+			StackTrace:     args[6].Value.(string),
+			HTTPExchange:   ex,
+			CapturedAt:     args[8].Value.(time.Time),
+		}
+		c.state.snapshots[snap.IncidentID] = stubSnapshotRow{snap: snap, nullEx: snap.HTTPExchange == nil}
+		return driver.RowsAffected(1), nil
+	case strings.HasPrefix(q, "INSERT INTO evolution_runs"):
+		var cand, proc []string
+		_ = json.Unmarshal([]byte(args[8].Value.(string)), &cand)
+		_ = json.Unmarshal([]byte(args[9].Value.(string)), &proc)
+		run := v1.EvolutionRun{
+			RunID:             args[0].Value.(string),
+			LockKey:           args[1].Value.(string),
+			ToolName:          args[2].Value.(string),
+			AliasURI:          args[3].Value.(string),
+			ParentHash:        args[4].Value.(string),
+			SnapshotID:        args[5].Value.(string),
+			State:             args[6].Value.(string),
+			AttemptCount:      int(args[7].Value.(int64)),
+			CandidateHashes:   cand,
+			ProcessedEventIDs: proc,
+			LastFeedback:      args[10].Value.(string),
+			CreatedAt:         args[11].Value.(time.Time),
+			UpdatedAt:         args[12].Value.(time.Time),
+		}
+		c.state.runs[run.RunID] = stubRunRow{run: run, nullFeedback: run.LastFeedback == ""}
+		return driver.RowsAffected(1), nil
 	}
 	return driver.RowsAffected(0), nil
 }
@@ -206,6 +282,62 @@ func (c *stubConn) QueryContext(_ context.Context, query string, args []driver.N
 			return &stubRows{cols: []string{"artifact_json", "state"}, rows: [][]driver.Value{{r.artJSON, r.state}}}, nil
 		}
 		return &stubRows{cols: []string{"artifact_json", "state"}}, nil
+	case strings.HasPrefix(q, "SELECT artifact_json, state, updated_at FROM artifacts"):
+		var rows [][]driver.Value
+		for _, r := range c.state.artifacts {
+			rows = append(rows, []driver.Value{r.artJSON, r.state, r.updatedAt})
+		}
+		return &stubRows{cols: []string{"artifact_json", "state", "updated_at"}, rows: rows}, nil
+	case strings.HasPrefix(q, "SELECT alias_uri, tool_name, primary_hash, candidate_hash, fallback_hash, mode, canary_weight, side_effect_level, updated_at FROM alias_routes WHERE alias_uri"):
+		uri := args[0].Value.(string)
+		if r, ok := c.state.routes[uri]; ok {
+			return &stubRows{
+				cols: []string{"alias_uri", "tool_name", "primary_hash", "candidate_hash", "fallback_hash", "mode", "canary_weight", "side_effect_level", "updated_at"},
+				rows: [][]driver.Value{{r.AliasURI, r.ToolName, r.PrimaryHash, nil, nil, r.Mode, int64(r.CanaryWeight), string(r.SideEffect), r.UpdatedAt}},
+			}, nil
+		}
+		return &stubRows{cols: []string{"alias_uri", "tool_name", "primary_hash", "candidate_hash", "fallback_hash", "mode", "canary_weight", "side_effect_level", "updated_at"}}, nil
+	case strings.HasPrefix(q, "SELECT alias_uri, tool_name, primary_hash, candidate_hash, fallback_hash, mode, canary_weight, side_effect_level, updated_at FROM alias_routes"):
+		var rows [][]driver.Value
+		for _, r := range c.state.routes {
+			rows = append(rows, []driver.Value{r.AliasURI, r.ToolName, r.PrimaryHash, r.CandidateHash, r.FallbackHash, r.Mode, int64(r.CanaryWeight), string(r.SideEffect), r.UpdatedAt})
+		}
+		return &stubRows{cols: []string{"alias_uri", "tool_name", "primary_hash", "candidate_hash", "fallback_hash", "mode", "canary_weight", "side_effect_level", "updated_at"}, rows: rows}, nil
+	case strings.HasPrefix(q, "SELECT incident_id, tool_name, failed_hash, error_signature, redacted_input_json, error_type, stack_trace, http_exchange_json, captured_at FROM forensic_snapshots"):
+		var rows [][]driver.Value
+		for _, row := range c.state.snapshots {
+			s := row.snap
+			if strings.Contains(q, "WHERE incident_id =") && s.IncidentID != args[0].Value.(string) {
+				continue
+			}
+			if strings.Contains(q, "WHERE failed_hash =") && s.FailedHash != args[0].Value.(string) {
+				continue
+			}
+			inB, _ := json.Marshal(s.InputPayload)
+			var exV any
+			if !row.nullEx && s.HTTPExchange != nil {
+				exB, _ := json.Marshal(s.HTTPExchange)
+				exV = string(exB)
+			}
+			rows = append(rows, []driver.Value{s.IncidentID, s.ToolName, s.FailedHash, s.ErrorSignature, string(inB), s.ErrorType, nil, exV, s.CapturedAt})
+		}
+		return &stubRows{cols: []string{"incident_id", "tool_name", "failed_hash", "error_signature", "redacted_input_json", "error_type", "stack_trace", "http_exchange_json", "captured_at"}, rows: rows}, nil
+	case strings.HasPrefix(q, "SELECT run_id, lock_key, tool_name, alias_uri, parent_hash, snapshot_id, state, attempt_count, candidate_hashes, processed_event_ids_json, last_feedback, created_at, updated_at FROM evolution_runs"):
+		var rows [][]driver.Value
+		for _, row := range c.state.runs {
+			r := row.run
+			if strings.Contains(q, "WHERE run_id =") && r.RunID != args[0].Value.(string) {
+				continue
+			}
+			candB, _ := json.Marshal(r.CandidateHashes)
+			procB, _ := json.Marshal(r.ProcessedEventIDs)
+			var fbV any
+			if !row.nullFeedback {
+				fbV = r.LastFeedback
+			}
+			rows = append(rows, []driver.Value{r.RunID, r.LockKey, r.ToolName, r.AliasURI, r.ParentHash, r.SnapshotID, r.State, int64(r.AttemptCount), string(candB), string(procB), fbV, r.CreatedAt, r.UpdatedAt})
+		}
+		return &stubRows{cols: []string{"run_id", "lock_key", "tool_name", "alias_uri", "parent_hash", "snapshot_id", "state", "attempt_count", "candidate_hashes", "processed_event_ids_json", "last_feedback", "created_at", "updated_at"}, rows: rows}, nil
 	case strings.HasPrefix(q, "SELECT id, content_hash, stage, verdict, summary, details_json, issued_by, issued_at FROM attestations"):
 		h := args[0].Value.(string)
 		var rows [][]driver.Value
@@ -238,19 +370,24 @@ func (c *stubConn) QueryContext(_ context.Context, query string, args []driver.N
 			}, nil
 		}
 		return &stubRows{cols: []string{"payload_json", "status", "retry_count", "last_error", "next_attempt_at", "created_at", "updated_at", "dispatched_at"}}, nil
-	case strings.HasPrefix(q, "SELECT payload_json, status, retry_count, last_error, next_attempt_at, created_at, updated_at, dispatched_at FROM outbox_events WHERE status"):
+	case strings.HasPrefix(q, "SELECT payload_json, status, retry_count, last_error, next_attempt_at, created_at, updated_at, dispatched_at FROM outbox_events"):
 		var rows [][]driver.Value
 		for _, r := range c.state.outbox {
-			if r.status == OutboxStatusPending {
-				var nextV, dispV driver.Value
-				if r.nextAttempt != nil {
-					nextV = *r.nextAttempt
-				}
-				if r.dispatchedAt != nil {
-					dispV = *r.dispatchedAt
-				}
-				rows = append(rows, []driver.Value{r.payloadJSON, r.status, int64(r.retryCount), r.lastError, nextV, r.createdAt, r.updatedAt, dispV})
+			if strings.Contains(q, "WHERE status =") && r.status != OutboxStatusPending {
+				continue
 			}
+			var nextV, dispV driver.Value
+			if r.nextAttempt != nil {
+				nextV = *r.nextAttempt
+			}
+			if r.dispatchedAt != nil {
+				dispV = *r.dispatchedAt
+			}
+			var errV driver.Value
+			if r.lastError != "" {
+				errV = r.lastError
+			}
+			rows = append(rows, []driver.Value{r.payloadJSON, r.status, int64(r.retryCount), errV, nextV, r.createdAt, r.updatedAt, dispV})
 		}
 		return &stubRows{cols: []string{"payload_json", "status", "retry_count", "last_error", "next_attempt_at", "created_at", "updated_at", "dispatched_at"}, rows: rows}, nil
 	case strings.HasPrefix(q, "SELECT spec_json FROM skills WHERE name"):
@@ -260,6 +397,13 @@ func (c *stubConn) QueryContext(_ context.Context, query string, args []driver.N
 			return &stubRows{cols: []string{"spec_json"}, rows: [][]driver.Value{{string(b)}}}, nil
 		}
 		return &stubRows{cols: []string{"spec_json"}}, nil
+	case strings.HasPrefix(q, "SELECT spec_json FROM skills"):
+		var rows [][]driver.Value
+		for _, sk := range c.state.skills {
+			b, _ := json.Marshal(sk)
+			rows = append(rows, []driver.Value{string(b)})
+		}
+		return &stubRows{cols: []string{"spec_json"}, rows: rows}, nil
 	}
 	return &stubRows{}, nil
 }
@@ -305,27 +449,77 @@ func TestSQLStoreSchemaPlaceholdersAndTransactions(t *testing.T) {
 	if err := st.PutArtifact(rec, &evt); err != nil {
 		t.Fatalf("PutArtifact failed: %v", err)
 	}
+	// 重复 PutArtifact 必须通过 ON CONFLICT DO NOTHING 原子拒绝
+	if err := st.PutArtifact(rec, nil); err == nil {
+		t.Fatal("expected duplicate PutArtifact conflict")
+	}
+	if arts := st.ListArtifacts(); len(arts) != 1 {
+		t.Fatalf("expected 1 artifact in ListArtifacts, got %d", len(arts))
+	}
+	// 空主键校验
+	if err := st.PutRoute(v1.AliasRoute{AliasURI: ""}); err == nil {
+		t.Fatal("expected empty alias_uri error")
+	}
+	if err := st.PutSnapshot(v1.ForensicSnapshot{IncidentID: ""}); err == nil {
+		t.Fatal("expected empty incident_id error")
+	}
+	if err := st.PutEvolutionRun(v1.EvolutionRun{RunID: ""}); err == nil {
+		t.Fatal("expected empty run_id error")
+	}
+	if err := st.PutSkill(v1.SkillSpec{Name: ""}); err == nil {
+		t.Fatal("expected empty skill name error")
+	}
+
 	if got, ok := st.GetArtifact("sha256:sql-1"); !ok || got.State != model.ArtifactPendingAudit {
 		t.Fatalf("GetArtifact unexpected: ok=%v got=%+v", ok, got)
 	}
 
+	// 空 ContentHash 证明自动回填 + 状态转换验证
 	att := &v1.Attestation{
-		ID:          "att-sql-1",
-		ContentHash: "sha256:sql-1",
-		Stage:       "security_gateway",
-		Verdict:     "passed",
-		Summary:     "ok",
-		IssuedBy:    "test",
-		IssuedAt:    time.Now().UTC(),
+		ID:       "att-sql-1",
+		Stage:    "security_gateway",
+		Verdict:  "passed",
+		Summary:  "ok",
+		IssuedBy: "test",
+		IssuedAt: time.Now().UTC(),
 	}
 	if _, err := st.UpdateArtifactState("sha256:sql-1", model.ArtifactTesting, att, nil); err != nil {
 		t.Fatalf("UpdateArtifactState failed: %v", err)
 	}
-	if atts := st.ListAttestations("sha256:sql-1"); len(atts) != 1 || atts[0].ID != "att-sql-1" {
+	if atts := st.ListAttestations("sha256:sql-1"); len(atts) != 1 || atts[0].ContentHash != "sha256:sql-1" {
 		t.Fatalf("unexpected attestations: %+v", atts)
 	}
 
-	// Outbox 失败 -> dead_letter -> 拒绝直接 dispatched -> Requeue -> dispatched
+	// 路由、可空快照列、可空进化记录与技能列表
+	if err := st.PutRoute(v1.AliasRoute{AliasURI: "tool:sql_demo@stable", ToolName: "tool:sql_demo", PrimaryHash: "sha256:sql-1", Mode: string(model.RouteModeDirect)}); err != nil {
+		t.Fatal(err)
+	}
+	if r, ok := st.GetRoute("tool:sql_demo@stable"); !ok || r.PrimaryHash != "sha256:sql-1" {
+		t.Fatalf("GetRoute with NULL candidate/fallback failed: ok=%v r=%+v", ok, r)
+	}
+	if len(st.ListRoutes()) != 1 {
+		t.Fatalf("expected 1 route")
+	}
+	if err := st.PutSnapshot(v1.ForensicSnapshot{IncidentID: "inc-sql-1", ToolName: "tool:sql_demo", FailedHash: "sha256:sql-1", ErrorSignature: "sig", CapturedAt: time.Now().UTC()}); err != nil {
+		t.Fatal(err)
+	}
+	if snap, ok := st.LatestSnapshotForHash("sha256:sql-1"); !ok || snap.IncidentID != "inc-sql-1" {
+		t.Fatalf("LatestSnapshotForHash failed with NULL http_exchange_json: ok=%v snap=%+v", ok, snap)
+	}
+	if len(st.ListSnapshots()) != 1 {
+		t.Fatal("expected 1 snapshot")
+	}
+	if err := st.PutEvolutionRun(v1.EvolutionRun{RunID: "run-sql-1", ToolName: "tool:sql_demo", ParentHash: "sha256:sql-1", State: string(model.RunOpen)}); err != nil {
+		t.Fatal(err)
+	}
+	if run, ok := st.GetEvolutionRun("run-sql-1"); !ok || run.RunID != "run-sql-1" {
+		t.Fatalf("GetEvolutionRun with NULL last_feedback failed: ok=%v run=%+v", ok, run)
+	}
+	if len(st.ListEvolutionRuns()) != 1 {
+		t.Fatal("expected 1 evolution run")
+	}
+
+	// Outbox 失败 -> dead_letter -> 拒绝直接 dispatched -> Requeue -> lease过滤 -> dispatched
 	obFail, err := st.RecordOutboxFailure(evt.ID, "boom", time.Now().UTC().Add(time.Second), 1)
 	if err != nil || obFail.Status != OutboxStatusDeadLetter {
 		t.Fatalf("expected dead_letter, got ob=%+v err=%v", obFail, err)
@@ -335,6 +529,19 @@ func TestSQLStoreSchemaPlaceholdersAndTransactions(t *testing.T) {
 	}
 	if _, err := st.RequeueDeadLetter(evt.ID); err != nil {
 		t.Fatal(err)
+	}
+	if !st.TryClaimOutbox(evt.ID, time.Minute) {
+		t.Fatal("expected TryClaimOutbox true")
+	}
+	if pending := st.ListPendingOutbox(time.Now().UTC()); len(pending) != 0 {
+		t.Fatalf("expected claimed event hidden, got %+v", pending)
+	}
+	st.ReleaseOutboxClaim(evt.ID)
+	if pending := st.ListPendingOutbox(time.Now().UTC()); len(pending) != 1 {
+		t.Fatalf("expected 1 pending event after release, got %d", len(pending))
+	}
+	if len(st.ListOutbox()) != 1 {
+		t.Fatal("expected 1 outbox record in ListOutbox")
 	}
 	if err := st.MarkOutboxDispatched(evt.ID); err != nil {
 		t.Fatal(err)
@@ -346,20 +553,26 @@ func TestSQLStoreSchemaPlaceholdersAndTransactions(t *testing.T) {
 	if sk, ok := st.GetSkill("skill:sql"); !ok || sk.Name != "skill:sql" {
 		t.Fatalf("GetSkill failed: ok=%v sk=%+v", ok, sk)
 	}
+	if len(st.ListSkills()) != 1 {
+		t.Fatal("expected 1 skill")
+	}
 
-	// PostgreSQL 方言占位符 $1,$2 转换校验
+	// PostgreSQL 方言占位符 $1,$2 转换校验（引号字面量中的 ? 保持不变）
 	pgStore := NewSQLStore(nil, DialectPostgres)
-	if got := pgStore.rebind("SELECT * FROM a WHERE x = ? AND y = ?"); got != "SELECT * FROM a WHERE x = $1 AND y = $2" {
+	if got := pgStore.rebind("SELECT * FROM a WHERE x = ? AND note = 'why?' AND y = ?"); got != "SELECT * FROM a WHERE x = $1 AND note = 'why?' AND y = $2" {
 		t.Fatalf("unexpected postgres rebind: %q", got)
 	}
 
 	// 若宿主机有 python sqlite3，使用隔离态 python -I 在内存库执行真实 SQLite DDL 校验语法 100% 合法
-	if pyPath, err := exec.LookPath("python"); err == nil {
+	if pyPath, err := runtime.FindPythonBinary(); err == nil {
 		ddl := strings.Join(SchemaStatements(DialectSQLite), ";\n") + ";"
 		cmd := exec.Command(pyPath, "-I", "-c", "import sqlite3, sys; conn = sqlite3.connect(':memory:'); conn.executescript(sys.stdin.read()); print('SQLITE_DDL_OK')")
 		cmd.Stdin = strings.NewReader(ddl)
 		if out, err := cmd.CombinedOutput(); err != nil || !strings.Contains(string(out), "SQLITE_DDL_OK") {
 			t.Fatalf("real sqlite3 DDL validation failed: err=%v out=%s", err, string(out))
 		}
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("SQLStore.Close failed: %v", err)
 	}
 }

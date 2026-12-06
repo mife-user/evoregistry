@@ -8,12 +8,15 @@ import (
 
 // Config 定义单二进制多模式启动参数。
 type Config struct {
-	Mode               string
-	ListenAddr         string
-	StorageDriver      string // "memory_wal" | "embedded"
-	WALPath            string
-	DataDir            string
-	EnableConsole      bool
+	Mode                   string
+	ListenAddr             string
+	StorageDriver          string // "memory_wal" | "embedded"
+	StorageDSN             string
+	WALPath                string
+	DataDir                string
+	EmbeddedAutoCompactOps int
+	EmbeddedDisableFsync   bool
+	EnableConsole          bool
 	ExecutorMode       string // "mock" | "subprocess" | "container"
 	ContainerEngine    string // "auto" | "docker" | "podman"
 	ContainerNetwork   string

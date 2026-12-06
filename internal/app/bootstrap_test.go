@@ -1039,4 +1039,28 @@ func TestNewAllInOneEmbeddedStorageRestartAndInvalidDriver(t *testing.T) {
 	if len(app2.Router.ListRoutes()) == 0 {
 		t.Fatal("expected seeded route restored from embedded store")
 	}
+	if err := app2.Close(context.Background()); err != nil {
+		t.Fatalf("app2.Close failed: %v", err)
+	}
+
+	// 验证 LoadConfigFile -> NewAllInOne 完整集成以及 Close 自动关闭实现 io.Closer 的 Store
+	cfgDir := t.TempDir()
+	yamlPath := filepath.Join(cfgDir, "evo.yaml")
+	embDir := filepath.Join(cfgDir, "emb-data")
+	yamlBody := "mode: standalone\nserver:\n  addr: 127.0.0.1:0\n  admin_token: yaml-secret\nstorage:\n  driver: embedded\n  data_dir: " +
+		filepath.ToSlash(embDir) + "\n  auto_compact_ops: 8\n  disable_fsync: true\n"
+	if err := os.WriteFile(yamlPath, []byte(yamlBody), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	loadedCfg, err := config.LoadConfigFile(yamlPath)
+	if err != nil {
+		t.Fatalf("LoadConfigFile failed: %v", err)
+	}
+	yamlApp, err := NewAllInOne(loadedCfg)
+	if err != nil {
+		t.Fatalf("NewAllInOne from YAML failed: %v", err)
+	}
+	if err := yamlApp.Close(context.Background()); err != nil {
+		t.Fatalf("yamlApp.Close failed: %v", err)
+	}
 }

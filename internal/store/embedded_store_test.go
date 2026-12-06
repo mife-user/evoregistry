@@ -95,7 +95,7 @@ func TestEmbeddedStoreRelationalConstraintsCRC32CompactAndRecovery(t *testing.T)
 		t.Fatalf("expected truncated delta.wal after Compact, err=%v size=%v", err, deltaInfo)
 	}
 
-	// 压缩后再增量写入一条新状态与死信记录，并人为追加 CRC32 损坏帧（位翻转/断电残行）
+	// 压缩后再增量写入一条新状态，并人为追加 CRC32 损坏的末尾残帧（无换行符）
 	if _, err := st1.UpdateArtifactState("sha256:emb-v1", model.ArtifactActive, nil, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -103,11 +103,11 @@ func TestEmbeddedStoreRelationalConstraintsCRC32CompactAndRecovery(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, _ = f.WriteString(`{"crc32":12345,"seq":999,"batch":[{"kind":"route","data":{"alias_uri":"evil"}}]}` + "\n")
-	_, _ = f.WriteString(`{"crc32":999,"seq":1000`)
+	// 末尾无换行的断电残帧应被安全忽略并补齐换行
+	_, _ = f.WriteString(`{"crc32":999,"payload":{"seq":1000`)
 	_ = f.Close()
 
-	// 重启恢复：从 snapshot.json + delta.wal 完整还原全部 7 张表并过滤损坏帧
+	// 重启恢复：从 snapshot.json + delta.wal 完整还原全部 7 张表并自动修复末尾换行
 	st2, err := NewEmbeddedStore(EmbeddedConfig{DataDir: dataDir, DisableFsync: true})
 	if err != nil {
 		t.Fatalf("recover EmbeddedStore failed: %v", err)
@@ -118,14 +118,148 @@ func TestEmbeddedStoreRelationalConstraintsCRC32CompactAndRecovery(t *testing.T)
 	if atts := st2.ListAttestations("sha256:emb-v1"); len(atts) != 1 || atts[0].ID != "att-ok" {
 		t.Fatalf("expected 1 attestation restored, got %+v", atts)
 	}
-	if _, ok := st2.GetRoute("evil"); ok {
-		t.Fatal("expected CRC-corrupted delta frame to be rejected")
-	}
 	if sk, ok := st2.GetSkill("skill:emb"); !ok || sk.ContentHash != "sha256:sk-1" {
 		t.Fatalf("expected skill restored from snapshot, got ok=%v sk=%+v", ok, sk)
 	}
 	if ob, ok := st2.GetOutbox(evt1.ID); !ok || ob.Status != OutboxStatusDispatched {
 		t.Fatalf("expected outbox restored as dispatched, got ok=%v ob=%+v", ok, ob)
+	}
+
+	// 验证换行修复后再次追加写入并二次重启仍完整恢复
+	if err := st2.PutRoute(v1.AliasRoute{AliasURI: "tool:emb_post@stable", ToolName: "tool:emb_post", PrimaryHash: "sha256:emb-v1", Mode: string(model.RouteModeDirect)}); err != nil {
+		t.Fatalf("post-recovery PutRoute failed: %v", err)
+	}
+	st3, err := NewEmbeddedStore(EmbeddedConfig{DataDir: dataDir, DisableFsync: true})
+	if err != nil {
+		t.Fatalf("second recovery failed: %v", err)
+	}
+	if _, ok := st3.GetRoute("tool:emb_post@stable"); !ok {
+		t.Fatal("expected post-recovery write to persist across second restart")
+	}
+}
+
+func TestEmbeddedStoreConstraintsCorruptionAndDeepCopyRace(t *testing.T) {
+	// 1. 0 字节 snapshot.json 必须明确报错（不能静默忽略丢数据）
+	zeroDir := filepath.Join(t.TempDir(), "zero-snap")
+	_ = os.MkdirAll(zeroDir, 0o755)
+	if err := os.WriteFile(filepath.Join(zeroDir, embeddedSnapshotFile), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewEmbeddedStore(EmbeddedConfig{DataDir: zeroDir, DisableFsync: true}); err == nil {
+		t.Fatal("expected error on 0-byte snapshot.json")
+	}
+
+	// 2. 中间帧损坏（包含篡改 Seq 导致 CRC32 失配）必须拒绝启动防止静默丢帧
+	midDir := filepath.Join(t.TempDir(), "mid-corrupt")
+	stMid, err := NewEmbeddedStore(EmbeddedConfig{DataDir: midDir, DisableFsync: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := stMid.PutRoute(v1.AliasRoute{AliasURI: "tool:r1@stable", ToolName: "r1", PrimaryHash: "h1", Mode: string(model.RouteModeDirect)}); err != nil {
+		t.Fatal(err)
+	}
+	deltaFile := filepath.Join(midDir, embeddedDeltaFile)
+	rawDelta, err := os.ReadFile(deltaFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 在有效帧之后追加一个有效帧 + 把第一帧篡改为坏 CRC（使坏帧位于中间行）
+	if err := stMid.PutRoute(v1.AliasRoute{AliasURI: "tool:r2@stable", ToolName: "r2", PrimaryHash: "h2", Mode: string(model.RouteModeDirect)}); err != nil {
+		t.Fatal(err)
+	}
+	corrupted := `{"crc32":12345,"payload":{"seq":99,"batch":[]}}` + "\n" + string(rawDelta)
+	if err := os.WriteFile(deltaFile, []byte(corrupted), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewEmbeddedStore(EmbeddedConfig{DataDir: midDir, DisableFsync: true}); err == nil {
+		t.Fatal("expected error when middle delta frame is corrupted")
+	}
+
+	// 3. 验证 att.ContentHash 空值自动回填、att.ID 唯一性、outbox.ID 唯一性、退避/死信重入、租约过期清理
+	dataDir := filepath.Join(t.TempDir(), "constraints")
+	st, err := NewEmbeddedStore(EmbeddedConfig{DataDir: dataDir, AutoCompactOps: 4, DisableFsync: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	evt := cloudevents.NewEvent(cloudevents.EventArtifactDraftCreated, "test", "sha256:c1", map[string]any{"nested": map[string]any{"k": "v"}})
+	rec := ArtifactRecord{
+		Artifact: v1.ToolArtifact{
+			ContentHash:     "sha256:c1",
+			Name:            "tool:c1",
+			ActorRole:       v1.ActorHuman,
+			SideEffectLevel: v1.SideEffectReadOnly,
+			Contract:        v1.ContractSpec{InputSchema: map[string]any{"type": "object"}},
+			Payload:         v1.ToolPayload{Entrypoint: "main:execute", SourceCode: "def execute(p): return {}"},
+		},
+		State: model.ArtifactPendingAudit,
+	}
+	if err := st.PutArtifact(rec, &evt); err != nil {
+		t.Fatal(err)
+	}
+	// 重复 outbox ID 拒绝
+	if err := st.PutArtifact(ArtifactRecord{
+		Artifact: v1.ToolArtifact{ContentHash: "sha256:c2", Name: "tool:c2", ActorRole: v1.ActorHuman, SideEffectLevel: v1.SideEffectReadOnly, Payload: v1.ToolPayload{Entrypoint: "main:execute", SourceCode: "x"}},
+		State:    model.ArtifactPendingAudit,
+	}, &evt); err == nil {
+		t.Fatal("expected duplicate outbox.ID error")
+	}
+	// att.ContentHash 为空应自动回填并在重启后可查
+	emptyHashAtt := &v1.Attestation{
+		ID:       "att-empty-hash",
+		Stage:    "security_gateway",
+		Verdict:  "passed",
+		Summary:  "backfilled",
+		Details:  map[string]any{"k": "v"},
+		IssuedBy: "test",
+	}
+	if _, err := st.UpdateArtifactState("sha256:c1", model.ArtifactTesting, emptyHashAtt, nil); err != nil {
+		t.Fatalf("expected empty att.ContentHash to backfill, got: %v", err)
+	}
+	// 重复 att.ID 必须拒绝
+	if _, err := st.UpdateArtifactState("sha256:c1", model.ArtifactActive, &v1.Attestation{
+		ID:       "att-empty-hash",
+		Stage:    "sandbox_runner",
+		Verdict:  "passed",
+		Summary:  "dup",
+		IssuedBy: "test",
+	}, nil); err == nil {
+		t.Fatal("expected duplicate attestation.ID error")
+	}
+
+	// Outbox 退避、死信、重入与租约过期清理
+	now := time.Now().UTC()
+	if _, err := st.RecordOutboxFailure(evt.ID, "err1", now.Add(time.Minute), 1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.RequeueDeadLetter(evt.ID); err != nil {
+		t.Fatal(err)
+	}
+	if !st.TryClaimOutbox("expired-evt", time.Nanosecond) {
+		t.Fatal("expected lease claim")
+	}
+	time.Sleep(5 * time.Millisecond)
+	if !st.TryClaimOutbox(evt.ID, time.Second) {
+		t.Fatal("expected live claim")
+	}
+	if pending := st.ListPendingOutbox(time.Now().UTC()); len(pending) != 0 {
+		t.Fatalf("expected leased event hidden from ListPendingOutbox, got %+v", pending)
+	}
+	st.ReleaseOutboxClaim(evt.ID)
+
+	// 验证深拷贝隔离：修改返回值不影响 Store 内部状态且并发 Compact 无 -race
+	got, _ := st.GetArtifact("sha256:c1")
+	got.Artifact.Contract.InputSchema["type"] = "mutated"
+	got2, _ := st.GetArtifact("sha256:c1")
+	if got2.Artifact.Contract.InputSchema["type"] != "object" {
+		t.Fatalf("expected GetArtifact deep copy isolation, got %v", got2.Artifact.Contract.InputSchema["type"])
+	}
+
+	stRestart, err := NewEmbeddedStore(EmbeddedConfig{DataDir: dataDir, DisableFsync: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if atts := stRestart.ListAttestations("sha256:c1"); len(atts) != 1 || atts[0].ContentHash != "sha256:c1" {
+		t.Fatalf("expected backfilled attestation restored after restart, got %+v", atts)
 	}
 }
 

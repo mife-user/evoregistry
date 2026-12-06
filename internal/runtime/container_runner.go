@@ -1,0 +1,643 @@
+package runtime
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	v1 "github.com/evoregistry/evoregistry/pkg/api/v1"
+)
+
+const (
+	defaultContainerTimeout     = 15 * time.Second
+	defaultContainerPythonImage = "python:3.11-slim"
+	defaultContainerNodeImage   = "node:20-slim"
+	defaultContainerUser        = "65534:65534"
+	defaultContainerCPUs        = "1.0"
+	defaultContainerPIDsLimit   = 64
+	defaultContainerTmpfsMB     = 64
+	defaultContainerMemMB       = 256
+	minContainerMemMB           = 32
+	maxContainerMemMB           = 4096
+	containerCleanupTimeout     = 3 * time.Second
+)
+
+var (
+	ociImagePattern    = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/-]*(?::[A-Za-z0-9_.-]+)?(?:@sha256:[a-fA-F0-9]{64})?$`)
+	containerSafeToken = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.:/-]*$`)
+)
+
+// CommandRunner 抽象容器 CLI 执行层，便于在无本地 Docker/Podman Daemon 时通过注入桩执行全量单元测试。
+type CommandRunner interface {
+	Run(ctx context.Context, name string, args []string, stdin []byte, stdout, stderr io.Writer) error
+}
+
+type execCommandRunner struct{}
+
+func (execCommandRunner) Run(ctx context.Context, name string, args []string, stdin []byte, stdout, stderr io.Writer) error {
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.WaitDelay = subprocessWaitDelay
+	if stdin != nil {
+		cmd.Stdin = bytes.NewReader(stdin)
+	}
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
+	return cmd.Run()
+}
+
+// ContainerConfig 配置基于 Docker / Rootless Podman 的 Tier 1 强隔离容器执行器。
+type ContainerConfig struct {
+	Engine             string // "auto" | "docker" | "podman"
+	Binary             string
+	NetworkName        string
+	ProxyHost          string
+	DisableHostGateway bool
+	DefaultPythonImage string
+	DefaultNodeImage   string
+	User               string
+	CPUs               string
+	PIDsLimit          int
+	TmpfsSizeMB        int
+	DefaultTimeout     time.Duration
+	MaxOutputBytes     int
+	Egress             EgressHook
+	ReplayVCR          bool
+	WorkBaseDir        string
+	Runner             CommandRunner
+}
+
+// ContainerExecutor 实现基于只读根文件系统、禁用特权与隔离网桥的 Tier 1 容器执行器。
+type ContainerExecutor struct {
+	cfg ContainerConfig
+}
+
+// NewContainerExecutor 创建容器执行器并填充安全默认基线参数。
+func NewContainerExecutor(cfg ContainerConfig) *ContainerExecutor {
+	if strings.TrimSpace(cfg.Engine) == "" {
+		cfg.Engine = "auto"
+	} else {
+		cfg.Engine = strings.ToLower(strings.TrimSpace(cfg.Engine))
+	}
+	if strings.TrimSpace(cfg.DefaultPythonImage) == "" {
+		cfg.DefaultPythonImage = defaultContainerPythonImage
+	}
+	if strings.TrimSpace(cfg.DefaultNodeImage) == "" {
+		cfg.DefaultNodeImage = defaultContainerNodeImage
+	}
+	if strings.TrimSpace(cfg.User) == "" {
+		cfg.User = defaultContainerUser
+	}
+	if strings.TrimSpace(cfg.CPUs) == "" {
+		cfg.CPUs = defaultContainerCPUs
+	}
+	if cfg.PIDsLimit <= 0 {
+		cfg.PIDsLimit = defaultContainerPIDsLimit
+	}
+	if cfg.TmpfsSizeMB <= 0 {
+		cfg.TmpfsSizeMB = defaultContainerTmpfsMB
+	}
+	if cfg.DefaultTimeout <= 0 {
+		cfg.DefaultTimeout = defaultContainerTimeout
+	}
+	if cfg.MaxOutputBytes <= 0 {
+		cfg.MaxOutputBytes = defaultMaxOutputBytes
+	}
+	if cfg.Runner == nil {
+		cfg.Runner = execCommandRunner{}
+	}
+	return &ContainerExecutor{cfg: cfg}
+}
+
+// WithReplayVCR 派生仅切换 VCR 回放标志的容器执行器副本（用于沙盒安全回放）。
+func (e *ContainerExecutor) WithReplayVCR(replay bool) *ContainerExecutor {
+	cp := e.cfg
+	cp.ReplayVCR = replay
+	return NewContainerExecutor(cp)
+}
+
+// EngineName 返回配置或探测解析后的容器引擎名称（docker / podman）。
+func (e *ContainerExecutor) EngineName() string {
+	eng, _, err := e.resolveEngine()
+	if err == nil && eng != "" {
+		return eng
+	}
+	if e.cfg.Engine == "docker" || e.cfg.Engine == "podman" {
+		return e.cfg.Engine
+	}
+	return "docker"
+}
+
+func (e *ContainerExecutor) resolveEngine() (engine, bin string, err error) {
+	customRunner := e.hasCustomRunner()
+	switch e.cfg.Engine {
+	case "docker", "podman":
+		if strings.TrimSpace(e.cfg.Binary) != "" {
+			return e.cfg.Engine, strings.TrimSpace(e.cfg.Binary), nil
+		}
+		if p, lookErr := exec.LookPath(e.cfg.Engine); lookErr == nil {
+			return e.cfg.Engine, p, nil
+		}
+		if customRunner {
+			return e.cfg.Engine, e.cfg.Engine, nil
+		}
+		return "", "", fmt.Errorf("container engine %q not found in PATH", e.cfg.Engine)
+	case "auto":
+		if strings.TrimSpace(e.cfg.Binary) != "" {
+			b := strings.TrimSpace(e.cfg.Binary)
+			base := strings.ToLower(filepath.Base(b))
+			if strings.Contains(base, "podman") {
+				return "podman", b, nil
+			}
+			return "docker", b, nil
+		}
+		for _, candidate := range []string{"docker", "podman"} {
+			if p, lookErr := exec.LookPath(candidate); lookErr == nil {
+				return candidate, p, nil
+			}
+		}
+		if customRunner {
+			return "docker", "docker", nil
+		}
+		return "", "", errors.New("no container engine (docker or podman) found in PATH")
+	default:
+		return "", "", fmt.Errorf("unsupported container engine %q", e.cfg.Engine)
+	}
+}
+
+func (e *ContainerExecutor) hasCustomRunner() bool {
+	if e.cfg.Runner == nil {
+		return false
+	}
+	_, isDefault := e.cfg.Runner.(execCommandRunner)
+	return !isDefault
+}
+
+func (e *ContainerExecutor) effectiveProxyHost(engine string) string {
+	if strings.TrimSpace(e.cfg.ProxyHost) != "" {
+		return strings.TrimSpace(e.cfg.ProxyHost)
+	}
+	if engine == "podman" {
+		return "host.containers.internal"
+	}
+	return "host.docker.internal"
+}
+
+// Execute 在只读根文件系统、禁用 Linux Capabilities、强制非特权及受控网络的隔离容器中执行工具代码。
+func (e *ContainerExecutor) Execute(ctx context.Context, artifact v1.ToolArtifact, input map[string]any) ExecutionResult {
+	if err := ctx.Err(); err != nil {
+		return ExecutionResult{
+			Success:      false,
+			ErrorType:    "ContextCanceled",
+			ErrorMessage: err.Error(),
+			DurationMS:   1,
+		}
+	}
+
+	modName, funcName, extHint, err := parseEntrypoint(artifact.Payload.Entrypoint)
+	if err != nil {
+		return ExecutionResult{
+			Success:      false,
+			ErrorType:    "InvalidEntrypoint",
+			ErrorMessage: err.Error(),
+			DurationMS:   1,
+		}
+	}
+
+	lang := detectRuntimeLanguage(artifact.RuntimeFingerprint.BaseImage, extHint)
+	image, err := e.resolveImage(lang, artifact.RuntimeFingerprint.BaseImage)
+	if err != nil {
+		return ExecutionResult{
+			Success:      false,
+			ErrorType:    "InvalidImageReference",
+			ErrorMessage: err.Error(),
+			DurationMS:   1,
+		}
+	}
+
+	engine, binPath, err := e.resolveEngine()
+	if err != nil {
+		return ExecutionResult{
+			Success:      false,
+			ErrorType:    "RuntimeUnavailable",
+			ErrorMessage: err.Error(),
+			DurationMS:   1,
+		}
+	}
+
+	if e.cfg.NetworkName != "" && !containerSafeToken.MatchString(e.cfg.NetworkName) {
+		return ExecutionResult{
+			Success:      false,
+			ErrorType:    "ContainerConfigError",
+			ErrorMessage: fmt.Sprintf("invalid container network name %q", e.cfg.NetworkName),
+			DurationMS:   1,
+		}
+	}
+
+	start := time.Now()
+
+	if e.cfg.WorkBaseDir != "" {
+		if err := os.MkdirAll(e.cfg.WorkBaseDir, 0o700); err != nil {
+			return ExecutionResult{
+				Success:      false,
+				ErrorType:    "SandboxSetupError",
+				ErrorMessage: fmt.Sprintf("create work base dir: %v", err),
+				DurationMS:   MeasureExecution(start),
+			}
+		}
+	}
+
+	tmpDir, err := os.MkdirTemp(e.cfg.WorkBaseDir, "evoreg-ctr-*")
+	if err != nil {
+		return ExecutionResult{
+			Success:      false,
+			ErrorType:    "SandboxSetupError",
+			ErrorMessage: fmt.Sprintf("create temp dir: %v", err),
+			DurationMS:   MeasureExecution(start),
+		}
+	}
+	defer os.RemoveAll(tmpDir)
+
+	codeDir := filepath.Join(tmpDir, "code")
+	outDir := filepath.Join(tmpDir, "out")
+	if err := os.MkdirAll(codeDir, 0o755); err != nil {
+		return ExecutionResult{
+			Success:      false,
+			ErrorType:    "SandboxSetupError",
+			ErrorMessage: fmt.Sprintf("create code dir: %v", err),
+			DurationMS:   MeasureExecution(start),
+		}
+	}
+	if err := os.MkdirAll(outDir, 0o777); err != nil {
+		return ExecutionResult{
+			Success:      false,
+			ErrorType:    "SandboxSetupError",
+			ErrorMessage: fmt.Sprintf("create out dir: %v", err),
+			DurationMS:   MeasureExecution(start),
+		}
+	}
+	// 覆盖进程 umask 确保容器内非 root 用户 (65534:65534) 可写结果文件
+	_ = os.Chmod(codeDir, 0o755)
+	_ = os.Chmod(outDir, 0o777)
+
+	// 防止 --mount CSV 参数注入：宿主机挂载路径绝不允许包含逗号或换行符
+	if strings.ContainsAny(codeDir, ",\r\n") || strings.ContainsAny(outDir, ",\r\n") {
+		return ExecutionResult{
+			Success:      false,
+			ErrorType:    "SandboxSetupError",
+			ErrorMessage: "container mount path contains forbidden delimiter",
+			DurationMS:   MeasureExecution(start),
+		}
+	}
+
+	containerCmd, err := prepareContainerRuntimeFiles(codeDir, lang, modName, funcName, extHint, artifact.Payload.SourceCode)
+	if err != nil {
+		return ExecutionResult{
+			Success:      false,
+			ErrorType:    "SandboxSetupError",
+			ErrorMessage: err.Error(),
+			DurationMS:   MeasureExecution(start),
+		}
+	}
+
+	if input == nil {
+		input = map[string]any{}
+	}
+	inBytes, err := json.Marshal(input)
+	if err != nil {
+		return ExecutionResult{
+			Success:      false,
+			ErrorType:    "InvalidInput",
+			ErrorMessage: fmt.Sprintf("marshal input payload: %v", err),
+			DurationMS:   MeasureExecution(start),
+		}
+	}
+
+	hasAllowlist := len(artifact.SecurityManifest.EgressAllowlist) > 0
+	var egressSess *EgressSession
+	if hasAllowlist && e.cfg.Egress != nil {
+		sess, err := e.cfg.Egress.Prepare(artifact, e.cfg.ReplayVCR)
+		if err != nil {
+			return ExecutionResult{
+				Success:      false,
+				ErrorType:    "EgressSetupError",
+				ErrorMessage: err.Error(),
+				DurationMS:   MeasureExecution(start),
+			}
+		}
+		egressSess = sess
+	}
+	var finishOnce sync.Once
+	var egressSummary EgressSummary
+	finishEgress := func() EgressSummary {
+		finishOnce.Do(func() {
+			if egressSess != nil && egressSess.Finish != nil {
+				egressSummary = egressSess.Finish()
+			}
+		})
+		return egressSummary
+	}
+	defer finishEgress()
+
+	containerName := newContainerName()
+	proxyHost := e.effectiveProxyHost(engine)
+	args, err := e.buildDockerArgs(engine, containerName, image, codeDir, outDir, artifact, egressSess, proxyHost, containerCmd)
+	if err != nil {
+		return ExecutionResult{
+			Success:      false,
+			ErrorType:    "ContainerConfigError",
+			ErrorMessage: err.Error(),
+			DurationMS:   MeasureExecution(start),
+		}
+	}
+
+	timeout := e.cfg.DefaultTimeout
+	if artifact.RuntimeFingerprint.TimeoutMS > 0 {
+		timeout = time.Duration(artifact.RuntimeFingerprint.TimeoutMS) * time.Millisecond
+	}
+	runCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	stdoutBuf := newLimitedBuffer(e.cfg.MaxOutputBytes)
+	stderrBuf := newLimitedBuffer(e.cfg.MaxOutputBytes)
+	runErr := e.cfg.Runner.Run(runCtx, binPath, args, inBytes, stdoutBuf, stderrBuf)
+	durationMS := MeasureExecution(start)
+
+	if runCtx.Err() != nil {
+		cleanCtx, cleanCancel := context.WithTimeout(context.Background(), containerCleanupTimeout)
+		_ = e.cfg.Runner.Run(cleanCtx, binPath, []string{"rm", "-f", containerName}, nil, io.Discard, io.Discard)
+		cleanCancel()
+	}
+
+	summary := finishEgress()
+	if summary.BlockedError != "" {
+		return ExecutionResult{
+			Success:      false,
+			ErrorType:    "EgressPolicyViolation",
+			ErrorMessage: summary.BlockedError,
+			StackTrace:   strings.TrimSpace(stderrBuf.String()),
+			DurationMS:   durationMS,
+			HTTPExchange: summary.LastExchange,
+		}
+	}
+
+	if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
+		return ExecutionResult{
+			Success:      false,
+			ErrorType:    "TimeoutError",
+			ErrorMessage: fmt.Sprintf("container execution exceeded timeout %s", timeout),
+			StackTrace:   strings.TrimSpace(stderrBuf.String()),
+			DurationMS:   durationMS,
+			HTTPExchange: summary.LastExchange,
+		}
+	}
+	if errors.Is(runCtx.Err(), context.Canceled) {
+		return ExecutionResult{
+			Success:      false,
+			ErrorType:    "ContextCanceled",
+			ErrorMessage: runCtx.Err().Error(),
+			StackTrace:   strings.TrimSpace(stderrBuf.String()),
+			DurationMS:   durationMS,
+			HTTPExchange: summary.LastExchange,
+		}
+	}
+
+	resPath := filepath.Join(outDir, resultFileName)
+	rawRes, readErr := readLimitedFile(resPath, maxResultFileBytes)
+	if readErr == nil && len(rawRes) > 0 {
+		var parsed harnessResult
+		if jsonErr := json.Unmarshal(rawRes, &parsed); jsonErr == nil {
+			if parsed.Success {
+				if runErr != nil {
+					return ExecutionResult{
+						Success:      false,
+						ErrorType:    "ContainerError",
+						ErrorMessage: fmt.Sprintf("container exited with error after writing result: %v", runErr),
+						StackTrace:   strings.TrimSpace(stderrBuf.String()),
+						DurationMS:   durationMS,
+						HTTPExchange: summary.LastExchange,
+					}
+				}
+				return ExecutionResult{
+					Success:      true,
+					Output:       parsed.Output,
+					DurationMS:   durationMS,
+					HTTPExchange: summary.LastExchange,
+				}
+			}
+			stack := parsed.StackTrace
+			if stack == "" {
+				stack = strings.TrimSpace(stderrBuf.String())
+			}
+			errType := parsed.ErrorType
+			if errType == "" {
+				errType = "RuntimeError"
+			}
+			return ExecutionResult{
+				Success:      false,
+				ErrorType:    errType,
+				ErrorMessage: parsed.ErrorMessage,
+				StackTrace:   stack,
+				DurationMS:   durationMS,
+				HTTPExchange: summary.LastExchange,
+			}
+		}
+	}
+
+	errMsg := "container failed without structured output"
+	if readErr != nil && !errors.Is(readErr, os.ErrNotExist) {
+		errMsg = readErr.Error()
+	} else if runErr != nil {
+		errMsg = runErr.Error()
+	}
+	stderrText := strings.TrimSpace(stderrBuf.String())
+	if stderrText != "" {
+		errMsg = stderrText
+	} else if stdoutText := strings.TrimSpace(stdoutBuf.String()); stdoutText != "" {
+		stderrText = stdoutText
+	}
+	return ExecutionResult{
+		Success:      false,
+		ErrorType:    "ContainerError",
+		ErrorMessage: errMsg,
+		StackTrace:   stderrText,
+		DurationMS:   durationMS,
+		HTTPExchange: summary.LastExchange,
+	}
+}
+
+func (e *ContainerExecutor) resolveImage(lang, raw string) (string, error) {
+	img := strings.TrimSpace(raw)
+	if img == "" {
+		if lang == "node" {
+			img = e.cfg.DefaultNodeImage
+		} else {
+			img = e.cfg.DefaultPythonImage
+		}
+	}
+	if strings.HasPrefix(img, "-") || !ociImagePattern.MatchString(img) {
+		return "", fmt.Errorf("invalid OCI image reference %q", img)
+	}
+	return img, nil
+}
+
+func (e *ContainerExecutor) buildDockerArgs(
+	engine, containerName, image, codeDir, outDir string,
+	artifact v1.ToolArtifact,
+	egressSess *EgressSession,
+	proxyHost string,
+	containerCmd []string,
+) ([]string, error) {
+	memMB := artifact.RuntimeFingerprint.MemoryLimitMB
+	if memMB <= 0 {
+		memMB = defaultContainerMemMB
+	}
+	if memMB < minContainerMemMB {
+		memMB = minContainerMemMB
+	}
+	if memMB > maxContainerMemMB {
+		memMB = maxContainerMemMB
+	}
+	memFlag := strconv.Itoa(memMB) + "m"
+
+	args := []string{
+		"run",
+		"--rm",
+		"-i",
+		"--name", containerName,
+		"--read-only",
+		"--cap-drop=ALL",
+		"--security-opt=no-new-privileges:true",
+		"--pids-limit=" + strconv.Itoa(e.cfg.PIDsLimit),
+		"--memory=" + memFlag,
+		"--memory-swap=" + memFlag,
+		"--cpus=" + e.cfg.CPUs,
+		"--user=" + e.cfg.User,
+		"--tmpfs", fmt.Sprintf("/tmp:rw,noexec,nosuid,size=%dm", e.cfg.TmpfsSizeMB),
+		"-w", "/workspace/code",
+		"--mount", fmt.Sprintf("type=bind,source=%s,target=/workspace/code,readonly", codeDir),
+		"--mount", fmt.Sprintf("type=bind,source=%s,target=/workspace/out", outDir),
+	}
+
+	hasAllowlist := len(artifact.SecurityManifest.EgressAllowlist) > 0
+	if !hasAllowlist {
+		args = append(args, "--network=none")
+	} else {
+		if e.cfg.NetworkName != "" {
+			args = append(args, "--network="+e.cfg.NetworkName)
+		}
+		if engine == "docker" && !e.cfg.DisableHostGateway && proxyHost == "host.docker.internal" {
+			args = append(args, "--add-host=host.docker.internal:host-gateway")
+		}
+	}
+
+	envVars := []string{
+		"HOME=/tmp",
+		"TMPDIR=/tmp",
+		"TEMP=/tmp",
+		"TMP=/tmp",
+		"PYTHONDONTWRITEBYTECODE=1",
+		"PYTHONNOUSERSITE=1",
+		"PYTHONUTF8=1",
+		"NODE_DISABLE_COLORS=1",
+	}
+	if hasAllowlist && egressSess != nil && egressSess.ProxyURL != "" {
+		rewritten, err := rewriteProxyHostForContainer(egressSess.ProxyURL, proxyHost)
+		if err != nil {
+			return nil, err
+		}
+		envVars = append(envVars,
+			"HTTP_PROXY="+rewritten,
+			"HTTPS_PROXY="+rewritten,
+			"http_proxy="+rewritten,
+			"https_proxy="+rewritten,
+			"NO_PROXY="+egressSess.NoProxy,
+			"no_proxy="+egressSess.NoProxy,
+		)
+	}
+	for _, kv := range envVars {
+		args = append(args, "-e", kv)
+	}
+
+	args = append(args, image)
+	args = append(args, containerCmd...)
+	return args, nil
+}
+
+func rewriteProxyHostForContainer(proxyURL, containerHost string) (string, error) {
+	u, err := url.Parse(proxyURL)
+	if err != nil {
+		return "", fmt.Errorf("parse proxy URL: %w", err)
+	}
+	host := u.Hostname()
+	port := u.Port()
+	if containerHost != "" && (host == "127.0.0.1" || host == "localhost" || host == "::1" || host == "0.0.0.0" || host == "") {
+		if port != "" {
+			u.Host = containerHost + ":" + port
+		} else {
+			u.Host = containerHost
+		}
+	}
+	return u.String(), nil
+}
+
+func prepareContainerRuntimeFiles(codeDir, lang, modName, funcName, extHint, sourceCode string) ([]string, error) {
+	if lang == "node" {
+		ext := ".js"
+		if extHint == ".mjs" || extHint == ".cjs" || extHint == ".js" {
+			ext = extHint
+		}
+		userFile := filepath.Join(codeDir, modName+ext)
+		harnessFile := filepath.Join(codeDir, nodeHarnessFileName)
+		if err := os.WriteFile(userFile, []byte(sourceCode), 0o644); err != nil {
+			return nil, fmt.Errorf("write node module: %w", err)
+		}
+		if err := os.WriteFile(harnessFile, []byte(nodeHarnessScript), 0o644); err != nil {
+			return nil, fmt.Errorf("write node harness: %w", err)
+		}
+		return []string{
+			"node",
+			"/workspace/code/" + nodeHarnessFileName,
+			"/workspace/code/" + modName + ext,
+			funcName,
+			"/workspace/out/" + resultFileName,
+		}, nil
+	}
+
+	userFile := filepath.Join(codeDir, modName+".py")
+	harnessFile := filepath.Join(codeDir, pythonHarnessFileName)
+	if err := os.WriteFile(userFile, []byte(sourceCode), 0o644); err != nil {
+		return nil, fmt.Errorf("write python module: %w", err)
+	}
+	if err := os.WriteFile(harnessFile, []byte(pythonHarnessScript), 0o644); err != nil {
+		return nil, fmt.Errorf("write python harness: %w", err)
+	}
+	return []string{
+		"python3", "-I", "-X", "utf8", "-B",
+		"/workspace/code/" + pythonHarnessFileName,
+		"/workspace/code/" + modName + ".py",
+		funcName,
+		"/workspace/out/" + resultFileName,
+	}, nil
+}
+
+func newContainerName() string {
+	var b [6]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return fmt.Sprintf("evoreg-%d", time.Now().UnixNano())
+	}
+	return "evoreg-" + hex.EncodeToString(b[:])
+}

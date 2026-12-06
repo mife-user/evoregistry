@@ -38,9 +38,10 @@ type Application struct {
 	Ledger         *ledger.Service
 	OutboxRelay    *ledger.OutboxRelay
 	Router         *alias.Router
-	Runner      *runtime.LocalRunner
-	Subprocess  *runtime.SubprocessExecutor
-	Executor    runtime.ToolExecutor
+	Runner         *runtime.LocalRunner
+	Subprocess     *runtime.SubprocessExecutor
+	Container      *runtime.ContainerExecutor
+	Executor       runtime.ToolExecutor
 	VCR         *egress.VCRStore
 	EgressProxy *egress.TransparentProxy
 	Gateway     *gateway.SecurityGateway
@@ -94,7 +95,7 @@ func NewAllInOne(cfg config.Config) (*Application, error) {
 	vcr := egress.NewVCRStore()
 	var egressProxy *egress.TransparentProxy
 	var egressHook runtime.EgressHook
-	if cfg.EnableEgressProxy || execMode == "subprocess" {
+	if cfg.EnableEgressProxy || execMode == "subprocess" || execMode == "container" {
 		egressAddr := strings.TrimSpace(cfg.EgressProxyAddr)
 		if egressAddr == "" {
 			egressAddr = "127.0.0.1:0"
@@ -109,25 +110,32 @@ func NewAllInOne(cfg config.Config) (*Application, error) {
 	subExec := runtime.NewSubprocessExecutor(runtime.SubprocessConfig{
 		Egress: egressHook,
 	})
+	ctrExec := runtime.NewContainerExecutor(runtime.ContainerConfig{
+		Engine:      cfg.ContainerEngine,
+		NetworkName: cfg.ContainerNetwork,
+		ProxyHost:   cfg.ContainerProxyHost,
+		Egress:      egressHook,
+	})
 
 	var prodExec runtime.ToolExecutor = mockRunner
-	var sbExec runtime.ToolExecutor = mockRunner
-	driverName := "tier0-local-mock"
+	var sbDriver sandbox.SandboxDriver = sandbox.NewLocalDriverWithName(mockRunner, "tier0-local-mock")
 	switch execMode {
 	case "mock":
 	case "subprocess":
 		prodExec = subExec
-		sbExec = subExec.WithReplayVCR(true)
-		driverName = "tier0-local-subprocess"
+		sbDriver = sandbox.NewLocalDriverWithName(subExec.WithReplayVCR(true), "tier0-local-subprocess")
+	case "container":
+		prodExec = ctrExec
+		sbDriver = sandbox.NewContainerDriver(ctrExec)
 	default:
 		if egressProxy != nil {
 			_ = egressProxy.Close(context.Background())
 		}
-		return nil, fmt.Errorf("unsupported executor_mode %q (expected mock or subprocess)", cfg.ExecutorMode)
+		return nil, fmt.Errorf("unsupported executor_mode %q (expected mock, subprocess, or container)", cfg.ExecutorMode)
 	}
 
 	gw := gateway.NewSecurityGateway(st, led)
-	sb := sandbox.NewRunner(sandbox.NewLocalDriverWithName(sbExec, driverName), st, led, rt)
+	sb := sandbox.NewRunner(sbDriver, st, led, rt)
 	tel := telemetry.NewCollector(cfg.Telemetry, st, led, rt, bus)
 
 	llmName := strings.TrimSpace(cfg.LLMProvider)
@@ -177,6 +185,7 @@ func NewAllInOne(cfg config.Config) (*Application, error) {
 		Router:         rt,
 		Runner:         mockRunner,
 		Subprocess:     subExec,
+		Container:      ctrExec,
 		Executor:       prodExec,
 		VCR:            vcr,
 		EgressProxy:    egressProxy,

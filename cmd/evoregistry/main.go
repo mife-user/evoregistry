@@ -45,8 +45,11 @@ func runServer(args []string) {
 	devMode := fs.Bool("dev", false, "启动模式 A：单进程 All-in-One 本地研发模式（内置控制台与全组件内存总线）")
 	addr := fs.String("addr", "127.0.0.1:8080", "HTTP 控制面与 MCP 监听地址")
 	walPath := fs.String("wal", "", "可选本地 JSONL WAL 持久化路径（留空则纯内存运行）")
-	executorMode := fs.String("executor", "mock", "工具执行驱动模式：mock（内置演示模拟）或 subprocess（真实 Python/Node 子进程）")
-	egressAddr := fs.String("egress-addr", "127.0.0.1:0", "透明出向代理监听地址（subprocess 模式自动启用）")
+	executorMode := fs.String("executor", "mock", "工具执行驱动模式：mock（演示模拟）、subprocess（Tier 0 子进程）或 container（Tier 1 容器沙盒）")
+	containerEngine := fs.String("container-engine", "auto", "Tier 1 容器引擎：auto | docker | podman")
+	containerNetwork := fs.String("container-network", "", "Tier 1 容器隔离网络名称（留空使用引擎默认网络，无白名单自动强制 --network=none）")
+	containerProxyHost := fs.String("container-proxy-host", "", "容器内部访问宿主机 Egress Proxy 的主机名（默认 docker=host.docker.internal, podman=host.containers.internal）")
+	egressAddr := fs.String("egress-addr", "127.0.0.1:0", "透明出向代理监听地址（subprocess/container 模式自动启用）")
 	llmProvider := fs.String("llm-provider", "deterministic_local", "Darwin 修复模型提供方：deterministic_local | openai | openai_compatible | anthropic")
 	llmModel := fs.String("llm-model", "", "Darwin 修复使用的模型名称（留空使用对应提供方默认模型）")
 	llmBaseURL := fs.String("llm-base-url", "", "Darwin OpenAI 兼容或 Anthropic 自定义 API BaseURL")
@@ -61,6 +64,11 @@ func runServer(args []string) {
 	if *executorMode != "" {
 		cfg.ExecutorMode = *executorMode
 	}
+	if *containerEngine != "" {
+		cfg.ContainerEngine = *containerEngine
+	}
+	cfg.ContainerNetwork = *containerNetwork
+	cfg.ContainerProxyHost = *containerProxyHost
 	if *egressAddr != "" {
 		cfg.EgressProxyAddr = *egressAddr
 	}
@@ -110,7 +118,10 @@ func runServer(args []string) {
 
 func runMCPStdio(args []string) {
 	fs := flag.NewFlagSet("mcp-stdio", flag.ExitOnError)
-	executorMode := fs.String("executor", "mock", "工具执行驱动模式：mock 或 subprocess")
+	executorMode := fs.String("executor", "mock", "工具执行驱动模式：mock | subprocess | container")
+	containerEngine := fs.String("container-engine", "auto", "Tier 1 容器引擎：auto | docker | podman")
+	containerNetwork := fs.String("container-network", "", "Tier 1 容器隔离网络名称")
+	containerProxyHost := fs.String("container-proxy-host", "", "容器访问宿主机 Egress Proxy 主机名")
 	llmProvider := fs.String("llm-provider", "deterministic_local", "Darwin 修复模型提供方：deterministic_local | openai | openai_compatible | anthropic")
 	llmModel := fs.String("llm-model", "", "Darwin 修复使用的模型名称")
 	llmBaseURL := fs.String("llm-base-url", "", "Darwin OpenAI 兼容或 Anthropic 自定义 API BaseURL")
@@ -120,6 +131,11 @@ func runMCPStdio(args []string) {
 	if *executorMode != "" {
 		cfg.ExecutorMode = *executorMode
 	}
+	if *containerEngine != "" {
+		cfg.ContainerEngine = *containerEngine
+	}
+	cfg.ContainerNetwork = *containerNetwork
+	cfg.ContainerProxyHost = *containerProxyHost
 	if *llmProvider != "" {
 		cfg.LLMProvider = *llmProvider
 	}
@@ -162,9 +178,9 @@ func printUsage() {
   evoregistry <command> [flags]
 
 可用子命令:
-  server --dev [--addr 127.0.0.1:8080] [--executor mock|subprocess] [--llm-provider deterministic_local|openai|anthropic]
+  server --dev [--addr 127.0.0.1:8080] [--executor mock|subprocess|container] [--llm-provider deterministic_local|openai|anthropic]
                                          模式 A：单进程拉起四平面全组件与内嵌可视化控制台
-  mcp-stdio [--executor mock|subprocess] [--llm-provider deterministic_local|openai|anthropic]
+  mcp-stdio [--executor mock|subprocess|container] [--llm-provider deterministic_local|openai|anthropic]
                                          以标准 MCP Stdio JSON-RPC 模式启动（可直接挂载至 Agent）
   core | runtime | gateway | sandbox | telemetry | worker
                                          模式 B：生产微服务拆分入口（同一二进制按职责独立部署）

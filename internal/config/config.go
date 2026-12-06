@@ -7,19 +7,22 @@ import (
 
 // Config 定义单二进制多模式启动参数。
 type Config struct {
-	Mode              string
-	ListenAddr        string
-	WALPath           string
-	EnableConsole     bool
-	ExecutorMode      string // "mock" | "subprocess"
-	EnableEgressProxy bool
-	EgressProxyAddr   string
-	LLMProvider       string // "deterministic_local" | "openai" | "openai_compatible" | "anthropic"
-	LLMModel          string
-	LLMBaseURL        string
-	AdminToken        string // 可选控制面写接口 Bearer 鉴权令牌（非 --dev 模式推荐配置）
-	Telemetry         telemetry.Config
-	Outbox            ledger.OutboxRelayConfig
+	Mode               string
+	ListenAddr         string
+	WALPath            string
+	EnableConsole      bool
+	ExecutorMode       string // "mock" | "subprocess" | "container"
+	ContainerEngine    string // "auto" | "docker" | "podman"
+	ContainerNetwork   string
+	ContainerProxyHost string
+	EnableEgressProxy  bool
+	EgressProxyAddr    string
+	LLMProvider        string // "deterministic_local" | "openai" | "openai_compatible" | "anthropic"
+	LLMModel           string
+	LLMBaseURL         string
+	AdminToken         string // 可选控制面写接口 Bearer 鉴权令牌（非 --dev 模式推荐配置）
+	Telemetry          telemetry.Config
+	Outbox             ledger.OutboxRelayConfig
 }
 
 // DefaultDevConfig 返回模式 A (--dev) 零外部依赖本地研发默认配置。
@@ -30,6 +33,7 @@ func DefaultDevConfig() Config {
 		WALPath:           "",
 		EnableConsole:     true,
 		ExecutorMode:      "mock",
+		ContainerEngine:   "auto",
 		EnableEgressProxy: false,
 		EgressProxyAddr:   "127.0.0.1:0",
 		LLMProvider:       "deterministic_local",

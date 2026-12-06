@@ -11,6 +11,7 @@ import (
 	"github.com/evoregistry/evoregistry/internal/events"
 	"github.com/evoregistry/evoregistry/internal/hash"
 	"github.com/evoregistry/evoregistry/internal/model"
+	"github.com/evoregistry/evoregistry/internal/schema"
 	"github.com/evoregistry/evoregistry/internal/store"
 	v1 "github.com/evoregistry/evoregistry/pkg/api/v1"
 	"github.com/evoregistry/evoregistry/pkg/cloudevents"
@@ -56,6 +57,10 @@ func (s *Service) SubmitArtifact(ctx context.Context, art v1.ToolArtifact, runID
 	}
 	if art.CreatedAt.IsZero() {
 		art.CreatedAt = time.Now().UTC()
+	}
+
+	if err := validateContractSchemas(art.Contract); err != nil {
+		return store.ArtifactRecord{}, err
 	}
 
 	schemaSig, err := hash.ComputeSchemaFingerprint(art.Contract.InputSchema, art.Contract.OutputSchema)
@@ -125,6 +130,9 @@ func (s *Service) SubmitArtifact(ctx context.Context, art v1.ToolArtifact, runID
 func (s *Service) SeedActiveArtifact(art v1.ToolArtifact) (store.ArtifactRecord, error) {
 	if art.CreatedAt.IsZero() {
 		art.CreatedAt = time.Now().UTC()
+	}
+	if err := validateContractSchemas(art.Contract); err != nil {
+		return store.ArtifactRecord{}, err
 	}
 	schemaSig, err := hash.ComputeSchemaFingerprint(art.Contract.InputSchema, art.Contract.OutputSchema)
 	if err != nil {
@@ -202,6 +210,20 @@ func (s *Service) ListArtifacts() []store.ArtifactRecord {
 
 func (s *Service) ListAttestations(contentHash string) []v1.Attestation {
 	return s.store.ListAttestations(contentHash)
+}
+
+func validateContractSchemas(contract v1.ContractSpec) error {
+	if len(contract.InputSchema) > 0 {
+		if _, err := schema.Compile(contract.InputSchema); err != nil {
+			return fmt.Errorf("invalid input_schema: %w", err)
+		}
+	}
+	if len(contract.OutputSchema) > 0 {
+		if _, err := schema.Compile(contract.OutputSchema); err != nil {
+			return fmt.Errorf("invalid output_schema: %w", err)
+		}
+	}
+	return nil
 }
 
 func newAttestationID() string {

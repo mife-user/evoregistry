@@ -16,9 +16,11 @@ import (
 
 	"github.com/evoregistry/evoregistry/internal/alias"
 	"github.com/evoregistry/evoregistry/internal/events"
+	"github.com/evoregistry/evoregistry/internal/ledger"
 	"github.com/evoregistry/evoregistry/internal/model"
 	"github.com/evoregistry/evoregistry/internal/runtime"
 	"github.com/evoregistry/evoregistry/internal/store"
+	"github.com/evoregistry/evoregistry/internal/telemetry"
 	v1 "github.com/evoregistry/evoregistry/pkg/api/v1"
 )
 
@@ -585,6 +587,80 @@ func TestMCPShadowMirrorCloseRaceQuarantineListAndBackpressure(t *testing.T) {
 	srv.ServeHTTP(recClosed, reqClosed)
 	if recClosed.Code != http.StatusServiceUnavailable {
 		t.Fatalf("expected 503 after Server.Close(), got %d", recClosed.Code)
+	}
+}
+
+type countingExecutor struct {
+	calls int
+}
+
+func (e *countingExecutor) Execute(_ context.Context, _ v1.ToolArtifact, _ map[string]any) runtime.ExecutionResult {
+	e.calls++
+	return runtime.ExecutionResult{Success: true, Output: map[string]any{"ok": true}, DurationMS: 1}
+}
+
+func TestMCPToolCallInputSchemaEnforcementNoTelemetryPollution(t *testing.T) {
+	st, err := store.NewMemoryWALStore("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bus := events.NewMemoryBus(32)
+	led := ledger.NewService(st, bus)
+	rt := alias.NewRouter(st, bus)
+	tel := telemetry.NewCollector(telemetry.DefaultConfig(), st, led, rt, bus)
+	exec := &countingExecutor{}
+	srv := NewServer(st, rt, exec, tel)
+	defer srv.Close()
+
+	art := v1.ToolArtifact{
+		ContentHash:     "sha256:mcp-schema-v1",
+		Name:            "tool:strict_mcp",
+		ActorRole:       v1.ActorHuman,
+		SideEffectLevel: v1.SideEffectReadOnly,
+		Contract: v1.ContractSpec{
+			InputSchema: map[string]any{
+				"type":     "object",
+				"required": []string{"ticker", "year"},
+				"properties": map[string]any{
+					"ticker": map[string]any{"type": "string", "pattern": `^[A-Z]{2,5}$`},
+					"year":   map[string]any{"type": "integer", "minimum": 2020},
+				},
+				"additionalProperties": false,
+			},
+		},
+		Payload: v1.ToolPayload{Entrypoint: "main:execute", SourceCode: "def execute(p): return {}"},
+	}
+	if err := st.PutArtifact(store.ArtifactRecord{Artifact: art, State: model.ArtifactActive}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rt.BindDirect("tool:strict_mcp@stable", art.Name, art.ContentHash, art.SideEffectLevel); err != nil {
+		t.Fatal(err)
+	}
+
+	// 非法入参应触发 JSON-RPC -32602 Invalid params，不执行工具且不产生任何遥测失败/熔断记录
+	badParams, _ := json.Marshal(map[string]any{
+		"name":      "tool:strict_mcp@stable",
+		"arguments": map[string]any{"ticker": "bad!", "year": 2010},
+	})
+	badResp := srv.HandleRequest(context.Background(), RPCRequest{JSONRPC: "2.0", ID: 101, Method: "tools/call", Params: badParams})
+	if badResp.Error == nil || badResp.Error.Code != -32602 {
+		t.Fatalf("expected JSON-RPC -32602 on invalid arguments, got resp=%+v", badResp)
+	}
+	if exec.calls != 0 {
+		t.Fatalf("expected executor not invoked on schema violation, calls=%d", exec.calls)
+	}
+	if snaps := st.ListSnapshots(); len(snaps) != 0 {
+		t.Fatalf("expected zero forensic snapshots/telemetry pollution on -32602, got %+v", snaps)
+	}
+
+	// 合法入参正常执行（注意 JSON 数字反序列化为 float64(2025) 须通过 integer 校验）
+	goodParams, _ := json.Marshal(map[string]any{
+		"name":      "tool:strict_mcp@stable",
+		"arguments": map[string]any{"ticker": "NVDA", "year": 2025},
+	})
+	goodResp := srv.HandleRequest(context.Background(), RPCRequest{JSONRPC: "2.0", ID: 102, Method: "tools/call", Params: goodParams})
+	if goodResp.Error != nil || exec.calls != 1 {
+		t.Fatalf("expected valid call to succeed once, err=%+v calls=%d", goodResp.Error, exec.calls)
 	}
 }
 

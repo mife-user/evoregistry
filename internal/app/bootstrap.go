@@ -24,6 +24,7 @@ import (
 	"github.com/evoregistry/evoregistry/internal/policy"
 	"github.com/evoregistry/evoregistry/internal/runtime"
 	"github.com/evoregistry/evoregistry/internal/sandbox"
+	"github.com/evoregistry/evoregistry/internal/schema"
 	"github.com/evoregistry/evoregistry/internal/store"
 	"github.com/evoregistry/evoregistry/internal/telemetry"
 	v1 "github.com/evoregistry/evoregistry/pkg/api/v1"
@@ -236,6 +237,27 @@ func NewAllInOne(cfg config.Config) (*Application, error) {
 				ErrorType:    "ArtifactNotFound",
 				ErrorMessage: fmt.Sprintf("resolved hash %s not found in ledger", dec.TargetHash),
 				DurationMS:   1,
+			}
+		}
+		if len(rec.Artifact.Contract.InputSchema) > 0 {
+			validateArgs := args
+			if validateArgs == nil {
+				validateArgs = map[string]any{}
+			}
+			vErrs, cErr := schema.Validate(rec.Artifact.Contract.InputSchema, validateArgs)
+			if cErr != nil || len(vErrs) > 0 {
+				msg := ""
+				if cErr != nil {
+					msg = fmt.Sprintf("input schema compile error: %v", cErr)
+				} else {
+					msg = schema.FormatErrors(vErrs)
+				}
+				return runtime.ExecutionResult{
+					Success:      false,
+					ErrorType:    "InputSchemaViolation",
+					ErrorMessage: msg,
+					DurationMS:   1,
+				}
 			}
 		}
 		res := prodExec.Execute(callCtx, rec.Artifact, args)

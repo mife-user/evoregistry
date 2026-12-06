@@ -1064,3 +1064,66 @@ func TestNewAllInOneEmbeddedStorageRestartAndInvalidDriver(t *testing.T) {
 		t.Fatalf("yamlApp.Close failed: %v", err)
 	}
 }
+
+func TestSchemaPrecheckOnSubmitAndSkillEngineInputValidation(t *testing.T) {
+	application, err := NewAllInOne(config.DefaultDevConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer application.Close(context.Background())
+
+	h := application.Handler()
+
+	// 1. 控制面 POST /v1/tools 预检拒绝非法 Schema（如无效正则、悬空 $ref）
+	badArt := v1.ToolArtifact{
+		Name:            "tool:bad_schema",
+		CreatedBy:       "human:test",
+		ActorRole:       v1.ActorHuman,
+		SideEffectLevel: v1.SideEffectReadOnly,
+		Contract: v1.ContractSpec{
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"ticker": map[string]any{"type": "string", "pattern": "[unclosed"},
+				},
+			},
+		},
+		Payload: v1.ToolPayload{Entrypoint: "main:execute", SourceCode: "def execute(p): return {}"},
+	}
+	body, _ := json.Marshal(badArt)
+	req := httptest.NewRequest(http.MethodPost, "/v1/tools", bytes.NewBuffer(body))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "invalid input_schema") {
+		t.Fatalf("expected 400 invalid input_schema, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	// 2. 数据面 SkillEngine 严格拦截不符合 InputSchema 的节点入参（返回 InputSchemaViolation 且不污染健康工具 SLA）
+	res := application.SkillEngine.Execute(context.Background(), v1.SkillSpec{
+		Name: "skill:invalid_input_guard",
+		Nodes: []v1.SkillNode{
+			{
+				ID:      "n1",
+				ToolRef: "tool:search_financial_report@stable",
+				InputMapping: map[string]string{
+					"ticker": "$.input.bad_num",
+					"year":   "$.input.bad_year",
+				},
+			},
+		},
+	}, map[string]any{
+		"bad_num":  12345,       // 种子工具期望 ticker 为 string
+		"bad_year": "not-an-int", // 种子工具期望 year 为 integer
+	})
+	if res.Success {
+		t.Fatalf("expected skill execution failure on InputSchemaViolation, got %+v", res)
+	}
+	nodeRes := res.NodeResults["n1"]
+	if nodeRes.ErrorType != "InputSchemaViolation" {
+		t.Fatalf("expected InputSchemaViolation error_type, got %+v", nodeRes)
+	}
+	if snaps := application.Store.ListSnapshots(); len(snaps) != 0 {
+		t.Fatalf("expected no forensic snapshots created on InputSchemaViolation, got %+v", snaps)
+	}
+}

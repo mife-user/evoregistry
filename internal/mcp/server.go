@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -15,11 +16,14 @@ import (
 	"github.com/evoregistry/evoregistry/internal/events"
 	"github.com/evoregistry/evoregistry/internal/model"
 	"github.com/evoregistry/evoregistry/internal/runtime"
+	"github.com/evoregistry/evoregistry/internal/schema"
 	"github.com/evoregistry/evoregistry/internal/store"
 	"github.com/evoregistry/evoregistry/internal/telemetry"
 	v1 "github.com/evoregistry/evoregistry/pkg/api/v1"
 	"github.com/evoregistry/evoregistry/pkg/cloudevents"
 )
+
+var errInvalidToolParams = errors.New("invalid tool arguments")
 
 const (
 	defaultSSEHeartbeatInterval = 25 * time.Second
@@ -277,7 +281,11 @@ func (s *Server) HandleRequest(ctx context.Context, req RPCRequest) RPCResponse 
 		}
 		res, isErr, err := s.callTool(ctx, p.Name, p.Arguments)
 		if err != nil {
-			resp.Error = &RPCError{Code: -32000, Message: err.Error()}
+			code := -32000
+			if errors.Is(err, errInvalidToolParams) {
+				code = -32602
+			}
+			resp.Error = &RPCError{Code: code, Message: err.Error()}
 			return resp
 		}
 		textBytes, _ := json.Marshal(res)
@@ -301,6 +309,19 @@ func (s *Server) callTool(ctx context.Context, aliasURI string, args map[string]
 	rec, ok := s.store.GetArtifact(dec.TargetHash)
 	if !ok {
 		return nil, true, fmt.Errorf("resolved hash %s not found in ledger", dec.TargetHash)
+	}
+	if len(rec.Artifact.Contract.InputSchema) > 0 {
+		validateArgs := args
+		if validateArgs == nil {
+			validateArgs = map[string]any{}
+		}
+		vErrs, cErr := schema.Validate(rec.Artifact.Contract.InputSchema, validateArgs)
+		if cErr != nil {
+			return nil, true, fmt.Errorf("%w: schema error: %v", errInvalidToolParams, cErr)
+		}
+		if len(vErrs) > 0 {
+			return nil, true, fmt.Errorf("%w: %s", errInvalidToolParams, schema.FormatErrors(vErrs))
+		}
 	}
 
 	execRes := s.executor.Execute(ctx, rec.Artifact, args)

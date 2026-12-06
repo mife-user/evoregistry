@@ -12,6 +12,7 @@ import (
 	"github.com/evoregistry/evoregistry/internal/ledger"
 	"github.com/evoregistry/evoregistry/internal/model"
 	"github.com/evoregistry/evoregistry/internal/runtime"
+	"github.com/evoregistry/evoregistry/internal/schema"
 	"github.com/evoregistry/evoregistry/internal/store"
 	v1 "github.com/evoregistry/evoregistry/pkg/api/v1"
 	"github.com/evoregistry/evoregistry/pkg/cloudevents"
@@ -117,10 +118,17 @@ func (r *Runner) HandleAuditPassed(ctx context.Context, evt cloudevents.Event) e
 	if rec.Artifact.RuntimeFingerprint.TimeoutMS > 0 && execRes.DurationMS > int64(rec.Artifact.RuntimeFingerprint.TimeoutMS) {
 		failures = append(failures, fmt.Sprintf("timeout exceeded: %dms > %dms", execRes.DurationMS, rec.Artifact.RuntimeFingerprint.TimeoutMS))
 	}
-	if execRes.Success {
-		for _, reqField := range requiredFields(rec.Artifact.Contract.OutputSchema) {
-			if _, exists := execRes.Output[reqField]; !exists {
-				failures = append(failures, fmt.Sprintf("output contract violation: missing required field %q", reqField))
+	if execRes.Success && len(rec.Artifact.Contract.OutputSchema) > 0 {
+		outVal := execRes.Output
+		if outVal == nil {
+			outVal = map[string]any{}
+		}
+		vErrs, cErr := schema.Validate(rec.Artifact.Contract.OutputSchema, outVal)
+		if cErr != nil {
+			failures = append(failures, fmt.Sprintf("output contract schema invalid: %v", cErr))
+		} else {
+			for _, ve := range vErrs {
+				failures = append(failures, fmt.Sprintf("output contract violation: %s", ve.Error()))
 			}
 		}
 	}
@@ -206,28 +214,4 @@ func (r *Runner) HandleAuditPassed(ctx context.Context, evt cloudevents.Event) e
 		}
 	}
 	return nil
-}
-
-func requiredFields(schema map[string]any) []string {
-	if schema == nil {
-		return nil
-	}
-	raw, ok := schema["required"]
-	if !ok {
-		return nil
-	}
-	switch vals := raw.(type) {
-	case []string:
-		return vals
-	case []any:
-		out := make([]string, 0, len(vals))
-		for _, v := range vals {
-			if s, ok := v.(string); ok {
-				out = append(out, s)
-			}
-		}
-		return out
-	default:
-		return nil
-	}
 }

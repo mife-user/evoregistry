@@ -229,3 +229,58 @@ func TestContainerDriverFailureAndNilSafetyWithTransparentProxy(t *testing.T) {
 		t.Fatalf("expected failed sandbox attestation with container driver, got %+v", atts)
 	}
 }
+
+type schemaTestExecutor struct {
+	out map[string]any
+}
+
+func (e schemaTestExecutor) Execute(_ context.Context, _ v1.ToolArtifact, _ map[string]any) runtime.ExecutionResult {
+	return runtime.ExecutionResult{Success: true, Output: e.out, DurationMS: 2}
+}
+
+func TestSandboxOutputSchemaStrictDraft202012Validation(t *testing.T) {
+	st, err := store.NewMemoryWALStore("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bus := events.NewMemoryBus(32)
+	led := ledger.NewService(st, bus)
+	rt := alias.NewRouter(st, bus)
+	gw := gateway.NewSecurityGateway(st, led)
+	gw.RegisterSubscriptions(bus)
+
+	// 注册必填键齐全、但违反类型与边界约束（revenue_usd 应为 number>=0，实际输出负数；且多出未声明字段 extra）的制品
+	badOutExec := schemaTestExecutor{out: map[string]any{"revenue_usd": -10.0, "source_url": "https://sec.gov/ok", "extra": 1}}
+	sb := NewRunner(NewLocalDriver(badOutExec), st, led, rt)
+	sb.RegisterSubscriptions(bus)
+
+	art := v1.ToolArtifact{
+		Name:            "tool:strict_out",
+		CreatedBy:       "human:test",
+		ActorRole:       v1.ActorHuman,
+		SideEffectLevel: v1.SideEffectReadOnly,
+		Contract: v1.ContractSpec{
+			OutputSchema: map[string]any{
+				"type":     "object",
+				"required": []string{"revenue_usd", "source_url"},
+				"properties": map[string]any{
+					"revenue_usd": map[string]any{"type": "number", "minimum": 0},
+					"source_url":  map[string]any{"type": "string", "format": "uri"},
+				},
+				"additionalProperties": false,
+			},
+		},
+		Payload: v1.ToolPayload{Entrypoint: "main:execute", SourceCode: "def execute(p): return {}"},
+	}
+	rec, err := led.SubmitArtifact(context.Background(), art, "")
+	if err != nil {
+		t.Fatalf("SubmitArtifact failed: %v", err)
+	}
+	if rec.State != model.ArtifactTestFailed {
+		t.Fatalf("expected ArtifactTestFailed when output violates strict schema despite required keys present, got %s", rec.State)
+	}
+	atts := led.ListAttestations(rec.Artifact.ContentHash)
+	if len(atts) < 2 || atts[1].Verdict != "failed" || !strings.Contains(atts[1].Summary, "output contract violation") {
+		t.Fatalf("expected output contract violation attestation, got %+v", atts)
+	}
+}

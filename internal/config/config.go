@@ -2,6 +2,7 @@ package config
 
 import (
 	"github.com/evoregistry/evoregistry/internal/ledger"
+	"github.com/evoregistry/evoregistry/internal/policy"
 	"github.com/evoregistry/evoregistry/internal/telemetry"
 )
 
@@ -9,7 +10,9 @@ import (
 type Config struct {
 	Mode               string
 	ListenAddr         string
+	StorageDriver      string // "memory_wal" | "embedded"
 	WALPath            string
+	DataDir            string
 	EnableConsole      bool
 	ExecutorMode       string // "mock" | "subprocess" | "container"
 	ContainerEngine    string // "auto" | "docker" | "podman"
@@ -21,6 +24,7 @@ type Config struct {
 	LLMModel           string
 	LLMBaseURL         string
 	AdminToken         string // 可选控制面写接口 Bearer 鉴权令牌（非 --dev 模式推荐配置）
+	PolicyRules        []policy.Rule
 	Telemetry          telemetry.Config
 	Outbox             ledger.OutboxRelayConfig
 }
@@ -30,6 +34,7 @@ func DefaultDevConfig() Config {
 	return Config{
 		Mode:              "dev",
 		ListenAddr:        "127.0.0.1:8080",
+		StorageDriver:     "memory_wal",
 		WALPath:           "",
 		EnableConsole:     true,
 		ExecutorMode:      "mock",

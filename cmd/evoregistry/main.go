@@ -42,9 +42,13 @@ func main() {
 
 func runServer(args []string) {
 	fs := flag.NewFlagSet("server", flag.ExitOnError)
+	configPath := fs.String("config", "", "可选 YAML 配置文件路径（如 configs/config.dev.yaml）")
+	policyPath := fs.String("policy", "", "可选 BYO 策略路由 YAML 文件路径（如 configs/registry-policy.example.yaml）")
 	devMode := fs.Bool("dev", false, "启动模式 A：单进程 All-in-One 本地研发模式（内置控制台与全组件内存总线）")
 	addr := fs.String("addr", "127.0.0.1:8080", "HTTP 控制面与 MCP 监听地址")
+	storageDriver := fs.String("storage", "memory_wal", "持久化存储引擎：memory_wal | embedded")
 	walPath := fs.String("wal", "", "可选本地 JSONL WAL 持久化路径（留空则纯内存运行）")
+	dataDir := fs.String("data-dir", "", "embedded 存储引擎数据目录（默认 ./data/embedded）")
 	executorMode := fs.String("executor", "mock", "工具执行驱动模式：mock（演示模拟）、subprocess（Tier 0 子进程）或 container（Tier 1 容器沙盒）")
 	containerEngine := fs.String("container-engine", "auto", "Tier 1 容器引擎：auto | docker | podman")
 	containerNetwork := fs.String("container-network", "", "Tier 1 容器隔离网络名称（留空使用引擎默认网络，无白名单自动强制 --network=none）")
@@ -56,27 +60,67 @@ func runServer(args []string) {
 	_ = fs.Parse(args)
 
 	cfg := config.DefaultDevConfig()
-	if !*devMode {
-		cfg.Mode = "standalone"
+	if *configPath != "" {
+		loaded, err := config.LoadConfigFile(*configPath)
+		if err != nil {
+			slog.Error("加载 YAML 配置文件失败", "path", *configPath, "error", err)
+			os.Exit(1)
+		}
+		cfg = loaded
 	}
-	cfg.ListenAddr = *addr
-	cfg.WALPath = *walPath
-	if *executorMode != "" {
+	if *policyPath != "" {
+		rules, err := config.LoadPolicyFile(*policyPath)
+		if err != nil {
+			slog.Error("加载 YAML 策略文件失败", "path", *policyPath, "error", err)
+			os.Exit(1)
+		}
+		cfg.PolicyRules = rules
+	}
+
+	setFlags := make(map[string]bool)
+	fs.Visit(func(f *flag.Flag) { setFlags[f.Name] = true })
+
+	if *configPath == "" && !*devMode {
+		cfg.Mode = "standalone"
+	} else if setFlags["dev"] && *devMode {
+		cfg.Mode = "dev"
+	}
+	if setFlags["addr"] || *configPath == "" {
+		cfg.ListenAddr = *addr
+	}
+	if setFlags["storage"] {
+		cfg.StorageDriver = *storageDriver
+	}
+	if setFlags["wal"] {
+		cfg.WALPath = *walPath
+	}
+	if setFlags["data-dir"] {
+		cfg.DataDir = *dataDir
+	}
+	if setFlags["executor"] {
 		cfg.ExecutorMode = *executorMode
 	}
-	if *containerEngine != "" {
+	if setFlags["container-engine"] {
 		cfg.ContainerEngine = *containerEngine
 	}
-	cfg.ContainerNetwork = *containerNetwork
-	cfg.ContainerProxyHost = *containerProxyHost
-	if *egressAddr != "" {
+	if setFlags["container-network"] {
+		cfg.ContainerNetwork = *containerNetwork
+	}
+	if setFlags["container-proxy-host"] {
+		cfg.ContainerProxyHost = *containerProxyHost
+	}
+	if setFlags["egress-addr"] {
 		cfg.EgressProxyAddr = *egressAddr
 	}
-	if *llmProvider != "" {
+	if setFlags["llm-provider"] {
 		cfg.LLMProvider = *llmProvider
 	}
-	cfg.LLMModel = *llmModel
-	cfg.LLMBaseURL = *llmBaseURL
+	if setFlags["llm-model"] {
+		cfg.LLMModel = *llmModel
+	}
+	if setFlags["llm-base-url"] {
+		cfg.LLMBaseURL = *llmBaseURL
+	}
 
 	application, err := app.NewAllInOne(cfg)
 	if err != nil {

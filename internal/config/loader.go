@@ -1,0 +1,245 @@
+package config
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/evoregistry/evoregistry/internal/policy"
+	v1 "github.com/evoregistry/evoregistry/pkg/api/v1"
+)
+
+// LoadConfigFile 从 YAML 配置文件解析并合并为运行时 Config（支持 ${VAR:-default} 展开）。
+func LoadConfigFile(path string) (Config, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return Config{}, fmt.Errorf("read config %q: %w", path, err)
+	}
+	parsed, err := ParseYAML(string(raw))
+	if err != nil {
+		return Config{}, fmt.Errorf("parse config %q: %w", path, err)
+	}
+	expanded := ExpandEnvVars(parsed)
+	root, ok := expanded.(map[string]any)
+	if !ok {
+		return Config{}, fmt.Errorf("config %q root must be a YAML mapping", path)
+	}
+
+	cfg := DefaultDevConfig()
+	if m, ok := asString(root["mode"]); ok && m != "" {
+		cfg.Mode = m
+	}
+	if srv, ok := asMap(root["server"]); ok {
+		if addr, ok := asString(srv["addr"]); ok && addr != "" {
+			cfg.ListenAddr = addr
+		}
+		if b, ok := asBool(srv["enable_console"]); ok {
+			cfg.EnableConsole = b
+		}
+	}
+	if st, ok := asMap(root["storage"]); ok {
+		if drv, ok := asString(st["driver"]); ok && drv != "" {
+			cfg.StorageDriver = drv
+		}
+		if wp, ok := asString(st["wal_path"]); ok {
+			cfg.WALPath = wp
+		}
+		if dd, ok := asString(st["data_dir"]); ok {
+			cfg.DataDir = dd
+		}
+		if pollMS, ok := asInt(st["outbox_poll_interval_ms"]); ok && pollMS > 0 {
+			cfg.Outbox.PollInterval = time.Duration(pollMS) * time.Millisecond
+		}
+	}
+	if ep, ok := asMap(root["egress_proxy"]); ok {
+		if addr, ok := asString(ep["addr"]); ok && addr != "" {
+			cfg.EgressProxyAddr = addr
+			cfg.EnableEgressProxy = true
+		}
+	}
+	if tel, ok := asMap(root["telemetry"]); ok {
+		if ws, ok := asInt(tel["window_size"]); ok && ws > 0 {
+			cfg.Telemetry.WindowSize = ws
+		}
+		if ms, ok := asInt(tel["min_samples"]); ok && ms > 0 {
+			cfg.Telemetry.MinSamples = ms
+		}
+		if rate, ok := asFloat(tel["sla_success_rate"]); ok && rate > 0 {
+			cfg.Telemetry.SLASuccessRate = rate
+		}
+		if pc, ok := asInt(tel["probation_window_calls"]); ok && pc > 0 {
+			cfg.Telemetry.ProbationPromoteSuccesses = pc
+		}
+		if pe, ok := asInt(tel["probation_max_consecutive_failures"]); ok && pe > 0 {
+			cfg.Telemetry.ProbationMaxConsecutiveErrors = pe
+		}
+	}
+	if sb, ok := asMap(root["sandbox"]); ok {
+		if drv, ok := asString(sb["driver"]); ok && drv != "" {
+			switch drv {
+			case "local_subprocess", "subprocess":
+				cfg.ExecutorMode = "subprocess"
+			case "container", "docker", "podman":
+				cfg.ExecutorMode = "container"
+			case "mock":
+				cfg.ExecutorMode = "mock"
+			}
+		}
+	}
+	if dw, ok := asMap(root["darwin"]); ok {
+		if prov, ok := asString(dw["provider"]); ok && prov != "" {
+			cfg.LLMProvider = prov
+		}
+		if model, ok := asString(dw["model"]); ok {
+			cfg.LLMModel = model
+		}
+		if baseURL, ok := asString(dw["base_url"]); ok {
+			cfg.LLMBaseURL = baseURL
+		}
+	}
+	return cfg, nil
+}
+
+// LoadPolicyFile 解析模式 C 的 registry-policy.yaml 企业策略路由清单。
+func LoadPolicyFile(path string) ([]policy.Rule, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read policy %q: %w", path, err)
+	}
+	parsed, err := ParseYAML(string(raw))
+	if err != nil {
+		return nil, fmt.Errorf("parse policy %q: %w", path, err)
+	}
+	expanded := ExpandEnvVars(parsed)
+	root, ok := expanded.(map[string]any)
+	if !ok {
+		return nil, fmt.Errorf("policy %q root must be a YAML mapping", path)
+	}
+	pipelines, ok := asMap(root["pipelines"])
+	if !ok {
+		return nil, fmt.Errorf("policy %q missing pipelines mapping", path)
+	}
+	var rules []policy.Rule
+	for nsPattern, rawList := range pipelines {
+		items, ok := rawList.([]any)
+		if !ok {
+			return nil, fmt.Errorf("policy pipeline %q must be a sequence", nsPattern)
+		}
+		for _, item := range items {
+			m, ok := asMap(item)
+			if !ok {
+				return nil, fmt.Errorf("policy pipeline %q entry must be a mapping", nsPattern)
+			}
+			trig, _ := asString(m["trigger"])
+			plug, _ := asString(m["plugin"])
+			u, _ := asString(m["url"])
+			tms, _ := asInt(m["timeout_ms"])
+			var hdrs map[string]string
+			if hm, ok := asMap(m["headers"]); ok {
+				hdrs = make(map[string]string, len(hm))
+				for hk, hv := range hm {
+					if hs, ok := asString(hv); ok {
+						hdrs[hk] = hs
+					}
+				}
+			}
+			rules = append(rules, policy.Rule{
+				NamespacePattern: nsPattern,
+				TriggerEvent:     trig,
+				Plugin:           plug,
+				WebhookURL:       u,
+				TimeoutMS:        tms,
+				Headers:          hdrs,
+			})
+		}
+	}
+	return rules, nil
+}
+
+// ParseSkillYAML 解析 PRD v3.1/v4.0 Skill YAML（支持 kind: Skill / metadata / spec 嵌套结构与扁平 SkillSpec）。
+func ParseSkillYAML(data []byte) (v1.SkillSpec, error) {
+	parsed, err := ParseYAML(string(data))
+	if err != nil {
+		return v1.SkillSpec{}, err
+	}
+	root, ok := parsed.(map[string]any)
+	if !ok {
+		return v1.SkillSpec{}, fmt.Errorf("skill YAML root must be a mapping")
+	}
+
+	// 兼容 Kubernetes 风格 manifest (metadata + spec)
+	if specMap, hasSpec := asMap(root["spec"]); hasSpec {
+		flat := make(map[string]any, len(specMap)+3)
+		for k, v := range specMap {
+			flat[k] = v
+		}
+		if meta, ok := asMap(root["metadata"]); ok {
+			if name, ok := asString(meta["name"]); ok {
+				flat["name"] = name
+			}
+			if ch, ok := asString(meta["content_hash"]); ok {
+				flat["content_hash"] = ch
+			}
+			if desc, ok := asString(meta["description"]); ok {
+				flat["description"] = desc
+			}
+		}
+		root = flat
+	}
+
+	rawJSON, err := json.Marshal(root)
+	if err != nil {
+		return v1.SkillSpec{}, err
+	}
+	var sk v1.SkillSpec
+	if err := json.Unmarshal(rawJSON, &sk); err != nil {
+		return v1.SkillSpec{}, err
+	}
+	if strings.TrimSpace(sk.Name) == "" {
+		return v1.SkillSpec{}, fmt.Errorf("skill YAML missing name")
+	}
+	return sk, nil
+}
+
+func asMap(v any) (map[string]any, bool) {
+	m, ok := v.(map[string]any)
+	return m, ok
+}
+
+func asString(v any) (string, bool) {
+	s, ok := v.(string)
+	return s, ok
+}
+
+func asBool(v any) (bool, bool) {
+	b, ok := v.(bool)
+	return b, ok
+}
+
+func asInt(v any) (int, bool) {
+	switch tv := v.(type) {
+	case int:
+		return tv, true
+	case int64:
+		return int(tv), true
+	case float64:
+		return int(tv), true
+	default:
+		return 0, false
+	}
+}
+
+func asFloat(v any) (float64, bool) {
+	switch tv := v.(type) {
+	case float64:
+		return tv, true
+	case int64:
+		return float64(tv), true
+	case int:
+		return float64(tv), true
+	default:
+		return 0, false
+	}
+}

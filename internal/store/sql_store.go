@@ -1,0 +1,769 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/evoregistry/evoregistry/internal/model"
+	v1 "github.com/evoregistry/evoregistry/pkg/api/v1"
+	"github.com/evoregistry/evoregistry/pkg/cloudevents"
+)
+
+// SQLStore 基于 Go 标准库 database/sql 实现 Store 接口，兼容 SQLite 与 PostgreSQL 6+1 关系表模型。
+type SQLStore struct {
+	db      *sql.DB
+	dialect SQLDialect
+
+	leaseMu sync.Mutex
+	leases  map[string]time.Time
+}
+
+// NewSQLStore 创建标准 database/sql 存储适配器。
+func NewSQLStore(db *sql.DB, dialect SQLDialect) *SQLStore {
+	if dialect == "" {
+		dialect = DialectSQLite
+	}
+	return &SQLStore{
+		db:      db,
+		dialect: dialect,
+		leases:  make(map[string]time.Time),
+	}
+}
+
+// InitSchema 幂等初始化 6+1 关系表与索引。
+func (s *SQLStore) InitSchema(ctx context.Context) error {
+	if s.db == nil {
+		return errors.New("sql store db is nil")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	for _, stmt := range SchemaStatements(s.dialect) {
+		if _, err := s.db.ExecContext(ctx, stmt); err != nil {
+			return fmt.Errorf("init schema statement: %w", err)
+		}
+	}
+	return nil
+}
+
+func (s *SQLStore) rebind(query string) string {
+	if s.dialect != DialectPostgres {
+		return query
+	}
+	var b strings.Builder
+	b.Grow(len(query) + 16)
+	idx := 1
+	for i := 0; i < len(query); i++ {
+		if query[i] == '?' {
+			b.WriteByte('$')
+			b.WriteString(strconv.Itoa(idx))
+			idx++
+		} else {
+			b.WriteByte(query[i])
+		}
+	}
+	return b.String()
+}
+
+func (s *SQLStore) PutArtifact(rec ArtifactRecord, outbox *cloudevents.Event) error {
+	ctx := context.Background()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	var existing string
+	err = tx.QueryRowContext(ctx, s.rebind(`SELECT content_hash FROM artifacts WHERE content_hash = ?`), rec.Artifact.ContentHash).Scan(&existing)
+	if err == nil {
+		return fmt.Errorf("artifact %s already exists (immutable ledger)", rec.Artifact.ContentHash)
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+
+	now := time.Now().UTC()
+	artBytes, err := json.Marshal(rec.Artifact)
+	if err != nil {
+		return err
+	}
+	createdAt := rec.Artifact.CreatedAt
+	if createdAt.IsZero() {
+		createdAt = now
+	}
+
+	_, err = tx.ExecContext(ctx, s.rebind(`INSERT INTO artifacts (
+		content_hash, tool_name, parent_hash, actor_role, created_by, side_effect_level,
+		state, schema_fingerprint, artifact_json, created_at, updated_at
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`),
+		rec.Artifact.ContentHash,
+		rec.Artifact.Name,
+		rec.Artifact.ParentHash,
+		string(rec.Artifact.ActorRole),
+		rec.Artifact.CreatedBy,
+		string(rec.Artifact.SideEffectLevel),
+		string(rec.State),
+		rec.Artifact.Contract.SchemaFingerprint,
+		string(artBytes),
+		createdAt.UTC(),
+		now,
+	)
+	if err != nil {
+		return err
+	}
+
+	if outbox != nil {
+		if err := s.insertOutboxTx(ctx, tx, *outbox, now); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func (s *SQLStore) insertOutboxTx(ctx context.Context, tx *sql.Tx, evt cloudevents.Event, now time.Time) error {
+	payloadBytes, err := json.Marshal(evt)
+	if err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, s.rebind(`INSERT INTO outbox_events (
+		event_id, event_type, payload_json, status, retry_count, last_error, next_attempt_at, created_at, updated_at, dispatched_at
+	) VALUES (?, ?, ?, ?, 0, '', NULL, ?, ?, NULL)`),
+		evt.ID,
+		evt.Type,
+		string(payloadBytes),
+		OutboxStatusPending,
+		now,
+		now,
+	)
+	return err
+}
+
+func (s *SQLStore) GetArtifact(contentHash string) (ArtifactRecord, bool) {
+	var artJSON, stateStr string
+	var updatedAt time.Time
+	err := s.db.QueryRow(s.rebind(`SELECT artifact_json, state, updated_at FROM artifacts WHERE content_hash = ?`), contentHash).
+		Scan(&artJSON, &stateStr, &updatedAt)
+	if err != nil {
+		return ArtifactRecord{}, false
+	}
+	var art v1.ToolArtifact
+	if err := json.Unmarshal([]byte(artJSON), &art); err != nil {
+		return ArtifactRecord{}, false
+	}
+	return ArtifactRecord{
+		Artifact:  art,
+		State:     model.ArtifactState(stateStr),
+		UpdatedAt: updatedAt.UTC(),
+	}, true
+}
+
+func (s *SQLStore) ListArtifacts() []ArtifactRecord {
+	rows, err := s.db.Query(`SELECT artifact_json, state, updated_at FROM artifacts`)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+
+	var out []ArtifactRecord
+	for rows.Next() {
+		var artJSON, stateStr string
+		var updatedAt time.Time
+		if rows.Scan(&artJSON, &stateStr, &updatedAt) != nil {
+			continue
+		}
+		var art v1.ToolArtifact
+		if json.Unmarshal([]byte(artJSON), &art) != nil {
+			continue
+		}
+		out = append(out, ArtifactRecord{
+			Artifact:  art,
+			State:     model.ArtifactState(stateStr),
+			UpdatedAt: updatedAt.UTC(),
+		})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].Artifact.CreatedAt.After(out[j].Artifact.CreatedAt)
+	})
+	return out
+}
+
+func (s *SQLStore) UpdateArtifactState(contentHash string, to model.ArtifactState, att *v1.Attestation, outbox *cloudevents.Event) (ArtifactRecord, error) {
+	ctx := context.Background()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return ArtifactRecord{}, err
+	}
+	defer tx.Rollback()
+
+	var artJSON, stateStr string
+	err = tx.QueryRowContext(ctx, s.rebind(`SELECT artifact_json, state FROM artifacts WHERE content_hash = ?`), contentHash).
+		Scan(&artJSON, &stateStr)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ArtifactRecord{}, fmt.Errorf("artifact %s not found", contentHash)
+	}
+	if err != nil {
+		return ArtifactRecord{}, err
+	}
+
+	curState := model.ArtifactState(stateStr)
+	if curState == to && (att != nil || outbox != nil) {
+		return ArtifactRecord{}, fmt.Errorf("%w: artifact %s already in state %s", ErrArtifactTransitionConflict, contentHash, to)
+	}
+	if err := model.ValidateArtifactTransition(curState, to); err != nil {
+		return ArtifactRecord{}, err
+	}
+
+	var art v1.ToolArtifact
+	if err := json.Unmarshal([]byte(artJSON), &art); err != nil {
+		return ArtifactRecord{}, err
+	}
+
+	now := time.Now().UTC()
+	if _, err := tx.ExecContext(ctx, s.rebind(`UPDATE artifacts SET state = ?, updated_at = ? WHERE content_hash = ?`),
+		string(to), now, contentHash); err != nil {
+		return ArtifactRecord{}, err
+	}
+
+	if att != nil {
+		detailsBytes, err := json.Marshal(att.Details)
+		if err != nil {
+			return ArtifactRecord{}, err
+		}
+		issuedAt := att.IssuedAt
+		if issuedAt.IsZero() {
+			issuedAt = now
+		}
+		if _, err := tx.ExecContext(ctx, s.rebind(`INSERT INTO attestations (
+			id, content_hash, stage, verdict, summary, details_json, issued_by, issued_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`),
+			att.ID, att.ContentHash, att.Stage, att.Verdict, att.Summary, string(detailsBytes), att.IssuedBy, issuedAt.UTC(),
+		); err != nil {
+			return ArtifactRecord{}, err
+		}
+	}
+
+	if outbox != nil {
+		if err := s.insertOutboxTx(ctx, tx, *outbox, now); err != nil {
+			return ArtifactRecord{}, err
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return ArtifactRecord{}, err
+	}
+	return ArtifactRecord{
+		Artifact:  art,
+		State:     to,
+		UpdatedAt: now,
+	}, nil
+}
+
+func (s *SQLStore) ListAttestations(contentHash string) []v1.Attestation {
+	rows, err := s.db.Query(s.rebind(`SELECT id, content_hash, stage, verdict, summary, details_json, issued_by, issued_at FROM attestations WHERE content_hash = ? ORDER BY issued_at ASC`), contentHash)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+
+	var out []v1.Attestation
+	for rows.Next() {
+		var a v1.Attestation
+		var detailsJSON string
+		var issuedAt time.Time
+		if rows.Scan(&a.ID, &a.ContentHash, &a.Stage, &a.Verdict, &a.Summary, &detailsJSON, &a.IssuedBy, &issuedAt) != nil {
+			continue
+		}
+		if detailsJSON != "" && detailsJSON != "null" {
+			_ = json.Unmarshal([]byte(detailsJSON), &a.Details)
+		}
+		a.IssuedAt = issuedAt.UTC()
+		out = append(out, a)
+	}
+	return out
+}
+
+func (s *SQLStore) PutRoute(route v1.AliasRoute) error {
+	now := time.Now().UTC()
+	_, err := s.db.Exec(s.rebind(`INSERT INTO alias_routes (
+		alias_uri, tool_name, primary_hash, candidate_hash, fallback_hash, mode, canary_weight, side_effect_level, updated_at
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+	ON CONFLICT(alias_uri) DO UPDATE SET
+		tool_name = excluded.tool_name,
+		primary_hash = excluded.primary_hash,
+		candidate_hash = excluded.candidate_hash,
+		fallback_hash = excluded.fallback_hash,
+		mode = excluded.mode,
+		canary_weight = excluded.canary_weight,
+		side_effect_level = excluded.side_effect_level,
+		updated_at = excluded.updated_at`),
+		route.AliasURI, route.ToolName, route.PrimaryHash, route.CandidateHash, route.FallbackHash,
+		route.Mode, route.CanaryWeight, string(route.SideEffect), now,
+	)
+	return err
+}
+
+func (s *SQLStore) GetRoute(aliasURI string) (v1.AliasRoute, bool) {
+	var r v1.AliasRoute
+	var sideEffect string
+	var updatedAt time.Time
+	err := s.db.QueryRow(s.rebind(`SELECT alias_uri, tool_name, primary_hash, candidate_hash, fallback_hash, mode, canary_weight, side_effect_level, updated_at FROM alias_routes WHERE alias_uri = ?`), aliasURI).
+		Scan(&r.AliasURI, &r.ToolName, &r.PrimaryHash, &r.CandidateHash, &r.FallbackHash, &r.Mode, &r.CanaryWeight, &sideEffect, &updatedAt)
+	if err != nil {
+		return v1.AliasRoute{}, false
+	}
+	r.SideEffect = v1.SideEffectLevel(sideEffect)
+	r.UpdatedAt = updatedAt.UTC()
+	return r, true
+}
+
+func (s *SQLStore) ListRoutes() []v1.AliasRoute {
+	rows, err := s.db.Query(`SELECT alias_uri, tool_name, primary_hash, candidate_hash, fallback_hash, mode, canary_weight, side_effect_level, updated_at FROM alias_routes ORDER BY alias_uri ASC`)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+
+	var out []v1.AliasRoute
+	for rows.Next() {
+		var r v1.AliasRoute
+		var sideEffect string
+		var updatedAt time.Time
+		if rows.Scan(&r.AliasURI, &r.ToolName, &r.PrimaryHash, &r.CandidateHash, &r.FallbackHash, &r.Mode, &r.CanaryWeight, &sideEffect, &updatedAt) != nil {
+			continue
+		}
+		r.SideEffect = v1.SideEffectLevel(sideEffect)
+		r.UpdatedAt = updatedAt.UTC()
+		out = append(out, r)
+	}
+	return out
+}
+
+func (s *SQLStore) PutSnapshot(snap v1.ForensicSnapshot) error {
+	inBytes, err := json.Marshal(snap.InputPayload)
+	if err != nil {
+		return err
+	}
+	var exJSON string
+	if snap.HTTPExchange != nil {
+		b, err := json.Marshal(snap.HTTPExchange)
+		if err != nil {
+			return err
+		}
+		exJSON = string(b)
+	}
+	capturedAt := snap.CapturedAt
+	if capturedAt.IsZero() {
+		capturedAt = time.Now().UTC()
+	}
+	_, err = s.db.Exec(s.rebind(`INSERT INTO forensic_snapshots (
+		incident_id, tool_name, failed_hash, error_signature, redacted_input_json, error_type, stack_trace, http_exchange_json, captured_at
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+	ON CONFLICT(incident_id) DO UPDATE SET
+		tool_name = excluded.tool_name,
+		failed_hash = excluded.failed_hash,
+		error_signature = excluded.error_signature,
+		redacted_input_json = excluded.redacted_input_json,
+		error_type = excluded.error_type,
+		stack_trace = excluded.stack_trace,
+		http_exchange_json = excluded.http_exchange_json,
+		captured_at = excluded.captured_at`),
+		snap.IncidentID, snap.ToolName, snap.FailedHash, snap.ErrorSignature, string(inBytes), snap.ErrorType, snap.StackTrace, exJSON, capturedAt.UTC(),
+	)
+	return err
+}
+
+func scanSnapshot(scanner interface{ Scan(...any) error }) (v1.ForensicSnapshot, error) {
+	var snap v1.ForensicSnapshot
+	var inJSON, exJSON string
+	var capturedAt time.Time
+	if err := scanner.Scan(&snap.IncidentID, &snap.ToolName, &snap.FailedHash, &snap.ErrorSignature, &inJSON, &snap.ErrorType, &snap.StackTrace, &exJSON, &capturedAt); err != nil {
+		return v1.ForensicSnapshot{}, err
+	}
+	if inJSON != "" && inJSON != "null" {
+		_ = json.Unmarshal([]byte(inJSON), &snap.InputPayload)
+	}
+	if exJSON != "" && exJSON != "null" {
+		var ex v1.HTTPExchange
+		if json.Unmarshal([]byte(exJSON), &ex) == nil {
+			snap.HTTPExchange = &ex
+		}
+	}
+	snap.CapturedAt = capturedAt.UTC()
+	return snap, nil
+}
+
+func (s *SQLStore) GetSnapshot(incidentID string) (v1.ForensicSnapshot, bool) {
+	row := s.db.QueryRow(s.rebind(`SELECT incident_id, tool_name, failed_hash, error_signature, redacted_input_json, error_type, stack_trace, http_exchange_json, captured_at FROM forensic_snapshots WHERE incident_id = ?`), incidentID)
+	snap, err := scanSnapshot(row)
+	if err != nil {
+		return v1.ForensicSnapshot{}, false
+	}
+	return snap, true
+}
+
+func (s *SQLStore) LatestSnapshotForHash(failedHash string) (v1.ForensicSnapshot, bool) {
+	row := s.db.QueryRow(s.rebind(`SELECT incident_id, tool_name, failed_hash, error_signature, redacted_input_json, error_type, stack_trace, http_exchange_json, captured_at FROM forensic_snapshots WHERE failed_hash = ? ORDER BY captured_at DESC LIMIT 1`), failedHash)
+	snap, err := scanSnapshot(row)
+	if err != nil {
+		return v1.ForensicSnapshot{}, false
+	}
+	return snap, true
+}
+
+func (s *SQLStore) ListSnapshots() []v1.ForensicSnapshot {
+	rows, err := s.db.Query(`SELECT incident_id, tool_name, failed_hash, error_signature, redacted_input_json, error_type, stack_trace, http_exchange_json, captured_at FROM forensic_snapshots ORDER BY captured_at DESC`)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+
+	var out []v1.ForensicSnapshot
+	for rows.Next() {
+		if snap, err := scanSnapshot(rows); err == nil {
+			out = append(out, snap)
+		}
+	}
+	return out
+}
+
+func (s *SQLStore) PutEvolutionRun(run v1.EvolutionRun) error {
+	now := time.Now().UTC()
+	createdAt := run.CreatedAt
+	if createdAt.IsZero() {
+		createdAt = now
+	}
+	candBytes, err := json.Marshal(run.CandidateHashes)
+	if err != nil {
+		return err
+	}
+	procBytes, err := json.Marshal(run.ProcessedEventIDs)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.Exec(s.rebind(`INSERT INTO evolution_runs (
+		run_id, lock_key, tool_name, alias_uri, parent_hash, snapshot_id, state, attempt_count, candidate_hashes, processed_event_ids_json, last_feedback, created_at, updated_at
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	ON CONFLICT(run_id) DO UPDATE SET
+		lock_key = excluded.lock_key,
+		tool_name = excluded.tool_name,
+		alias_uri = excluded.alias_uri,
+		parent_hash = excluded.parent_hash,
+		snapshot_id = excluded.snapshot_id,
+		state = excluded.state,
+		attempt_count = excluded.attempt_count,
+		candidate_hashes = excluded.candidate_hashes,
+		processed_event_ids_json = excluded.processed_event_ids_json,
+		last_feedback = excluded.last_feedback,
+		updated_at = excluded.updated_at`),
+		run.RunID, run.LockKey, run.ToolName, run.AliasURI, run.ParentHash, run.SnapshotID,
+		run.State, run.AttemptCount, string(candBytes), string(procBytes), run.LastFeedback, createdAt.UTC(), now,
+	)
+	return err
+}
+
+func scanEvolutionRun(scanner interface{ Scan(...any) error }) (v1.EvolutionRun, error) {
+	var r v1.EvolutionRun
+	var candJSON, procJSON string
+	var createdAt, updatedAt time.Time
+	if err := scanner.Scan(&r.RunID, &r.LockKey, &r.ToolName, &r.AliasURI, &r.ParentHash, &r.SnapshotID, &r.State, &r.AttemptCount, &candJSON, &procJSON, &r.LastFeedback, &createdAt, &updatedAt); err != nil {
+		return v1.EvolutionRun{}, err
+	}
+	if candJSON != "" && candJSON != "null" {
+		_ = json.Unmarshal([]byte(candJSON), &r.CandidateHashes)
+	}
+	if procJSON != "" && procJSON != "null" {
+		_ = json.Unmarshal([]byte(procJSON), &r.ProcessedEventIDs)
+	}
+	r.CreatedAt = createdAt.UTC()
+	r.UpdatedAt = updatedAt.UTC()
+	return r, nil
+}
+
+func (s *SQLStore) GetEvolutionRun(runID string) (v1.EvolutionRun, bool) {
+	row := s.db.QueryRow(s.rebind(`SELECT run_id, lock_key, tool_name, alias_uri, parent_hash, snapshot_id, state, attempt_count, candidate_hashes, processed_event_ids_json, last_feedback, created_at, updated_at FROM evolution_runs WHERE run_id = ?`), runID)
+	r, err := scanEvolutionRun(row)
+	if err != nil {
+		return v1.EvolutionRun{}, false
+	}
+	return r, true
+}
+
+func (s *SQLStore) ListEvolutionRuns() []v1.EvolutionRun {
+	rows, err := s.db.Query(`SELECT run_id, lock_key, tool_name, alias_uri, parent_hash, snapshot_id, state, attempt_count, candidate_hashes, processed_event_ids_json, last_feedback, created_at, updated_at FROM evolution_runs ORDER BY created_at DESC`)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+
+	var out []v1.EvolutionRun
+	for rows.Next() {
+		if r, err := scanEvolutionRun(rows); err == nil {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+func (s *SQLStore) PutSkill(skill v1.SkillSpec) error {
+	specBytes, err := json.Marshal(skill)
+	if err != nil {
+		return err
+	}
+	now := time.Now().UTC()
+	_, err = s.db.Exec(s.rebind(`INSERT INTO skills (name, content_hash, spec_json, updated_at)
+	VALUES (?, ?, ?, ?)
+	ON CONFLICT(name) DO UPDATE SET
+		content_hash = excluded.content_hash,
+		spec_json = excluded.spec_json,
+		updated_at = excluded.updated_at`),
+		skill.Name, skill.ContentHash, string(specBytes), now,
+	)
+	return err
+}
+
+func (s *SQLStore) GetSkill(name string) (v1.SkillSpec, bool) {
+	var specJSON string
+	if err := s.db.QueryRow(s.rebind(`SELECT spec_json FROM skills WHERE name = ?`), name).Scan(&specJSON); err != nil {
+		return v1.SkillSpec{}, false
+	}
+	var sk v1.SkillSpec
+	if json.Unmarshal([]byte(specJSON), &sk) != nil {
+		return v1.SkillSpec{}, false
+	}
+	return sk, true
+}
+
+func (s *SQLStore) ListSkills() []v1.SkillSpec {
+	rows, err := s.db.Query(`SELECT spec_json FROM skills ORDER BY name ASC`)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+
+	var out []v1.SkillSpec
+	for rows.Next() {
+		var specJSON string
+		if rows.Scan(&specJSON) != nil {
+			continue
+		}
+		var sk v1.SkillSpec
+		if json.Unmarshal([]byte(specJSON), &sk) == nil {
+			out = append(out, sk)
+		}
+	}
+	return out
+}
+
+func scanOutboxRecord(scanner interface{ Scan(...any) error }) (OutboxRecord, error) {
+	var rec OutboxRecord
+	var payloadJSON string
+	var nextAt, dispatchedAt sql.NullTime
+	var createdAt, updatedAt time.Time
+	if err := scanner.Scan(&payloadJSON, &rec.Status, &rec.RetryCount, &rec.LastError, &nextAt, &createdAt, &updatedAt, &dispatchedAt); err != nil {
+		return OutboxRecord{}, err
+	}
+	if err := json.Unmarshal([]byte(payloadJSON), &rec.Event); err != nil {
+		return OutboxRecord{}, err
+	}
+	rec.CreatedAt = createdAt.UTC()
+	rec.UpdatedAt = updatedAt.UTC()
+	if nextAt.Valid {
+		t := nextAt.Time.UTC()
+		rec.NextAttemptAt = &t
+	}
+	if dispatchedAt.Valid {
+		t := dispatchedAt.Time.UTC()
+		rec.DispatchedAt = &t
+	}
+	return rec, nil
+}
+
+func (s *SQLStore) ListOutbox() []OutboxRecord {
+	rows, err := s.db.Query(`SELECT payload_json, status, retry_count, last_error, next_attempt_at, created_at, updated_at, dispatched_at FROM outbox_events ORDER BY created_at ASC, event_id ASC`)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+
+	var out []OutboxRecord
+	for rows.Next() {
+		if rec, err := scanOutboxRecord(rows); err == nil {
+			out = append(out, rec)
+		}
+	}
+	return out
+}
+
+func (s *SQLStore) GetOutbox(eventID string) (OutboxRecord, bool) {
+	row := s.db.QueryRow(s.rebind(`SELECT payload_json, status, retry_count, last_error, next_attempt_at, created_at, updated_at, dispatched_at FROM outbox_events WHERE event_id = ?`), eventID)
+	rec, err := scanOutboxRecord(row)
+	if err != nil {
+		return OutboxRecord{}, false
+	}
+	return rec, true
+}
+
+func (s *SQLStore) ListPendingOutbox(now time.Time) []OutboxRecord {
+	rows, err := s.db.Query(s.rebind(`SELECT payload_json, status, retry_count, last_error, next_attempt_at, created_at, updated_at, dispatched_at FROM outbox_events WHERE status = ? AND (next_attempt_at IS NULL OR next_attempt_at <= ?) ORDER BY created_at ASC, event_id ASC`),
+		OutboxStatusPending, now.UTC())
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+
+	s.leaseMu.Lock()
+	var out []OutboxRecord
+	for rows.Next() {
+		rec, err := scanOutboxRecord(rows)
+		if err != nil {
+			continue
+		}
+		if until, ok := s.leases[rec.Event.ID]; ok && until.After(now) {
+			continue
+		}
+		out = append(out, rec)
+	}
+	s.leaseMu.Unlock()
+	return out
+}
+
+func (s *SQLStore) TryClaimOutbox(eventID string, ttl time.Duration) bool {
+	if eventID == "" {
+		return false
+	}
+	if ttl <= 0 {
+		ttl = 10 * time.Second
+	}
+	now := time.Now().UTC()
+	s.leaseMu.Lock()
+	defer s.leaseMu.Unlock()
+	if until, ok := s.leases[eventID]; ok && until.After(now) {
+		return false
+	}
+	s.leases[eventID] = now.Add(ttl)
+	return true
+}
+
+func (s *SQLStore) ReleaseOutboxClaim(eventID string) {
+	if eventID == "" {
+		return
+	}
+	s.leaseMu.Lock()
+	delete(s.leases, eventID)
+	s.leaseMu.Unlock()
+}
+
+func (s *SQLStore) MarkOutboxDispatched(eventID string) error {
+	ctx := context.Background()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	var status string
+	err = tx.QueryRowContext(ctx, s.rebind(`SELECT status FROM outbox_events WHERE event_id = ?`), eventID).Scan(&status)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if status == OutboxStatusDispatched {
+		return nil
+	}
+	if status == OutboxStatusDeadLetter {
+		return fmt.Errorf("outbox event %s is %s; requeue before marking dispatched", eventID, status)
+	}
+	now := time.Now().UTC()
+	if _, err := tx.ExecContext(ctx, s.rebind(`UPDATE outbox_events SET status = ?, last_error = '', next_attempt_at = NULL, updated_at = ?, dispatched_at = ? WHERE event_id = ?`),
+		OutboxStatusDispatched, now, now, eventID); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *SQLStore) RecordOutboxFailure(eventID, lastErr string, nextAttempt time.Time, maxRetries int) (OutboxRecord, error) {
+	ctx := context.Background()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return OutboxRecord{}, err
+	}
+	defer tx.Rollback()
+
+	row := tx.QueryRowContext(ctx, s.rebind(`SELECT payload_json, status, retry_count, last_error, next_attempt_at, created_at, updated_at, dispatched_at FROM outbox_events WHERE event_id = ?`), eventID)
+	rec, err := scanOutboxRecord(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return OutboxRecord{}, fmt.Errorf("outbox event %s not found", eventID)
+	}
+	if err != nil {
+		return OutboxRecord{}, err
+	}
+	if rec.Status == OutboxStatusDispatched || rec.Status == OutboxStatusDeadLetter {
+		return rec, nil
+	}
+
+	now := time.Now().UTC()
+	rec.RetryCount++
+	rec.LastError = lastErr
+	rec.UpdatedAt = now
+	if maxRetries > 0 && rec.RetryCount >= maxRetries {
+		rec.Status = OutboxStatusDeadLetter
+		rec.NextAttemptAt = nil
+	} else {
+		rec.Status = OutboxStatusPending
+		t := nextAttempt.UTC()
+		rec.NextAttemptAt = &t
+	}
+	if _, err := tx.ExecContext(ctx, s.rebind(`UPDATE outbox_events SET status = ?, retry_count = ?, last_error = ?, next_attempt_at = ?, updated_at = ? WHERE event_id = ?`),
+		rec.Status, rec.RetryCount, rec.LastError, rec.NextAttemptAt, now, eventID); err != nil {
+		return OutboxRecord{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return OutboxRecord{}, err
+	}
+	return rec, nil
+}
+
+func (s *SQLStore) RequeueDeadLetter(eventID string) (OutboxRecord, error) {
+	ctx := context.Background()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return OutboxRecord{}, err
+	}
+	defer tx.Rollback()
+
+	row := tx.QueryRowContext(ctx, s.rebind(`SELECT payload_json, status, retry_count, last_error, next_attempt_at, created_at, updated_at, dispatched_at FROM outbox_events WHERE event_id = ?`), eventID)
+	rec, err := scanOutboxRecord(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return OutboxRecord{}, fmt.Errorf("outbox event %s not found", eventID)
+	}
+	if err != nil {
+		return OutboxRecord{}, err
+	}
+	if rec.Status != OutboxStatusDeadLetter {
+		return OutboxRecord{}, fmt.Errorf("outbox event %s is %s, not %s", eventID, rec.Status, OutboxStatusDeadLetter)
+	}
+	now := time.Now().UTC()
+	rec.Status = OutboxStatusPending
+	rec.RetryCount = 0
+	rec.LastError = ""
+	rec.NextAttemptAt = nil
+	rec.UpdatedAt = now
+	if _, err := tx.ExecContext(ctx, s.rebind(`UPDATE outbox_events SET status = ?, retry_count = 0, last_error = '', next_attempt_at = NULL, updated_at = ? WHERE event_id = ?`),
+		OutboxStatusPending, now, eventID); err != nil {
+		return OutboxRecord{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return OutboxRecord{}, err
+	}
+	return rec, nil
+}

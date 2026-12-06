@@ -994,3 +994,49 @@ func TestEndToEndSelfHealingPushesMCPToolsListChangedSSE(t *testing.T) {
 		t.Fatalf("POST /mcp tools/list failed: %d", respList.StatusCode)
 	}
 }
+
+func TestNewAllInOneEmbeddedStorageRestartAndInvalidDriver(t *testing.T) {
+	badCfg := config.DefaultDevConfig()
+	badCfg.StorageDriver = "sqlite_external"
+	if _, err := NewAllInOne(badCfg); err == nil || !strings.Contains(err.Error(), "unsupported storage_driver") {
+		t.Fatalf("expected unsupported storage_driver error, got %v", err)
+	}
+
+	dataDir := filepath.Join(t.TempDir(), "app-embedded")
+	cfg := config.DefaultDevConfig()
+	cfg.StorageDriver = "embedded"
+	cfg.DataDir = dataDir
+
+	app1, err := NewAllInOne(cfg)
+	if err != nil {
+		t.Fatalf("NewAllInOne embedded 1 failed: %v", err)
+	}
+	// 注册一个 Skill 并在触发关闭前压缩快照
+	sk := v1.SkillSpec{
+		Name:        "skill:embedded_restart",
+		ContentHash: "sha256:sk-emb-1",
+		Nodes:       []v1.SkillNode{{ID: "s1", ToolRef: "tool:search_financial_report@stable"}},
+	}
+	if err := app1.Store.PutSkill(sk); err != nil {
+		t.Fatal(err)
+	}
+	if emb, ok := app1.Store.(*store.EmbeddedStore); ok {
+		if err := emb.Compact(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_ = app1.Close(context.Background())
+
+	// 从同一 DataDir 重启，校验 Tool、Route 与 Skill 完整恢复
+	app2, err := NewAllInOne(cfg)
+	if err != nil {
+		t.Fatalf("NewAllInOne embedded 2 failed: %v", err)
+	}
+	defer app2.Close(context.Background())
+	if gotSk, ok := app2.Store.GetSkill("skill:embedded_restart"); !ok || gotSk.ContentHash != "sha256:sk-emb-1" {
+		t.Fatalf("expected skill restored after embedded restart, got ok=%v sk=%+v", ok, gotSk)
+	}
+	if len(app2.Router.ListRoutes()) == 0 {
+		t.Fatal("expected seeded route restored from embedded store")
+	}
+}

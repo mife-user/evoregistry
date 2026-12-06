@@ -88,7 +88,26 @@ func (h *proxyEgressHook) Prepare(artifact v1.ToolArtifact, replayVCR bool) (*ru
 
 // NewAllInOne 组装完整的本地多组件闭环实例，并预置一条示例财务查询工具基线。
 func NewAllInOne(cfg config.Config) (*Application, error) {
-	st, err := store.NewMemoryWALStore(cfg.WALPath)
+	storageDrv := strings.ToLower(strings.TrimSpace(cfg.StorageDriver))
+	if storageDrv == "" {
+		storageDrv = "memory_wal"
+	}
+	cfg.StorageDriver = storageDrv
+
+	var st store.Store
+	var err error
+	switch storageDrv {
+	case "memory_wal":
+		st, err = store.NewMemoryWALStore(cfg.WALPath)
+	case "embedded":
+		dataDir := strings.TrimSpace(cfg.DataDir)
+		if dataDir == "" {
+			dataDir = "./data/embedded"
+		}
+		st, err = store.NewEmbeddedStore(store.EmbeddedConfig{DataDir: dataDir})
+	default:
+		return nil, fmt.Errorf("unsupported storage_driver %q (expected memory_wal or embedded)", cfg.StorageDriver)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -177,15 +196,19 @@ func NewAllInOne(cfg config.Config) (*Application, error) {
 	}
 	prov, _ := activeProvider.(*darwin.DeterministicRepairProvider)
 	dw := darwin.NewWorker(activeProvider, st, led, rt, bus)
-	pol := policy.NewEngine([]policy.Rule{
-		{
-			NamespacePattern: "*",
-			TriggerEvent:     cloudevents.EventEvolutionQuarantined,
-			Plugin:           "oncall_alert_webhook",
-			WebhookURL:       "https://alerts.internal.example/evoregistry/quarantine",
-			TimeoutMS:        3000,
-		},
-	})
+	policyRules := cfg.PolicyRules
+	if len(policyRules) == 0 {
+		policyRules = []policy.Rule{
+			{
+				NamespacePattern: "*",
+				TriggerEvent:     cloudevents.EventEvolutionQuarantined,
+				Plugin:           "oncall_alert_webhook",
+				WebhookURL:       "https://alerts.internal.example/evoregistry/quarantine",
+				TimeoutMS:        3000,
+			},
+		}
+	}
+	pol := policy.NewEngine(policyRules)
 	mcpSrv := mcp.NewServer(st, rt, prodExec, tel)
 	appCtx, appCancel := context.WithCancel(context.Background())
 	mirrorMu := &sync.RWMutex{}

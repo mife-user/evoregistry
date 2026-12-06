@@ -59,6 +59,10 @@ type Store interface {
 	GetEvolutionRun(runID string) (v1.EvolutionRun, bool)
 	ListEvolutionRuns() []v1.EvolutionRun
 
+	PutSkill(skill v1.SkillSpec) error
+	GetSkill(name string) (v1.SkillSpec, bool)
+	ListSkills() []v1.SkillSpec
+
 	ListOutbox() []OutboxRecord
 	GetOutbox(eventID string) (OutboxRecord, bool)
 	ListPendingOutbox(now time.Time) []OutboxRecord

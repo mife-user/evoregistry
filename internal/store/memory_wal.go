@@ -32,6 +32,7 @@ type MemoryWALStore struct {
 	routes       map[string]v1.AliasRoute
 	snapshots    map[string]v1.ForensicSnapshot
 	runs         map[string]v1.EvolutionRun
+	skills       map[string]v1.SkillSpec
 	outbox       map[string]OutboxRecord
 	outboxLeases map[string]time.Time // 纯内存租约：防止即时发送与后台补偿并发双发，重启后自动失效以便补偿
 }
@@ -45,6 +46,7 @@ func NewMemoryWALStore(walPath string) (*MemoryWALStore, error) {
 		routes:       make(map[string]v1.AliasRoute),
 		snapshots:    make(map[string]v1.ForensicSnapshot),
 		runs:         make(map[string]v1.EvolutionRun),
+		skills:       make(map[string]v1.SkillSpec),
 		outbox:       make(map[string]OutboxRecord),
 		outboxLeases: make(map[string]time.Time),
 	}
@@ -148,6 +150,11 @@ func (s *MemoryWALStore) replayWAL() error {
 			if json.Unmarshal(e.Data, &run) == nil {
 				s.runs[run.RunID] = run
 			}
+		case "skill":
+			var sk v1.SkillSpec
+			if json.Unmarshal(e.Data, &sk) == nil && sk.Name != "" {
+				s.skills[sk.Name] = sk
+			}
 		case "outbox":
 			var ob OutboxRecord
 			if json.Unmarshal(e.Data, &ob) == nil && ob.Event.ID != "" {
@@ -159,7 +166,20 @@ func (s *MemoryWALStore) replayWAL() error {
 			}
 		}
 	}
-	return scanner.Err()
+	if err := scanner.Err(); err != nil {
+		return err
+	}
+	// 若上次进程异常断电导致末尾残留无换行符的半截行，补齐换行分隔以防后续追加写入粘连丢失。
+	if info, statErr := f.Stat(); statErr == nil && info.Size() > 0 {
+		var last [1]byte
+		if _, readErr := f.ReadAt(last[:], info.Size()-1); readErr == nil && last[0] != '\n' {
+			if wf, openErr := os.OpenFile(s.walPath, os.O_APPEND|os.O_WRONLY, 0o644); openErr == nil {
+				_, _ = wf.Write([]byte{'\n'})
+				_ = wf.Close()
+			}
+		}
+	}
+	return nil
 }
 
 func (s *MemoryWALStore) PutArtifact(rec ArtifactRecord, outbox *cloudevents.Event) error {
@@ -373,6 +393,36 @@ func (s *MemoryWALStore) ListEvolutionRuns() []v1.EvolutionRun {
 	}
 	sort.Slice(out, func(i, j int) bool {
 		return out[i].CreatedAt.After(out[j].CreatedAt)
+	})
+	return out
+}
+
+func (s *MemoryWALStore) PutSkill(skill v1.SkillSpec) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.appendWAL("skill", skill); err != nil {
+		return err
+	}
+	s.skills[skill.Name] = skill
+	return nil
+}
+
+func (s *MemoryWALStore) GetSkill(name string) (v1.SkillSpec, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	sk, ok := s.skills[name]
+	return sk, ok
+}
+
+func (s *MemoryWALStore) ListSkills() []v1.SkillSpec {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]v1.SkillSpec, 0, len(s.skills))
+	for _, sk := range s.skills {
+		out = append(out, sk)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].Name < out[j].Name
 	})
 	return out
 }

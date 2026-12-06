@@ -16,6 +16,7 @@ import (
 	"github.com/evoregistry/evoregistry/internal/egress"
 	"github.com/evoregistry/evoregistry/internal/events"
 	"github.com/evoregistry/evoregistry/internal/gateway"
+	"github.com/evoregistry/evoregistry/internal/hash"
 	"github.com/evoregistry/evoregistry/internal/ledger"
 	"github.com/evoregistry/evoregistry/internal/mcp"
 	"github.com/evoregistry/evoregistry/internal/policy"
@@ -42,6 +43,7 @@ type Application struct {
 	Subprocess     *runtime.SubprocessExecutor
 	Container      *runtime.ContainerExecutor
 	Executor       runtime.ToolExecutor
+	SkillEngine    *runtime.SkillOrchestrator
 	VCR         *egress.VCRStore
 	EgressProxy *egress.TransparentProxy
 	Gateway     *gateway.SecurityGateway
@@ -176,6 +178,31 @@ func NewAllInOne(cfg config.Config) (*Application, error) {
 		},
 	})
 	mcpSrv := mcp.NewServer(st, rt, prodExec, tel)
+	skillEngine := runtime.NewSkillOrchestrator(runtime.AliasCallFunc(func(callCtx context.Context, aliasURI string, args map[string]any) runtime.ExecutionResult {
+		dec, err := rt.Resolve(aliasURI)
+		if err != nil {
+			return runtime.ExecutionResult{
+				Success:      false,
+				ErrorType:    "AliasResolveError",
+				ErrorMessage: err.Error(),
+				DurationMS:   1,
+			}
+		}
+		rec, ok := st.GetArtifact(dec.TargetHash)
+		if !ok {
+			return runtime.ExecutionResult{
+				Success:      false,
+				ErrorType:    "ArtifactNotFound",
+				ErrorMessage: fmt.Sprintf("resolved hash %s not found in ledger", dec.TargetHash),
+				DurationMS:   1,
+			}
+		}
+		res := prodExec.Execute(callCtx, rec.Artifact, args)
+		if tel != nil {
+			tel.RecordExecution(callCtx, dec.AliasURI, rec.Artifact.Name, rec.Artifact.ContentHash, dec.IsCandidate, args, res)
+		}
+		return res
+	}), 0)
 
 	// 挂载事件闭环订阅关系
 	gw.RegisterSubscriptions(bus)
@@ -196,6 +223,7 @@ func NewAllInOne(cfg config.Config) (*Application, error) {
 		Subprocess:     subExec,
 		Container:      ctrExec,
 		Executor:       prodExec,
+		SkillEngine:    skillEngine,
 		VCR:            vcr,
 		EgressProxy:    egressProxy,
 		Gateway:        gw,
@@ -317,6 +345,7 @@ func (a *Application) Handler() http.Handler {
 				"egress_proxy":     egressStatus,
 				"security_gateway": "ready",
 				"sandbox_runner":   "ready",
+				"skill_engine":     "ready",
 				"telemetry":        "ready",
 				"darwin_worker":    "ready",
 			},
@@ -369,6 +398,78 @@ func (a *Application) Handler() http.Handler {
 
 	mux.HandleFunc("GET /v1/routes", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"routes": a.Router.ListRoutes()})
+	})
+
+	mux.HandleFunc("GET /v1/skills", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{"skills": a.Store.ListSkills()})
+	})
+
+	mux.HandleFunc("POST /v1/skills", func(w http.ResponseWriter, r *http.Request) {
+		if !a.authorizeAdmin(w, r) {
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+		var sk v1.SkillSpec
+		if err := json.NewDecoder(r.Body).Decode(&sk); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		if strings.TrimSpace(sk.Name) == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "skill name is required"})
+			return
+		}
+		if _, err := runtime.ValidateSkillDAG(sk); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		canon, err := hash.CanonicalJSON(map[string]any{
+			"name":           sk.Name,
+			"description":    sk.Description,
+			"timeout_ms":     sk.TimeoutMS,
+			"nodes":          sk.Nodes,
+			"output_mapping": sk.OutputMapping,
+		})
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		computed := hash.SHA256Digest(canon)
+		if sk.ContentHash != "" && sk.ContentHash != computed {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": fmt.Sprintf("content_hash mismatch: provided %s != computed %s", sk.ContentHash, computed)})
+			return
+		}
+		sk.ContentHash = computed
+		if err := a.Store.PutSkill(sk); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusCreated, sk)
+	})
+
+	mux.HandleFunc("POST /v1/skills/{name}/execute", func(w http.ResponseWriter, r *http.Request) {
+		if !a.authorizeAdmin(w, r) {
+			return
+		}
+		name := r.PathValue("name")
+		sk, ok := a.Store.GetSkill(name)
+		if !ok {
+			writeJSON(w, http.StatusNotFound, map[string]any{"error": "skill not found"})
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+		var input map[string]any
+		if r.Body != nil {
+			if err := json.NewDecoder(r.Body).Decode(&input); err != nil && err.Error() != "EOF" {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+				return
+			}
+		}
+		res := a.SkillEngine.Execute(r.Context(), sk, input)
+		status := http.StatusOK
+		if !res.Success {
+			status = http.StatusBadGateway
+		}
+		writeJSON(w, status, res)
 	})
 
 	mux.HandleFunc("POST /v1/routes/promote", func(w http.ResponseWriter, r *http.Request) {

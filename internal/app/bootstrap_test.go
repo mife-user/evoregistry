@@ -713,3 +713,88 @@ func TestNewAllInOneContainerModeBootstrapAndSeedValidation(t *testing.T) {
 		t.Fatalf("expected container-mode seed source without undefined mock resp_json, got %+v", arts)
 	}
 }
+
+func TestSkillDAGRESTRegisterAndExecuteEndToEnd(t *testing.T) {
+	application, err := NewAllInOne(config.DefaultDevConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer application.Close(context.Background())
+
+	h := application.Handler()
+
+	// 1. 注册一个双节点并发 Skill（两个分支并发调用默认财务工具并映射各自参数）
+	skillPayload := v1.SkillSpec{
+		Name:        "skill:compare_tickers",
+		Description: "并发对比两只标的的年度财报",
+		Nodes: []v1.SkillNode{
+			{
+				ID:      "primary_fetch",
+				ToolRef: "tool:search_financial_report@stable",
+				InputMapping: map[string]string{
+					"ticker": "$.input.first_ticker",
+					"year":   "$.input.year",
+				},
+			},
+			{
+				ID:      "peer_fetch",
+				ToolRef: "tool:search_financial_report@stable",
+				InputMapping: map[string]string{
+					"ticker": "$.input.second_ticker",
+					"year":   "$.input.year",
+				},
+			},
+		},
+		OutputMapping: map[string]string{
+			"primary_revenue": "$.nodes.primary_fetch.output.revenue_usd",
+			"peer_source":     "$.nodes.peer_fetch.output.source_url",
+		},
+	}
+	body, _ := json.Marshal(skillPayload)
+	reqPost := httptest.NewRequest(http.MethodPost, "/v1/skills", bytes.NewBuffer(body))
+	reqPost.Header.Set("Content-Type", "application/json")
+	recPost := httptest.NewRecorder()
+	h.ServeHTTP(recPost, reqPost)
+	if recPost.Code != http.StatusCreated {
+		t.Fatalf("POST /v1/skills failed: %d %s", recPost.Code, recPost.Body.String())
+	}
+	var created v1.SkillSpec
+	if err := json.Unmarshal(recPost.Body.Bytes(), &created); err != nil || !strings.HasPrefix(created.ContentHash, "sha256:") {
+		t.Fatalf("expected deterministic sha256 content_hash, got err=%v sk=%+v", err, created)
+	}
+
+	// 2. GET /v1/skills 枚举验证
+	reqList := httptest.NewRequest(http.MethodGet, "/v1/skills", nil)
+	recList := httptest.NewRecorder()
+	h.ServeHTTP(recList, reqList)
+	if recList.Code != http.StatusOK || !strings.Contains(recList.Body.String(), "skill:compare_tickers") {
+		t.Fatalf("GET /v1/skills failed: %d %s", recList.Code, recList.Body.String())
+	}
+
+	// 3. POST /v1/skills/{name}/execute 真实执行并验证 OutputMapping 结果
+	execBody := `{"first_ticker":"NVDA","second_ticker":"AAPL","year":2025}`
+	reqExec := httptest.NewRequest(http.MethodPost, "/v1/skills/skill:compare_tickers/execute", bytes.NewBufferString(execBody))
+	reqExec.Header.Set("Content-Type", "application/json")
+	recExec := httptest.NewRecorder()
+	h.ServeHTTP(recExec, reqExec)
+	if recExec.Code != http.StatusOK {
+		t.Fatalf("POST /v1/skills/{name}/execute failed: %d %s", recExec.Code, recExec.Body.String())
+	}
+	var execRes runtime.SkillExecutionResult
+	if err := json.Unmarshal(recExec.Body.Bytes(), &execRes); err != nil || !execRes.Success {
+		t.Fatalf("unexpected skill execution result: err=%v res=%+v", err, execRes)
+	}
+	if execRes.Output["peer_source"] != "https://api.sec.gov/v1/company/AAPL/financials" {
+		t.Fatalf("unexpected mapped peer_source: %+v", execRes.Output)
+	}
+
+	// 4. 非法硬编码 sha256 Skill 引用必须被拒绝
+	badSkill := `{"name":"skill:bad_ref","nodes":[{"id":"n1","tool_ref":"sha256:1234"}]}`
+	reqBad := httptest.NewRequest(http.MethodPost, "/v1/skills", bytes.NewBufferString(badSkill))
+	reqBad.Header.Set("Content-Type", "application/json")
+	recBad := httptest.NewRecorder()
+	h.ServeHTTP(recBad, reqBad)
+	if recBad.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for sha256 tool_ref in skill, got %d", recBad.Code)
+	}
+}

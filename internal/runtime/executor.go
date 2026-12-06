@@ -3,6 +3,7 @@ package runtime
 import (
 	"context"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -25,7 +26,7 @@ type ToolExecutor interface {
 	Execute(ctx context.Context, artifact v1.ToolArtifact, input map[string]any) ExecutionResult
 }
 
-// ValidateSkillDAG 使用 Kahn 拓扑排序校验 Skill 编排图无环且全部节点仅引用语义别名 (@Alias)。
+// ValidateSkillDAG 使用 Kahn 拓扑排序校验 Skill 编排图无环、无重复节点/依赖、失败策略合法且全部节点仅引用语义别名 (@Alias)。
 func ValidateSkillDAG(skill v1.SkillSpec) ([]string, error) {
 	if len(skill.Nodes) == 0 {
 		return nil, fmt.Errorf("skill %q has no nodes", skill.Name)
@@ -38,18 +39,34 @@ func ValidateSkillDAG(skill v1.SkillSpec) ([]string, error) {
 		if strings.TrimSpace(n.ID) == "" {
 			return nil, fmt.Errorf("skill %q contains node with empty id", skill.Name)
 		}
+		if exists[n.ID] {
+			return nil, fmt.Errorf("skill %q contains duplicate node id %q", skill.Name, n.ID)
+		}
 		if strings.Contains(n.ToolRef, "sha256:") || !strings.Contains(n.ToolRef, "@") {
 			return nil, fmt.Errorf("skill node %q must reference @Alias, got %q", n.ID, n.ToolRef)
+		}
+		switch n.OnFailure {
+		case "", v1.SkillFailureFailFast, v1.SkillFailureFallbackValue, v1.SkillFailureSkip, v1.SkillFailureContinue:
+		default:
+			return nil, fmt.Errorf("skill node %q has unsupported on_failure policy %q", n.ID, n.OnFailure)
 		}
 		exists[n.ID] = true
 		inDegree[n.ID] = 0
 	}
 
 	for _, n := range skill.Nodes {
+		seenDep := make(map[string]bool, len(n.DependsOn))
 		for _, dep := range n.DependsOn {
+			if dep == n.ID {
+				return nil, fmt.Errorf("skill node %q cannot depend on itself", n.ID)
+			}
 			if !exists[dep] {
 				return nil, fmt.Errorf("skill node %q depends on unknown node %q", n.ID, dep)
 			}
+			if seenDep[dep] {
+				return nil, fmt.Errorf("skill node %q has duplicate dependency %q", n.ID, dep)
+			}
+			seenDep[dep] = true
 			adj[dep] = append(adj[dep], n.ID)
 			inDegree[n.ID]++
 		}
@@ -60,6 +77,10 @@ func ValidateSkillDAG(skill v1.SkillSpec) ([]string, error) {
 		if deg == 0 {
 			queue = append(queue, id)
 		}
+	}
+	sort.Strings(queue)
+	for k := range adj {
+		sort.Strings(adj[k])
 	}
 
 	order := make([]string, 0, len(skill.Nodes))
@@ -72,6 +93,9 @@ func ValidateSkillDAG(skill v1.SkillSpec) ([]string, error) {
 			if inDegree[next] == 0 {
 				queue = append(queue, next)
 			}
+		}
+		if len(queue) > 1 {
+			sort.Strings(queue)
 		}
 	}
 

@@ -64,20 +64,35 @@ type ToolArtifact struct {
 	Payload            ToolPayload        `json:"payload"`
 }
 
+// SkillFailurePolicy 定义 Skill DAG 节点失败时的降级与传播策略。
+type SkillFailurePolicy string
+
+const (
+	SkillFailureFailFast      SkillFailurePolicy = "fail_fast"
+	SkillFailureFallbackValue SkillFailurePolicy = "fallback_value"
+	SkillFailureSkip          SkillFailurePolicy = "skip"
+	SkillFailureContinue      SkillFailurePolicy = "continue"
+)
+
 // SkillNode 定义复合技能 DAG 中的单个执行节点（强制引用 @Alias）。
 type SkillNode struct {
-	ID           string            `json:"id"`
-	ToolRef      string            `json:"tool_ref"`
-	DependsOn    []string          `json:"depends_on,omitempty"`
-	TimeoutMS    int               `json:"timeout_ms,omitempty"`
-	InputMapping map[string]string `json:"input_mapping,omitempty"`
+	ID             string             `json:"id"`
+	ToolRef        string             `json:"tool_ref"`
+	DependsOn      []string           `json:"depends_on,omitempty"`
+	TimeoutMS      int                `json:"timeout_ms,omitempty"`
+	InputMapping   map[string]string  `json:"input_mapping,omitempty"`
+	OnFailure      SkillFailurePolicy `json:"on_failure,omitempty"`
+	FallbackOutput map[string]any     `json:"fallback_output,omitempty"`
 }
 
 // SkillSpec 定义不包含业务代码的复合编排蓝图。
 type SkillSpec struct {
-	Name        string      `json:"name"`
-	ContentHash string      `json:"content_hash"`
-	Nodes       []SkillNode `json:"nodes"`
+	Name          string            `json:"name"`
+	Description   string            `json:"description,omitempty"`
+	ContentHash   string            `json:"content_hash"`
+	TimeoutMS     int               `json:"timeout_ms,omitempty"`
+	Nodes         []SkillNode       `json:"nodes"`
+	OutputMapping map[string]string `json:"output_mapping,omitempty"`
 }
 
 // Attestation 记录安全审计或沙盒回放的不可篡改签名证明。

@@ -246,6 +246,25 @@ func TestMemoryWALReplayFullRecoveryAndImmutableGuard(t *testing.T) {
 	if ob, ok := st5.GetOutbox(evtDL.ID); !ok || ob.Status != OutboxStatusDeadLetter {
 		t.Fatalf("expected dead_letter preserved after truncated-tail replay, got ok=%v ob=%+v", ok, ob)
 	}
+
+	// Skill 持久化与 WAL 重放验证
+	sk := v1.SkillSpec{
+		Name:        "skill:wal_demo",
+		ContentHash: "sha256:skill-wal-1",
+		Nodes: []v1.SkillNode{
+			{ID: "step1", ToolRef: "tool:wal_demo@stable"},
+		},
+	}
+	if err := st5.PutSkill(sk); err != nil {
+		t.Fatal(err)
+	}
+	st6, err := NewMemoryWALStore(walPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotSk, ok := st6.GetSkill("skill:wal_demo"); !ok || gotSk.ContentHash != "sha256:skill-wal-1" || len(st6.ListSkills()) != 1 {
+		t.Fatalf("expected skill restored from WAL, got ok=%v sk=%+v list=%d", ok, gotSk, len(st6.ListSkills()))
+	}
 }
 
 func TestMemoryWALFailureDoesNotPolluteMemoryState(t *testing.T) {

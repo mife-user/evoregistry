@@ -59,7 +59,10 @@ type Application struct {
 	Darwin         *darwin.Worker
 	Policy         *policy.Engine
 	MCP            *mcp.Server
+	mirrorMu       *sync.RWMutex
+	mirrorClosed   *bool
 	mirrorWG       *sync.WaitGroup
+	baseCancel     context.CancelFunc
 }
 
 type proxyEgressHook struct {
@@ -184,7 +187,11 @@ func NewAllInOne(cfg config.Config) (*Application, error) {
 		},
 	})
 	mcpSrv := mcp.NewServer(st, rt, prodExec, tel)
+	appCtx, appCancel := context.WithCancel(context.Background())
+	mirrorMu := &sync.RWMutex{}
+	mirrorClosed := false
 	mirrorWG := &sync.WaitGroup{}
+	mirrorSem := make(chan struct{}, defaultSkillMaxConcurrency)
 	skillEngine := runtime.NewSkillOrchestrator(runtime.AliasCallFunc(func(callCtx context.Context, aliasURI string, args map[string]any) runtime.ExecutionResult {
 		dec, err := rt.Resolve(aliasURI)
 		if err != nil {
@@ -212,17 +219,30 @@ func NewAllInOne(cfg config.Config) (*Application, error) {
 			tel.RecordExecution(telCtx, dec.AliasURI, rec.Artifact.Name, rec.Artifact.ContentHash, dec.IsCandidate, args, res)
 		}
 		if dec.MirrorHash != "" && rec.Artifact.SideEffectLevel == v1.SideEffectReadOnly && callCtx.Err() == nil {
-			if mirrorRec, ok := st.GetArtifact(dec.MirrorHash); ok {
-				mirrorWG.Add(1)
-				go func(art v1.ToolArtifact) {
-					defer mirrorWG.Done()
-					mCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-					defer cancel()
-					mRes := prodExec.Execute(mCtx, art, args)
-					if tel != nil {
-						tel.RecordExecution(mCtx, dec.AliasURI, art.Name, art.ContentHash, true, args, mRes)
-					}
-				}(mirrorRec.Artifact)
+			if mirrorRec, ok := st.GetArtifact(dec.MirrorHash); ok && mirrorRec.Artifact.SideEffectLevel == v1.SideEffectReadOnly {
+				mirrorMu.RLock()
+				closed := mirrorClosed
+				if !closed {
+					mirrorWG.Add(1)
+				}
+				mirrorMu.RUnlock()
+				if !closed {
+					go func(art v1.ToolArtifact) {
+						defer mirrorWG.Done()
+						select {
+						case mirrorSem <- struct{}{}:
+							defer func() { <-mirrorSem }()
+						case <-appCtx.Done():
+							return
+						}
+						mCtx, cancel := context.WithTimeout(appCtx, 15*time.Second)
+						defer cancel()
+						mRes := prodExec.Execute(mCtx, art, args)
+						if tel != nil && appCtx.Err() == nil {
+							tel.RecordExecution(mCtx, dec.AliasURI, art.Name, art.ContentHash, true, args, mRes)
+						}
+					}(mirrorRec.Artifact)
+				}
 			}
 		}
 		return res
@@ -259,7 +279,10 @@ func NewAllInOne(cfg config.Config) (*Application, error) {
 		Darwin:         dw,
 		Policy:         pol,
 		MCP:            mcpSrv,
+		mirrorMu:       mirrorMu,
+		mirrorClosed:   &mirrorClosed,
 		mirrorWG:       mirrorWG,
+		baseCancel:     appCancel,
 	}
 
 	if err := app.seedDefaultDemoTool(); err != nil {
@@ -288,6 +311,14 @@ func (a *Application) Close(ctx context.Context) error {
 		if err := a.EgressProxy.Close(ctx); err != nil {
 			errs = append(errs, err)
 		}
+	}
+	if a.mirrorMu != nil && a.mirrorClosed != nil {
+		a.mirrorMu.Lock()
+		*a.mirrorClosed = true
+		a.mirrorMu.Unlock()
+	}
+	if a.baseCancel != nil {
+		a.baseCancel()
 	}
 	if a.mirrorWG != nil {
 		waitDone := make(chan struct{})

@@ -965,4 +965,32 @@ func TestEndToEndSelfHealingPushesMCPToolsListChangedSSE(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("timed out waiting for notifications/tools/list_changed on GET /mcp SSE during self-healing")
 	}
+
+	// 触发一次路由回滚 -> 同样收到 tools/list_changed，且随后的 tools/list 反映最新状态
+	respRB, err := client.Post("http://127.0.0.1:18082/v1/routes/rollback", "application/json", bytes.NewBufferString(`{"alias_uri":"tool:search_financial_report@stable","reason":"sse verify"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	respRB.Body.Close()
+	if respRB.StatusCode != http.StatusOK {
+		t.Fatalf("rollback failed: %d", respRB.StatusCode)
+	}
+	select {
+	case msg := <-notifCh:
+		if !strings.Contains(msg, "notifications/tools/list_changed") {
+			t.Fatalf("unexpected SSE notification after rollback: %s", msg)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for notifications/tools/list_changed after rollback")
+	}
+
+	// 收到通知后调用 tools/list 验证可正常拉取最新工具列表
+	respList, err := client.Post("http://127.0.0.1:18082/mcp", "application/json", bytes.NewBufferString(`{"jsonrpc":"2.0","id":2,"method":"tools/list"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer respList.Body.Close()
+	if respList.StatusCode != http.StatusOK {
+		t.Fatalf("POST /mcp tools/list failed: %d", respList.StatusCode)
+	}
 }

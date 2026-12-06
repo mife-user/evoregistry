@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/evoregistry/evoregistry/internal/alias"
 	"github.com/evoregistry/evoregistry/internal/events"
+	"github.com/evoregistry/evoregistry/internal/model"
 	"github.com/evoregistry/evoregistry/internal/runtime"
 	"github.com/evoregistry/evoregistry/internal/store"
 	v1 "github.com/evoregistry/evoregistry/pkg/api/v1"
@@ -153,8 +155,9 @@ func TestStreamableHTTPSessionSSELifecycleAndNotifications(t *testing.T) {
 		t.Fatalf("expected 200 and Mcp-Session-Id, got status=%d sess=%q", initResp.StatusCode, sessID)
 	}
 
-	// 2. notifications/initialized 返回 202 Accepted
+	// 2. notifications/initialized（及任意无 id 通知）返回 202 Accepted
 	notifReq, _ := http.NewRequest(http.MethodPost, baseURL+"/mcp", strings.NewReader(`{"jsonrpc":"2.0","method":"notifications/initialized"}`))
+	notifReq.Header.Set("Content-Type", "application/json")
 	notifReq.Header.Set(mcpSessionHeader, sessID)
 	notifResp, err := client.Do(notifReq)
 	if err != nil {
@@ -241,6 +244,7 @@ func TestStreamableHTTPSessionSSELifecycleAndNotifications(t *testing.T) {
 	}
 
 	afterDelReq, _ := http.NewRequest(http.MethodPost, baseURL+"/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":2,"method":"ping"}`))
+	afterDelReq.Header.Set("Content-Type", "application/json")
 	afterDelReq.Header.Set(mcpSessionHeader, sessID)
 	afterDelResp, err := client.Do(afterDelReq)
 	if err != nil {
@@ -302,6 +306,7 @@ func TestLegacySSEContentNegotiationAndErrorCodes(t *testing.T) {
 
 	// 2. 内容协商：仅 Accept: text/event-stream 时 POST /mcp 直接以 SSE 帧响应
 	ssePostReq, _ := http.NewRequest(http.MethodPost, baseURL+"/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":9,"method":"ping"}`))
+	ssePostReq.Header.Set("Content-Type", "application/json")
 	ssePostReq.Header.Set("Accept", "text/event-stream")
 	ssePostResp, err := client.Do(ssePostReq)
 	if err != nil {
@@ -313,13 +318,48 @@ func TestLegacySSEContentNegotiationAndErrorCodes(t *testing.T) {
 		t.Fatalf("expected SSE frame on Accept: text/event-stream, ct=%q body=%s", ssePostResp.Header.Get("Content-Type"), rawSSEPost)
 	}
 
-	// 3. 错误码边界：406 / 405 / 400 / 404
+	// 3. 错误码与安全边界：406 (;q=0) / 405 / 400 / 404 / 403 Origin / 415 Content-Type / 跨模式会话隔离
 	badAcceptReq, _ := http.NewRequest(http.MethodGet, baseURL+"/mcp", nil)
-	badAcceptReq.Header.Set("Accept", "application/json")
+	badAcceptReq.Header.Set("Accept", "text/event-stream;q=0, application/json")
 	badAcceptResp, _ := client.Do(badAcceptReq)
 	badAcceptResp.Body.Close()
 	if badAcceptResp.StatusCode != http.StatusNotAcceptable {
-		t.Fatalf("expected 406 on GET /mcp with Accept: application/json, got %d", badAcceptResp.StatusCode)
+		t.Fatalf("expected 406 on GET /mcp with text/event-stream;q=0, got %d", badAcceptResp.StatusCode)
+	}
+
+	badOriginReq, _ := http.NewRequest(http.MethodPost, baseURL+"/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"ping"}`))
+	badOriginReq.Header.Set("Content-Type", "application/json")
+	badOriginReq.Header.Set("Origin", "https://evil.attacker.example")
+	badOriginResp, _ := client.Do(badOriginReq)
+	badOriginResp.Body.Close()
+	if badOriginResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 on untrusted Origin, got %d", badOriginResp.StatusCode)
+	}
+
+	badCTReq, _ := http.NewRequest(http.MethodPost, baseURL+"/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"ping"}`))
+	badCTReq.Header.Set("Content-Type", "text/plain")
+	badCTResp, _ := client.Do(badCTReq)
+	badCTResp.Body.Close()
+	if badCTResp.StatusCode != http.StatusUnsupportedMediaType {
+		t.Fatalf("expected 415 on text/plain Content-Type, got %d", badCTResp.StatusCode)
+	}
+
+	trailReq, _ := http.NewRequest(http.MethodPost, baseURL+"/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"ping"}{"smuggled":1}`))
+	trailReq.Header.Set("Content-Type", "application/json")
+	trailResp, _ := client.Do(trailReq)
+	trailResp.Body.Close()
+	if trailResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 on trailing JSON payload, got %d", trailResp.StatusCode)
+	}
+
+	// 跨传输模式会话隔离：legacy sessionId 不能被 DELETE /mcp 当作 Streamable 会话销毁
+	legacySessID := strings.TrimPrefix(endpointPath, "/mcp?sessionId=")
+	crossDelReq, _ := http.NewRequest(http.MethodDelete, baseURL+"/mcp", nil)
+	crossDelReq.Header.Set(mcpSessionHeader, legacySessID)
+	crossDelResp, _ := client.Do(crossDelReq)
+	crossDelResp.Body.Close()
+	if crossDelResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 deleting legacy session via Streamable DELETE, got %d", crossDelResp.StatusCode)
 	}
 
 	putReq, _ := http.NewRequest(http.MethodPut, baseURL+"/mcp", nil)
@@ -335,13 +375,33 @@ func TestLegacySSEContentNegotiationAndErrorCodes(t *testing.T) {
 	if delNoHdrResp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("expected 400 on DELETE /mcp without Mcp-Session-Id, got %d", delNoHdrResp.StatusCode)
 	}
+
+	del404Req, _ := http.NewRequest(http.MethodDelete, baseURL+"/mcp", nil)
+	del404Req.Header.Set(mcpSessionHeader, "mcp-unknown")
+	del404Resp, _ := client.Do(del404Req)
+	del404Resp.Body.Close()
+	if del404Resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 on DELETE unknown session, got %d", del404Resp.StatusCode)
+	}
+
+	get404Req, _ := http.NewRequest(http.MethodGet, baseURL+"/mcp", nil)
+	get404Req.Header.Set("Accept", "text/event-stream")
+	get404Req.Header.Set(mcpSessionHeader, "mcp-unknown")
+	get404Resp, _ := client.Do(get404Req)
+	get404Resp.Body.Close()
+	if get404Resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 on GET /mcp with unknown session, got %d", get404Resp.StatusCode)
+	}
 }
 
 func TestServeStdioConcurrentNotificationsAndBackpressure(t *testing.T) {
 	srv, rt, _, _ := setupTestMCPServer(t)
 
 	// 1. 慢客户端背压测试：注册一个永不消费的订阅者，连续发送 > subscriberChannelDepth 通知不得阻塞路由晋升
-	slowSub := srv.addSubscriber("slow-sess", false)
+	slowSub, err := srv.addSubscriber("slow-sess", false)
+	if err != nil {
+		t.Fatal(err)
+	}
 	doneCh := make(chan struct{})
 	go func() {
 		for i := 0; i < subscriberChannelDepth*2; i++ {
@@ -430,3 +490,101 @@ func TestServeStdioConcurrentNotificationsAndBackpressure(t *testing.T) {
 	var buf bytes.Buffer
 	_ = json.NewEncoder(&buf).Encode(RPCNotification{JSONRPC: "2.0", Method: "notifications/tools/list_changed"})
 }
+
+type nonFlusherWriter struct {
+	hdr  http.Header
+	code int
+	buf  bytes.Buffer
+}
+
+func (w *nonFlusherWriter) Header() http.Header         { return w.hdr }
+func (w *nonFlusherWriter) Write(p []byte) (int, error) { return w.buf.Write(p) }
+func (w *nonFlusherWriter) WriteHeader(code int)        { w.code = code }
+
+func TestMCPShadowMirrorCloseRaceQuarantineListAndBackpressure(t *testing.T) {
+	st, err := store.NewMemoryWALStore("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bus := events.NewMemoryBus(64)
+	rt := alias.NewRouter(st, bus)
+	srv := NewServer(st, rt, runtime.NewLocalRunner(), nil)
+	srv.RegisterSubscriptions(bus)
+
+	// 注册只读主版与候选版并启用 shadow_mirror
+	v1Art := v1.ToolArtifact{
+		ContentHash:     "sha256:v1-mirror",
+		Name:            "tool:mirror_test",
+		ActorRole:       v1.ActorHuman,
+		SideEffectLevel: v1.SideEffectReadOnly,
+		Payload:         v1.ToolPayload{Entrypoint: "main:execute", SourceCode: "def execute(p): return {}"},
+	}
+	v2Art := v1Art
+	v2Art.ContentHash = "sha256:v2-mirror"
+	_ = st.PutArtifact(store.ArtifactRecord{Artifact: v1Art, State: model.ArtifactActive}, nil)
+	_ = st.PutArtifact(store.ArtifactRecord{Artifact: v2Art, State: model.ArtifactActive}, nil)
+	_, _ = rt.BindDirect("tool:mirror_test@stable", v1Art.Name, v1Art.ContentHash, v1.SideEffectReadOnly)
+	_, _ = rt.StartCandidateRollout(context.Background(), "tool:mirror_test@stable", v2Art.ContentHash, true, 100)
+
+	// 注册一个已熔断工具，验证 tools/list 自动过滤 quarantined_open
+	_, _ = rt.BindDirect("tool:dead_tool@stable", "tool:dead_tool", "sha256:dead", v1.SideEffectReadOnly)
+	_, _ = rt.InstantRollback(context.Background(), "tool:dead_tool@stable", "dead")
+
+	listResp := srv.HandleRequest(context.Background(), RPCRequest{JSONRPC: "2.0", ID: 1, Method: "tools/list"})
+	rawList, _ := json.Marshal(listResp.Result)
+	if strings.Contains(string(rawList), "tool:dead_tool@stable") || !strings.Contains(string(rawList), "tool:mirror_test@stable") {
+		t.Fatalf("expected quarantined_open filtered from tools/list, got %s", rawList)
+	}
+
+	// 验证 legacy SSE 通道满时返回 503 而非静默丢弃 RPC 响应
+	legSess := srv.createSession(true)
+	legSub, err := srv.addSubscriber(legSess.id, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < subscriberChannelDepth; i++ {
+		legSub.ch <- sseFrame{id: uint64(i + 1), event: "message", payload: "fill"}
+	}
+	rec503 := httptest.NewRecorder()
+	req503 := httptest.NewRequest(http.MethodPost, "/mcp?sessionId="+legSess.id, strings.NewReader(`{"jsonrpc":"2.0","id":5,"method":"ping"}`))
+	req503.Header.Set("Content-Type", "application/json")
+	srv.ServeHTTP(rec503, req503)
+	if rec503.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 when legacy SSE queue full, got %d", rec503.Code)
+	}
+	srv.removeSubscriber(legSub.id)
+	srv.deleteSessionForMode(legSess.id, true)
+
+	// 无 http.Flusher 返回 500
+	nf := &nonFlusherWriter{hdr: make(http.Header)}
+	reqNF := httptest.NewRequest(http.MethodGet, "/mcp", nil)
+	reqNF.Header.Set("Accept", "text/event-stream")
+	srv.ServeHTTP(nf, reqNF)
+	if nf.code != http.StatusInternalServerError {
+		t.Fatalf("expected 500 when ResponseWriter lacks Flusher, got %d", nf.code)
+	}
+
+	// 并发 shadow_mirror tools/call 与 Server.Close() 必须无 WaitGroup 竞态/panic
+	var wg sync.WaitGroup
+	for i := 0; i < 6; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			params, _ := json.Marshal(map[string]any{"name": "tool:mirror_test@stable", "arguments": map[string]any{"ticker": "NVDA"}})
+			_ = srv.HandleRequest(context.Background(), RPCRequest{JSONRPC: "2.0", ID: 9, Method: "tools/call", Params: params})
+		}()
+	}
+	time.Sleep(2 * time.Millisecond)
+	_ = srv.Close()
+	wg.Wait()
+
+	// Close 后新请求必须返回 503
+	recClosed := httptest.NewRecorder()
+	reqClosed := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"ping"}`))
+	reqClosed.Header.Set("Content-Type", "application/json")
+	srv.ServeHTTP(recClosed, reqClosed)
+	if recClosed.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 after Server.Close(), got %d", recClosed.Code)
+	}
+}
+

@@ -164,14 +164,16 @@ func (r *Router) StartCandidateRollout(ctx context.Context, aliasURI, candidateH
 		weight = 5
 	}
 	r.mu.Lock()
-	defer r.mu.Unlock()
 
 	m := *r.snapshot.Load()
 	rt, ok := m[aliasURI]
 	if !ok {
+		r.mu.Unlock()
 		return v1.AliasRoute{}, fmt.Errorf("alias %q not found", aliasURI)
 	}
 
+	oldPrimary := rt.PrimaryHash
+	oldMode := rt.Mode
 	rt.CandidateHash = candidateHash
 	switch {
 	case primaryHealthy:
@@ -197,8 +199,25 @@ func (r *Router) StartCandidateRollout(ctx context.Context, aliasURI, candidateH
 		rt.CanaryWeight = 100
 	}
 
-	if err := r.commitLocked(rt); err != nil {
+	err := r.commitLocked(rt)
+	r.mu.Unlock()
+	if err != nil {
 		return v1.AliasRoute{}, err
+	}
+
+	// 若主目标指针切换至 fallback 或进入 probation（从 quarantined_open 等状态恢复），通知 MCP 客户端刷新工具列表
+	if r.bus != nil && (rt.PrimaryHash != oldPrimary || (rt.Mode == string(model.RouteModeProbation) && oldMode == string(model.RouteModeQuarantinedOpen))) {
+		_ = r.bus.Publish(ctx, cloudevents.NewEvent(
+			cloudevents.EventRouteBound,
+			"evoregistry://core/router",
+			aliasURI,
+			map[string]any{
+				"alias_uri":    aliasURI,
+				"tool_name":    rt.ToolName,
+				"primary_hash": rt.PrimaryHash,
+				"mode":         rt.Mode,
+			},
+		))
 	}
 	return rt, nil
 }

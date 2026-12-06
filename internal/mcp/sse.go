@@ -1,12 +1,19 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"mime"
+	"net"
 	"net/http"
+	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -15,6 +22,9 @@ import (
 const (
 	mcpSessionHeader       = "Mcp-Session-Id"
 	subscriberChannelDepth = 32
+	maxSSEStreams          = 256
+	defaultSessionTTL      = 30 * time.Minute
+	sseWriteDeadline       = 10 * time.Second
 )
 
 type sseFrame struct {
@@ -39,53 +49,69 @@ func (sub *sseSubscriber) close() {
 }
 
 type mcpSession struct {
-	id        string
-	legacy    bool
-	createdAt time.Time
+	id       string
+	legacy   bool
+	lastSeen time.Time
 }
 
 func (s *Server) isClosed() bool {
-	select {
-	case <-s.closed:
-		return true
-	default:
-		return false
-	}
+	s.mu.RLock()
+	closed := s.closedFlag
+	s.mu.RUnlock()
+	return closed
 }
 
 func (s *Server) createSession(legacy bool) *mcpSession {
+	now := time.Now().UTC()
 	sess := &mcpSession{
-		id:        newSessionID(),
-		legacy:    legacy,
-		createdAt: time.Now().UTC(),
+		id:       newSessionID(),
+		legacy:   legacy,
+		lastSeen: now,
 	}
 	s.mu.Lock()
-	if !s.isClosed() {
+	if !s.closedFlag {
+		// 惰性淘汰过期会话，防止长期运行内存泄漏
+		for id, cur := range s.sessions {
+			if !cur.legacy && now.Sub(cur.lastSeen) > defaultSessionTTL {
+				delete(s.sessions, id)
+			}
+		}
 		s.sessions[sess.id] = sess
 	}
 	s.mu.Unlock()
 	return sess
 }
 
-func (s *Server) getSession(id string) (*mcpSession, bool) {
+func (s *Server) getSessionForMode(id string, wantLegacy bool) (*mcpSession, bool) {
 	if id == "" {
 		return nil, false
 	}
-	s.mu.RLock()
+	now := time.Now().UTC()
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	sess, ok := s.sessions[id]
-	s.mu.RUnlock()
-	return sess, ok
+	if !ok || sess.legacy != wantLegacy {
+		return nil, false
+	}
+	if !sess.legacy && now.Sub(sess.lastSeen) > defaultSessionTTL {
+		delete(s.sessions, id)
+		return nil, false
+	}
+	sess.lastSeen = now
+	return sess, true
 }
 
-func (s *Server) deleteSession(id string) bool {
+func (s *Server) deleteSessionForMode(id string, wantLegacy bool) bool {
 	if id == "" {
 		return false
 	}
 	s.mu.Lock()
-	_, existed := s.sessions[id]
-	if existed {
-		delete(s.sessions, id)
+	sess, existed := s.sessions[id]
+	if !existed || sess.legacy != wantLegacy {
+		s.mu.Unlock()
+		return false
 	}
+	delete(s.sessions, id)
 	var toClose []*sseSubscriber
 	for subID, sub := range s.streams {
 		if sub.sessionID == id {
@@ -98,10 +124,10 @@ func (s *Server) deleteSession(id string) bool {
 	for _, sub := range toClose {
 		sub.close()
 	}
-	return existed
+	return true
 }
 
-func (s *Server) addSubscriber(sessionID string, legacy bool) *sseSubscriber {
+func (s *Server) addSubscriber(sessionID string, legacy bool) (*sseSubscriber, error) {
 	sub := &sseSubscriber{
 		id:        newStreamID(),
 		sessionID: sessionID,
@@ -110,14 +136,17 @@ func (s *Server) addSubscriber(sessionID string, legacy bool) *sseSubscriber {
 		done:      make(chan struct{}),
 	}
 	s.mu.Lock()
-	if s.isClosed() {
-		s.mu.Unlock()
+	defer s.mu.Unlock()
+	if s.closedFlag {
 		sub.close()
-		return sub
+		return nil, errors.New("mcp server closed")
+	}
+	if len(s.streams) >= maxSSEStreams {
+		sub.close()
+		return nil, errors.New("too many active SSE subscribers")
 	}
 	s.streams[sub.id] = sub
-	s.mu.Unlock()
-	return sub
+	return sub, nil
 }
 
 func (s *Server) removeSubscriber(subID string) {
@@ -132,9 +161,9 @@ func (s *Server) removeSubscriber(subID string) {
 	}
 }
 
-func (s *Server) sendToSession(sessionID string, eventName string, payload any) bool {
+func (s *Server) sendToSession(sessionID string, eventName string, payload any) (delivered bool, active bool) {
 	if sessionID == "" {
-		return false
+		return false, false
 	}
 	s.mu.RLock()
 	var targets []*sseSubscriber
@@ -145,44 +174,47 @@ func (s *Server) sendToSession(sessionID string, eventName string, payload any) 
 	}
 	s.mu.RUnlock()
 	if len(targets) == 0 {
-		return false
+		return false, false
 	}
 	frame := sseFrame{
 		id:      s.eventSeq.Add(1),
 		event:   eventName,
 		payload: payload,
 	}
-	delivered := false
 	for _, sub := range targets {
+		select {
+		case <-sub.done:
+			continue
+		default:
+			active = true
+		}
 		select {
 		case <-sub.done:
 		case sub.ch <- frame:
 			delivered = true
-		default:
-			// 通道满时不阻塞呼叫方
+		case <-time.After(50 * time.Millisecond):
+			// 目标流队列持续满载
 		}
 	}
-	return delivered
+	return delivered, active
 }
 
 // NotifyToolsListChanged 非阻塞向全部活跃 SSE / Stdio 订阅者广播 notifications/tools/list_changed。
 func (s *Server) NotifyToolsListChanged(_ context.Context) {
-	if s.isClosed() {
+	s.mu.RLock()
+	if s.closedFlag || len(s.streams) == 0 {
+		s.mu.RUnlock()
 		return
 	}
-	notif := RPCNotification{
-		JSONRPC: "2.0",
-		Method:  "notifications/tools/list_changed",
-	}
-	s.mu.RLock()
 	subs := make([]*sseSubscriber, 0, len(s.streams))
 	for _, sub := range s.streams {
 		subs = append(subs, sub)
 	}
 	s.mu.RUnlock()
 
-	if len(subs) == 0 {
-		return
+	notif := RPCNotification{
+		JSONRPC: "2.0",
+		Method:  "notifications/tools/list_changed",
 	}
 	frame := sseFrame{
 		id:      s.eventSeq.Add(1),
@@ -201,6 +233,14 @@ func (s *Server) NotifyToolsListChanged(_ context.Context) {
 
 // ServeHTTP 实现 MCP Streamable HTTP 规范：支持 POST /mcp、GET /mcp (SSE 推送流) 与 DELETE /mcp (关闭会话)。
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if s.isClosed() {
+		http.Error(w, "mcp server closed", http.StatusServiceUnavailable)
+		return
+	}
+	if !validateMCPOrigin(r) {
+		http.Error(w, "forbidden origin", http.StatusForbidden)
+		return
+	}
 	switch r.Method {
 	case http.MethodPost:
 		s.handlePostMCP(w, r)
@@ -215,6 +255,14 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 // ServeLegacySSE 提供传统 MCP HTTP+SSE 接入端点（GET /mcp/sse），首帧发送 endpoint 事件并维持推送通道。
 func (s *Server) ServeLegacySSE(w http.ResponseWriter, r *http.Request) {
+	if s.isClosed() {
+		http.Error(w, "mcp server closed", http.StatusServiceUnavailable)
+		return
+	}
+	if !validateMCPOrigin(r) {
+		http.Error(w, "forbidden origin", http.StatusForbidden)
+		return
+	}
 	if r.Method != http.MethodGet {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
@@ -226,58 +274,113 @@ func (s *Server) ServeLegacySSE(w http.ResponseWriter, r *http.Request) {
 	}
 
 	sess := s.createSession(true)
-	sub := s.addSubscriber(sess.id, true)
+	sub, err := s.addSubscriber(sess.id, true)
+	if err != nil {
+		s.deleteSessionForMode(sess.id, true)
+		http.Error(w, err.Error(), http.StatusServiceUnavailable)
+		return
+	}
 	defer func() {
 		s.removeSubscriber(sub.id)
-		s.deleteSession(sess.id)
+		s.deleteSessionForMode(sess.id, true)
 	}()
 
 	setSSEHeaders(w)
 	w.WriteHeader(http.StatusOK)
-	_, _ = fmt.Fprintf(w, "event: endpoint\ndata: /mcp?sessionId=%s\n\n", sess.id)
-	flusher.Flush()
+	if err := writeSSEFrameWithDeadline(w, flusher, fmt.Sprintf("event: endpoint\ndata: /mcp?sessionId=%s\n\n", sess.id)); err != nil {
+		return
+	}
 
 	s.streamSubscriber(w, flusher, r, sub)
 }
 
 func (s *Server) handlePostMCP(w http.ResponseWriter, r *http.Request) {
+	if !isJSONContentType(r.Header.Get("Content-Type")) {
+		http.Error(w, "Content-Type must be application/json", http.StatusUnsupportedMediaType)
+		return
+	}
+
 	sessionIDHeader := strings.TrimSpace(r.Header.Get(mcpSessionHeader))
+	legacySessionID := strings.TrimSpace(r.URL.Query().Get("sessionId"))
+	if sessionIDHeader != "" && legacySessionID != "" {
+		http.Error(w, "cannot combine Mcp-Session-Id header with legacy sessionId query", http.StatusBadRequest)
+		return
+	}
+
 	if sessionIDHeader != "" {
-		if _, ok := s.getSession(sessionIDHeader); !ok {
+		if _, ok := s.getSessionForMode(sessionIDHeader, false); !ok {
 			http.Error(w, "session not found", http.StatusNotFound)
 			return
 		}
 	}
-
-	legacySessionID := strings.TrimSpace(r.URL.Query().Get("sessionId"))
 	if legacySessionID != "" {
-		if _, ok := s.getSession(legacySessionID); !ok {
+		if _, ok := s.getSessionForMode(legacySessionID, true); !ok {
 			http.Error(w, "legacy sse session not found", http.StatusNotFound)
 			return
 		}
 	}
 
 	r.Body = http.MaxBytesReader(w, r.Body, 4<<20)
-	var req RPCRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeRPC(w, RPCResponse{JSONRPC: "2.0", Error: &RPCError{Code: -32700, Message: "invalid json: " + err.Error()}})
+	bodyBytes, err := io.ReadAll(r.Body)
+	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			http.Error(w, "request entity too large", http.StatusRequestEntityTooLarge)
+			return
+		}
+		writeRPCStatus(w, http.StatusBadRequest, RPCResponse{JSONRPC: "2.0", Error: &RPCError{Code: -32700, Message: "read body error: " + err.Error()}})
+		return
+	}
+
+	req, hasID, parseErr := decodeRPCRequestBytes(bodyBytes)
+	if parseErr != nil {
+		writeRPCStatus(w, http.StatusBadRequest, RPCResponse{JSONRPC: "2.0", Error: &RPCError{Code: -32700, Message: "invalid json: " + parseErr.Error()}})
+		return
+	}
+	if req.JSONRPC != "2.0" || req.Method == "" {
+		writeRPCStatus(w, http.StatusBadRequest, RPCResponse{JSONRPC: "2.0", ID: req.ID, Error: &RPCError{Code: -32600, Message: "invalid json-rpc 2.0 request"}})
 		return
 	}
 
 	if legacySessionID != "" {
-		if isNotificationMethod(req) {
+		if !hasID {
 			w.WriteHeader(http.StatusAccepted)
 			return
 		}
 		resp := s.HandleRequest(r.Context(), req)
-		s.sendToSession(legacySessionID, "message", resp)
+		delivered, active := s.sendToSession(legacySessionID, "message", resp)
+		if !active {
+			http.Error(w, "legacy sse stream disconnected", http.StatusGone)
+			return
+		}
+		if !delivered {
+			http.Error(w, "legacy sse stream backpressure full", http.StatusServiceUnavailable)
+			return
+		}
 		w.WriteHeader(http.StatusAccepted)
 		return
 	}
 
-	if isNotificationMethod(req) {
+	if !hasID {
 		w.WriteHeader(http.StatusAccepted)
 		return
+	}
+
+	acceptHdr := r.Header.Get("Accept")
+	if !acceptsJSON(acceptHdr) && !acceptsSSE(acceptHdr) {
+		http.Error(w, "Accept header must include application/json or text/event-stream", http.StatusNotAcceptable)
+		return
+	}
+
+	wantSSE := prefersSSEOnly(acceptHdr)
+	var flusher http.Flusher
+	if wantSSE {
+		var ok bool
+		flusher, ok = w.(http.Flusher)
+		if !ok {
+			http.Error(w, "streaming unsupported", http.StatusNotAcceptable)
+			return
+		}
 	}
 
 	resp := s.HandleRequest(r.Context(), req)
@@ -286,19 +389,19 @@ func (s *Server) handlePostMCP(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set(mcpSessionHeader, sess.id)
 	}
 
-	if prefersSSEOnly(r.Header.Get("Accept")) {
-		flusher, ok := w.(http.Flusher)
-		if ok {
-			setSSEHeaders(w)
-			w.WriteHeader(http.StatusOK)
-			raw, _ := json.Marshal(resp)
-			seq := s.eventSeq.Add(1)
-			_, _ = fmt.Fprintf(w, "id: %d\nevent: message\ndata: %s\n\n", seq, raw)
-			flusher.Flush()
+	if wantSSE {
+		raw, err := json.Marshal(resp)
+		if err != nil {
+			writeRPCStatus(w, http.StatusInternalServerError, RPCResponse{JSONRPC: "2.0", ID: req.ID, Error: &RPCError{Code: -32603, Message: err.Error()}})
 			return
 		}
+		setSSEHeaders(w)
+		w.WriteHeader(http.StatusOK)
+		seq := s.eventSeq.Add(1)
+		_ = writeSSEFrameWithDeadline(w, flusher, fmt.Sprintf("id: %d\nevent: message\ndata: %s\n\n", seq, raw))
+		return
 	}
-	writeRPC(w, resp)
+	writeRPCStatus(w, http.StatusOK, resp)
 }
 
 func (s *Server) handleGetMCP(w http.ResponseWriter, r *http.Request) {
@@ -308,7 +411,7 @@ func (s *Server) handleGetMCP(w http.ResponseWriter, r *http.Request) {
 	}
 	sessionID := strings.TrimSpace(r.Header.Get(mcpSessionHeader))
 	if sessionID != "" {
-		if _, ok := s.getSession(sessionID); !ok {
+		if _, ok := s.getSessionForMode(sessionID, false); !ok {
 			http.Error(w, "session not found", http.StatusNotFound)
 			return
 		}
@@ -319,13 +422,18 @@ func (s *Server) handleGetMCP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	sub := s.addSubscriber(sessionID, false)
+	sub, err := s.addSubscriber(sessionID, false)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusServiceUnavailable)
+		return
+	}
 	defer s.removeSubscriber(sub.id)
 
 	setSSEHeaders(w)
 	w.WriteHeader(http.StatusOK)
-	_, _ = fmt.Fprint(w, ": connected\n\n")
-	flusher.Flush()
+	if err := writeSSEFrameWithDeadline(w, flusher, ": connected\n\n"); err != nil {
+		return
+	}
 
 	s.streamSubscriber(w, flusher, r, sub)
 }
@@ -336,7 +444,7 @@ func (s *Server) handleDeleteMCP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "missing Mcp-Session-Id header", http.StatusBadRequest)
 		return
 	}
-	if !s.deleteSession(sessionID) {
+	if !s.deleteSessionForMode(sessionID, false) {
 		http.Error(w, "session not found", http.StatusNotFound)
 		return
 	}
@@ -371,17 +479,27 @@ func (s *Server) streamSubscriber(w http.ResponseWriter, flusher http.Flusher, r
 			if evt == "" {
 				evt = "message"
 			}
-			if _, err := fmt.Fprintf(w, "id: %d\nevent: %s\ndata: %s\n\n", frame.id, evt, raw); err != nil {
+			msg := fmt.Sprintf("id: %d\nevent: %s\ndata: %s\n\n", frame.id, evt, raw)
+			if err := writeSSEFrameWithDeadline(w, flusher, msg); err != nil {
 				return
 			}
-			flusher.Flush()
 		case <-ticker.C:
-			if _, err := fmt.Fprint(w, ": ping\n\n"); err != nil {
+			if err := writeSSEFrameWithDeadline(w, flusher, ": ping\n\n"); err != nil {
 				return
 			}
-			flusher.Flush()
 		}
 	}
+}
+
+func writeSSEFrameWithDeadline(w http.ResponseWriter, flusher http.Flusher, payload string) error {
+	rc := http.NewResponseController(w)
+	_ = rc.SetWriteDeadline(time.Now().Add(sseWriteDeadline))
+	_, err := io.WriteString(w, payload)
+	if err == nil {
+		flusher.Flush()
+	}
+	_ = rc.SetWriteDeadline(time.Time{})
+	return err
 }
 
 func setSSEHeaders(w http.ResponseWriter) {
@@ -390,26 +508,123 @@ func setSSEHeaders(w http.ResponseWriter) {
 	w.Header().Set("X-Accel-Buffering", "no")
 }
 
-func acceptsSSE(accept string) bool {
-	a := strings.ToLower(strings.TrimSpace(accept))
-	if a == "" {
+func validateMCPOrigin(r *http.Request) bool {
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	if origin == "" {
 		return true
 	}
-	return strings.Contains(a, "text/event-stream") || strings.Contains(a, "*/*")
+	u, err := url.Parse(origin)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return false
+	}
+	originHost := strings.ToLower(u.Hostname())
+	if originHost == "127.0.0.1" || originHost == "localhost" || originHost == "::1" {
+		return true
+	}
+	reqHost := r.Host
+	if h, _, splitErr := net.SplitHostPort(reqHost); splitErr == nil {
+		reqHost = h
+	}
+	return strings.EqualFold(originHost, strings.Trim(reqHost, "[]"))
+}
+
+func isJSONContentType(ct string) bool {
+	if strings.TrimSpace(ct) == "" {
+		return false
+	}
+	mediaType, _, err := mime.ParseMediaType(ct)
+	if err != nil {
+		return false
+	}
+	return strings.EqualFold(mediaType, "application/json")
+}
+
+func decodeRPCRequestBytes(data []byte) (req RPCRequest, hasID bool, err error) {
+	type rawRPC struct {
+		JSONRPC string           `json:"jsonrpc"`
+		ID      *json.RawMessage `json:"id"`
+		Method  string           `json:"method"`
+		Params  json.RawMessage  `json:"params,omitempty"`
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	var raw rawRPC
+	if err := dec.Decode(&raw); err != nil {
+		return RPCRequest{}, false, err
+	}
+	var trailing any
+	if err2 := dec.Decode(&trailing); !errors.Is(err2, io.EOF) {
+		return RPCRequest{}, false, errors.New("unexpected trailing JSON content")
+	}
+	req = RPCRequest{
+		JSONRPC: raw.JSONRPC,
+		Method:  raw.Method,
+		Params:  raw.Params,
+	}
+	if raw.ID != nil {
+		hasID = true
+		var idVal any
+		if err := json.Unmarshal(*raw.ID, &idVal); err != nil {
+			return RPCRequest{}, false, err
+		}
+		req.ID = idVal
+	}
+	return req, hasID, nil
+}
+
+func mediaQValue(accept, target string) (matched bool, q float64) {
+	a := strings.TrimSpace(accept)
+	if a == "" {
+		return true, 1.0
+	}
+	bestQ := -1.0
+	for _, part := range strings.Split(a, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		mediaType, params, err := mime.ParseMediaType(part)
+		if err != nil {
+			continue
+		}
+		mediaType = strings.ToLower(mediaType)
+		if mediaType != target && mediaType != "*/*" {
+			continue
+		}
+		qv := 1.0
+		if rawQ, ok := params["q"]; ok {
+			parsedQ, err := strconv.ParseFloat(rawQ, 64)
+			if err != nil || parsedQ < 0 || parsedQ > 1 {
+				continue
+			}
+			qv = parsedQ
+		}
+		if qv > bestQ {
+			bestQ = qv
+		}
+	}
+	if bestQ <= 0 {
+		return false, 0
+	}
+	return true, bestQ
+}
+
+func acceptsJSON(accept string) bool {
+	ok, _ := mediaQValue(accept, "application/json")
+	return ok
+}
+
+func acceptsSSE(accept string) bool {
+	ok, _ := mediaQValue(accept, "text/event-stream")
+	return ok
 }
 
 func prefersSSEOnly(accept string) bool {
-	a := strings.ToLower(strings.TrimSpace(accept))
-	if a == "" {
+	if strings.TrimSpace(accept) == "" {
 		return false
 	}
-	return strings.Contains(a, "text/event-stream") &&
-		!strings.Contains(a, "application/json") &&
-		!strings.Contains(a, "*/*")
-}
-
-func isNotificationMethod(req RPCRequest) bool {
-	return strings.HasPrefix(req.Method, "notifications/") && req.ID == nil
+	sseOK, sseQ := mediaQValue(accept, "text/event-stream")
+	jsonOK, jsonQ := mediaQValue(accept, "application/json")
+	return sseOK && (!jsonOK || sseQ > jsonQ)
 }
 
 func newSessionID() string {

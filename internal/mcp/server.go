@@ -13,6 +13,7 @@ import (
 
 	"github.com/evoregistry/evoregistry/internal/alias"
 	"github.com/evoregistry/evoregistry/internal/events"
+	"github.com/evoregistry/evoregistry/internal/model"
 	"github.com/evoregistry/evoregistry/internal/runtime"
 	"github.com/evoregistry/evoregistry/internal/store"
 	"github.com/evoregistry/evoregistry/internal/telemetry"
@@ -20,7 +21,10 @@ import (
 	"github.com/evoregistry/evoregistry/pkg/cloudevents"
 )
 
-const defaultSSEHeartbeatInterval = 25 * time.Second
+const (
+	defaultSSEHeartbeatInterval = 25 * time.Second
+	maxShadowMirrorConcurrency  = 16
+)
 
 // RPCRequest 标准 JSON-RPC 2.0 请求信封。
 type RPCRequest struct {
@@ -58,6 +62,7 @@ type Server struct {
 	telemetry *telemetry.Collector
 
 	mu                sync.RWMutex
+	closedFlag        bool
 	sessions          map[string]*mcpSession
 	streams           map[string]*sseSubscriber
 	eventSeq          atomic.Uint64
@@ -68,6 +73,7 @@ type Server struct {
 	baseCtx    context.Context
 	baseCancel context.CancelFunc
 	mirrorWG   sync.WaitGroup
+	mirrorSem  chan struct{}
 }
 
 func NewServer(st store.Store, rt *alias.Router, exec runtime.ToolExecutor, tel *telemetry.Collector) *Server {
@@ -83,6 +89,7 @@ func NewServer(st store.Store, rt *alias.Router, exec runtime.ToolExecutor, tel 
 		closed:            make(chan struct{}),
 		baseCtx:           baseCtx,
 		baseCancel:        baseCancel,
+		mirrorSem:         make(chan struct{}, maxShadowMirrorConcurrency),
 	}
 }
 
@@ -113,10 +120,10 @@ func (s *Server) RegisterSubscriptions(bus events.EventBus) {
 // Close 优雅关闭所有活跃 SSE 长连接、注销订阅并等待在途影子镜像协程退出。
 func (s *Server) Close() error {
 	s.closeOnce.Do(func() {
+		s.mu.Lock()
+		s.closedFlag = true
 		close(s.closed)
 		s.baseCancel()
-
-		s.mu.Lock()
 		subs := make([]*sseSubscriber, 0, len(s.streams))
 		for _, sub := range s.streams {
 			subs = append(subs, sub)
@@ -138,6 +145,9 @@ func (s *Server) ServeStdio(ctx context.Context, in io.Reader, out io.Writer) er
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if s.isClosed() {
+		return fmt.Errorf("mcp server closed")
+	}
 	var outMu sync.Mutex
 	enc := json.NewEncoder(out)
 	writeLine := func(v any) error {
@@ -146,7 +156,10 @@ func (s *Server) ServeStdio(ctx context.Context, in io.Reader, out io.Writer) er
 		return enc.Encode(v)
 	}
 
-	sub := s.addSubscriber("", false)
+	sub, err := s.addSubscriber("", false)
+	if err != nil {
+		return err
+	}
 	defer s.removeSubscriber(sub.id)
 
 	fwdDone := make(chan struct{})
@@ -155,6 +168,7 @@ func (s *Server) ServeStdio(ctx context.Context, in io.Reader, out io.Writer) er
 		for {
 			select {
 			case <-ctx.Done():
+				s.removeSubscriber(sub.id)
 				return
 			case <-s.closed:
 				return
@@ -170,19 +184,23 @@ func (s *Server) ServeStdio(ctx context.Context, in io.Reader, out io.Writer) er
 	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
 	var readErr error
 	for scanner.Scan() {
-		if ctx.Err() != nil {
+		if ctx.Err() != nil || s.isClosed() {
 			break
 		}
 		line := scanner.Bytes()
 		if len(line) == 0 {
 			continue
 		}
-		var req RPCRequest
-		if err := json.Unmarshal(line, &req); err != nil {
-			_ = writeLine(RPCResponse{JSONRPC: "2.0", Error: &RPCError{Code: -32700, Message: err.Error()}})
+		req, hasID, parseErr := decodeRPCRequestBytes(line)
+		if parseErr != nil {
+			_ = writeLine(RPCResponse{JSONRPC: "2.0", Error: &RPCError{Code: -32700, Message: parseErr.Error()}})
 			continue
 		}
-		if isNotificationMethod(req) {
+		if req.JSONRPC != "2.0" || req.Method == "" {
+			_ = writeLine(RPCResponse{JSONRPC: "2.0", ID: req.ID, Error: &RPCError{Code: -32600, Message: "invalid json-rpc 2.0 request"}})
+			continue
+		}
+		if !hasID {
 			continue
 		}
 		resp := s.HandleRequest(ctx, req)
@@ -229,6 +247,10 @@ func (s *Server) HandleRequest(ctx context.Context, req RPCRequest) RPCResponse 
 		routes := s.router.ListRoutes()
 		tools := make([]map[string]any, 0, len(routes))
 		for _, rt := range routes {
+			// 已熔断打开的工具不再作为可用工具暴露给外部智能体
+			if rt.Mode == string(model.RouteModeQuarantinedOpen) {
+				continue
+			}
 			var inputSchema map[string]any
 			desc := "Managed by EvoRegistry"
 			if rec, ok := s.store.GetArtifact(rt.PrimaryHash); ok {
@@ -286,19 +308,32 @@ func (s *Server) callTool(ctx context.Context, aliasURI string, args map[string]
 		s.telemetry.RecordExecution(ctx, dec.AliasURI, rec.Artifact.Name, rec.Artifact.ContentHash, dec.IsCandidate, args, execRes)
 	}
 
-	// 若命中 read_only 影子镜像策略，在后台受控追踪执行候选版并上报遥测，不阻塞主链路返回
-	if dec.MirrorHash != "" && rec.Artifact.SideEffectLevel == v1.SideEffectReadOnly && !s.isClosed() {
-		if mirrorRec, ok := s.store.GetArtifact(dec.MirrorHash); ok {
-			s.mirrorWG.Add(1)
-			go func(art v1.ToolArtifact) {
-				defer s.mirrorWG.Done()
-				mCtx, cancel := context.WithTimeout(s.baseCtx, 15*time.Second)
-				defer cancel()
-				mRes := s.executor.Execute(mCtx, art, args)
-				if s.telemetry != nil && s.baseCtx.Err() == nil {
-					s.telemetry.RecordExecution(mCtx, dec.AliasURI, art.Name, art.ContentHash, true, args, mRes)
-				}
-			}(mirrorRec.Artifact)
+	// 若命中 read_only 影子镜像策略，在锁保护下登记 mirrorWG 后后台受控执行并复核候选版副作用等级
+	if dec.MirrorHash != "" && rec.Artifact.SideEffectLevel == v1.SideEffectReadOnly {
+		if mirrorRec, ok := s.store.GetArtifact(dec.MirrorHash); ok && mirrorRec.Artifact.SideEffectLevel == v1.SideEffectReadOnly {
+			s.mu.RLock()
+			closed := s.closedFlag
+			if !closed {
+				s.mirrorWG.Add(1)
+			}
+			s.mu.RUnlock()
+			if !closed {
+				go func(art v1.ToolArtifact) {
+					defer s.mirrorWG.Done()
+					select {
+					case s.mirrorSem <- struct{}{}:
+						defer func() { <-s.mirrorSem }()
+					case <-s.baseCtx.Done():
+						return
+					}
+					mCtx, cancel := context.WithTimeout(s.baseCtx, 15*time.Second)
+					defer cancel()
+					mRes := s.executor.Execute(mCtx, art, args)
+					if s.telemetry != nil && s.baseCtx.Err() == nil {
+						s.telemetry.RecordExecution(mCtx, dec.AliasURI, art.Name, art.ContentHash, true, args, mRes)
+					}
+				}(mirrorRec.Artifact)
+			}
 		}
 	}
 
@@ -312,7 +347,8 @@ func (s *Server) callTool(ctx context.Context, aliasURI string, args map[string]
 	return execRes.Output, false, nil
 }
 
-func writeRPC(w http.ResponseWriter, resp RPCResponse) {
+func writeRPCStatus(w http.ResponseWriter, status int, resp RPCResponse) {
 	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(resp)
 }

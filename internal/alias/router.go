@@ -62,7 +62,6 @@ func (r *Router) commitLocked(route v1.AliasRoute) error {
 // BindDirect 直接绑定或初始化语义别名至 100% 主版本。
 func (r *Router) BindDirect(aliasURI, toolName, primaryHash string, sideEffect v1.SideEffectLevel) (v1.AliasRoute, error) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	route := v1.AliasRoute{
 		AliasURI:     aliasURI,
 		ToolName:     toolName,
@@ -71,8 +70,23 @@ func (r *Router) BindDirect(aliasURI, toolName, primaryHash string, sideEffect v
 		CanaryWeight: 0,
 		SideEffect:   sideEffect,
 	}
-	if err := r.commitLocked(route); err != nil {
+	err := r.commitLocked(route)
+	r.mu.Unlock()
+	if err != nil {
 		return v1.AliasRoute{}, err
+	}
+	if r.bus != nil {
+		_ = r.bus.Publish(context.Background(), cloudevents.NewEvent(
+			cloudevents.EventRouteBound,
+			"evoregistry://core/router",
+			aliasURI,
+			map[string]any{
+				"alias_uri":    aliasURI,
+				"tool_name":    toolName,
+				"primary_hash": primaryHash,
+				"mode":         route.Mode,
+			},
+		))
 	}
 	return route, nil
 }

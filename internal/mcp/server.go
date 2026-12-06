@@ -7,13 +7,20 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/evoregistry/evoregistry/internal/alias"
+	"github.com/evoregistry/evoregistry/internal/events"
 	"github.com/evoregistry/evoregistry/internal/runtime"
 	"github.com/evoregistry/evoregistry/internal/store"
 	"github.com/evoregistry/evoregistry/internal/telemetry"
 	v1 "github.com/evoregistry/evoregistry/pkg/api/v1"
+	"github.com/evoregistry/evoregistry/pkg/cloudevents"
 )
+
+const defaultSSEHeartbeatInterval = 25 * time.Second
 
 // RPCRequest 标准 JSON-RPC 2.0 请求信封。
 type RPCRequest struct {
@@ -31,67 +38,165 @@ type RPCResponse struct {
 	Error   *RPCError `json:"error,omitempty"`
 }
 
+// RPCNotification 标准 JSON-RPC 2.0 服务端主动推送通知信封（无 ID）。
+type RPCNotification struct {
+	JSONRPC string `json:"jsonrpc"`
+	Method  string `json:"method"`
+	Params  any    `json:"params,omitempty"`
+}
+
 type RPCError struct {
 	Code    int    `json:"code"`
 	Message string `json:"message"`
 }
 
-// Server 提供原生 Model Context Protocol 透明调用代理（支持 Streamable HTTP 与 Stdio）。
+// Server 提供原生 Model Context Protocol 透明调用代理（支持 Streamable HTTP / SSE 长连接与 Stdio）。
 type Server struct {
 	store     store.Store
 	router    *alias.Router
 	executor  runtime.ToolExecutor
 	telemetry *telemetry.Collector
+
+	mu                sync.RWMutex
+	sessions          map[string]*mcpSession
+	streams           map[string]*sseSubscriber
+	eventSeq          atomic.Uint64
+	heartbeatInterval time.Duration
+	closed            chan struct{}
+	closeOnce         sync.Once
+
+	baseCtx    context.Context
+	baseCancel context.CancelFunc
+	mirrorWG   sync.WaitGroup
 }
 
 func NewServer(st store.Store, rt *alias.Router, exec runtime.ToolExecutor, tel *telemetry.Collector) *Server {
+	baseCtx, baseCancel := context.WithCancel(context.Background())
 	return &Server{
-		store:     st,
-		router:    rt,
-		executor:  exec,
-		telemetry: tel,
+		store:             st,
+		router:            rt,
+		executor:          exec,
+		telemetry:         tel,
+		sessions:          make(map[string]*mcpSession),
+		streams:           make(map[string]*sseSubscriber),
+		heartbeatInterval: defaultSSEHeartbeatInterval,
+		closed:            make(chan struct{}),
+		baseCtx:           baseCtx,
+		baseCancel:        baseCancel,
 	}
 }
 
-// ServeHTTP 处理 Streamable HTTP 模式的 POST /mcp JSON-RPC 2.0 请求。
-func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+// SetHeartbeatInterval 设置 SSE 保活心跳周期（用于测试加速或生产调优）。
+func (s *Server) SetHeartbeatInterval(d time.Duration) {
+	if d <= 0 {
 		return
 	}
-	var req RPCRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeRPC(w, RPCResponse{JSONRPC: "2.0", Error: &RPCError{Code: -32700, Message: "invalid json: " + err.Error()}})
-		return
-	}
-	resp := s.HandleRequest(r.Context(), req)
-	writeRPC(w, resp)
+	s.mu.Lock()
+	s.heartbeatInterval = d
+	s.mu.Unlock()
 }
 
-// ServeStdio 以行分隔 JSON-RPC 模式运行标准 MCP Stdio 传输层，可直接挂载至任意支持 MCP 的桌面/CLI 智能体客户端。
+// RegisterSubscriptions 订阅路由绑定、晋升与回滚事件，实时向所有活跃 MCP 客户端推送 tools/list_changed。
+func (s *Server) RegisterSubscriptions(bus events.EventBus) {
+	if bus == nil {
+		return
+	}
+	notify := func(ctx context.Context, _ cloudevents.Event) error {
+		s.NotifyToolsListChanged(ctx)
+		return nil
+	}
+	bus.Subscribe(cloudevents.EventRouteBound, notify)
+	bus.Subscribe(cloudevents.EventRoutePromoted, notify)
+	bus.Subscribe(cloudevents.EventRouteRolledBack, notify)
+}
+
+// Close 优雅关闭所有活跃 SSE 长连接、注销订阅并等待在途影子镜像协程退出。
+func (s *Server) Close() error {
+	s.closeOnce.Do(func() {
+		close(s.closed)
+		s.baseCancel()
+
+		s.mu.Lock()
+		subs := make([]*sseSubscriber, 0, len(s.streams))
+		for _, sub := range s.streams {
+			subs = append(subs, sub)
+		}
+		clear(s.streams)
+		clear(s.sessions)
+		s.mu.Unlock()
+
+		for _, sub := range subs {
+			sub.close()
+		}
+	})
+	s.mirrorWG.Wait()
+	return nil
+}
+
+// ServeStdio 以行分隔 JSON-RPC 模式运行标准 MCP Stdio 传输层，支持并发安全推送 tools/list_changed。
 func (s *Server) ServeStdio(ctx context.Context, in io.Reader, out io.Writer) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	var outMu sync.Mutex
+	enc := json.NewEncoder(out)
+	writeLine := func(v any) error {
+		outMu.Lock()
+		defer outMu.Unlock()
+		return enc.Encode(v)
+	}
+
+	sub := s.addSubscriber("", false)
+	defer s.removeSubscriber(sub.id)
+
+	fwdDone := make(chan struct{})
+	go func() {
+		defer close(fwdDone)
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-s.closed:
+				return
+			case <-sub.done:
+				return
+			case msg := <-sub.ch:
+				_ = writeLine(msg.payload)
+			}
+		}
+	}()
+
 	scanner := bufio.NewScanner(in)
 	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
-	enc := json.NewEncoder(out)
+	var readErr error
 	for scanner.Scan() {
+		if ctx.Err() != nil {
+			break
+		}
 		line := scanner.Bytes()
 		if len(line) == 0 {
 			continue
 		}
 		var req RPCRequest
 		if err := json.Unmarshal(line, &req); err != nil {
-			_ = enc.Encode(RPCResponse{JSONRPC: "2.0", Error: &RPCError{Code: -32700, Message: err.Error()}})
+			_ = writeLine(RPCResponse{JSONRPC: "2.0", Error: &RPCError{Code: -32700, Message: err.Error()}})
 			continue
 		}
-		if req.Method == "notifications/initialized" {
+		if isNotificationMethod(req) {
 			continue
 		}
 		resp := s.HandleRequest(ctx, req)
-		if err := enc.Encode(resp); err != nil {
-			return err
+		if err := writeLine(resp); err != nil {
+			readErr = err
+			break
 		}
 	}
-	return scanner.Err()
+	if readErr == nil {
+		readErr = scanner.Err()
+	}
+	sub.close()
+	<-fwdDone
+	return readErr
 }
 
 // HandleRequest 执行 MCP 核心方法分发：initialize / ping / tools/list / tools/call。
@@ -99,8 +204,17 @@ func (s *Server) HandleRequest(ctx context.Context, req RPCRequest) RPCResponse 
 	resp := RPCResponse{JSONRPC: "2.0", ID: req.ID}
 	switch req.Method {
 	case "initialize":
+		protoVersion := "2024-11-05"
+		if len(req.Params) > 0 {
+			var initParams struct {
+				ProtocolVersion string `json:"protocolVersion"`
+			}
+			if json.Unmarshal(req.Params, &initParams) == nil && initParams.ProtocolVersion == "2025-03-26" {
+				protoVersion = "2025-03-26"
+			}
+		}
 		resp.Result = map[string]any{
-			"protocolVersion": "2024-11-05",
+			"protocolVersion": protoVersion,
 			"capabilities": map[string]any{
 				"tools": map[string]any{"listChanged": true},
 			},
@@ -172,13 +286,17 @@ func (s *Server) callTool(ctx context.Context, aliasURI string, args map[string]
 		s.telemetry.RecordExecution(ctx, dec.AliasURI, rec.Artifact.Name, rec.Artifact.ContentHash, dec.IsCandidate, args, execRes)
 	}
 
-	// 若命中 read_only 影子镜像策略，在后台异步执行候选版并将结果单独上报遥测，不阻塞主链路返回
-	if dec.MirrorHash != "" && rec.Artifact.SideEffectLevel == v1.SideEffectReadOnly {
+	// 若命中 read_only 影子镜像策略，在后台受控追踪执行候选版并上报遥测，不阻塞主链路返回
+	if dec.MirrorHash != "" && rec.Artifact.SideEffectLevel == v1.SideEffectReadOnly && !s.isClosed() {
 		if mirrorRec, ok := s.store.GetArtifact(dec.MirrorHash); ok {
+			s.mirrorWG.Add(1)
 			go func(art v1.ToolArtifact) {
-				mRes := s.executor.Execute(context.Background(), art, args)
-				if s.telemetry != nil {
-					s.telemetry.RecordExecution(context.Background(), dec.AliasURI, art.Name, art.ContentHash, true, args, mRes)
+				defer s.mirrorWG.Done()
+				mCtx, cancel := context.WithTimeout(s.baseCtx, 15*time.Second)
+				defer cancel()
+				mRes := s.executor.Execute(mCtx, art, args)
+				if s.telemetry != nil && s.baseCtx.Err() == nil {
+					s.telemetry.RecordExecution(mCtx, dec.AliasURI, art.Name, art.ContentHash, true, args, mRes)
 				}
 			}(mirrorRec.Artifact)
 		}

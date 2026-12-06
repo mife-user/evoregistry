@@ -1,15 +1,18 @@
 package app
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -839,5 +842,127 @@ func TestSkillDAGRESTRegisterAndExecuteEndToEnd(t *testing.T) {
 	h.ServeHTTP(rec404, req404)
 	if rec404.Code != http.StatusNotFound {
 		t.Fatalf("expected 404 executing missing skill, got %d", rec404.Code)
+	}
+}
+
+type appPipeAddr string
+
+func (a appPipeAddr) Network() string { return "pipe" }
+func (a appPipeAddr) String() string  { return string(a) }
+
+type appPipeListener struct {
+	addr   appPipeAddr
+	conns  chan net.Conn
+	closed chan struct{}
+	once   sync.Once
+}
+
+func (l *appPipeListener) Accept() (net.Conn, error) {
+	select {
+	case c := <-l.conns:
+		return c, nil
+	case <-l.closed:
+		return nil, net.ErrClosed
+	}
+}
+
+func (l *appPipeListener) Close() error {
+	l.once.Do(func() { close(l.closed) })
+	return nil
+}
+
+func (l *appPipeListener) Addr() net.Addr { return l.addr }
+
+func TestEndToEndSelfHealingPushesMCPToolsListChangedSSE(t *testing.T) {
+	application, err := NewAllInOne(config.DefaultDevConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer application.Close(context.Background())
+
+	ln := &appPipeListener{
+		addr:   appPipeAddr("127.0.0.1:18082"),
+		conns:  make(chan net.Conn, 16),
+		closed: make(chan struct{}),
+	}
+	srv := &http.Server{Handler: application.Handler()}
+	srvDone := make(chan struct{})
+	go func() {
+		defer close(srvDone)
+		_ = srv.Serve(ln)
+	}()
+	defer func() {
+		_ = ln.Close()
+		_ = srv.Close()
+		<-srvDone
+	}()
+
+	client := &http.Client{
+		Transport: &http.Transport{
+			DialContext: func(_ context.Context, _, _ string) (net.Conn, error) {
+				cSide, sSide := net.Pipe()
+				select {
+				case ln.conns <- sSide:
+					return cSide, nil
+				case <-ln.closed:
+					_ = cSide.Close()
+					_ = sSide.Close()
+					return nil, net.ErrClosed
+				}
+			},
+		},
+	}
+	defer client.CloseIdleConnections()
+
+	// 连接 GET /mcp SSE 监听路由变更推送
+	reqSSE, _ := http.NewRequest(http.MethodGet, "http://127.0.0.1:18082/mcp", nil)
+	reqSSE.Header.Set("Accept", "text/event-stream")
+	respSSE, err := client.Do(reqSSE)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer respSSE.Body.Close()
+
+	connectedCh := make(chan struct{}, 1)
+	notifCh := make(chan string, 8)
+	go func() {
+		sc := bufio.NewScanner(respSSE.Body)
+		for sc.Scan() {
+			line := sc.Text()
+			if line == ": connected" {
+				select {
+				case connectedCh <- struct{}{}:
+				default:
+				}
+			}
+			if strings.HasPrefix(line, "data: ") && strings.Contains(line, "notifications/tools/list_changed") {
+				notifCh <- line
+			}
+		}
+	}()
+
+	select {
+	case <-connectedCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for SSE : connected handshake")
+	}
+
+	// 触发一次自愈演练并完成晋升，SSE 客户端应实时收到 tools/list_changed
+	respDemo, err := client.Post("http://127.0.0.1:18082/v1/demo/trigger-evolution", "application/json", bytes.NewBufferString(`{"mode":"heal"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	respDemo.Body.Close()
+	if respDemo.StatusCode != http.StatusOK {
+		t.Fatalf("trigger-evolution failed: %d", respDemo.StatusCode)
+	}
+
+	select {
+	case msg := <-notifCh:
+		if !strings.Contains(msg, "notifications/tools/list_changed") {
+			t.Fatalf("unexpected SSE notification: %s", msg)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for notifications/tools/list_changed on GET /mcp SSE during self-healing")
 	}
 }

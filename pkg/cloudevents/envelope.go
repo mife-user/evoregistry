@@ -17,6 +17,7 @@ const (
 	EventArtifactTestPassed    = "io.evoregistry.artifact.test_passed.v1"
 	EventArtifactTestFailed    = "io.evoregistry.artifact.test_failed.v1"
 	EventTelemetrySLABreached  = "io.evoregistry.telemetry.sla_breached.v1"
+	EventRouteBound            = "io.evoregistry.route.bound.v1"
 	EventRoutePromoted         = "io.evoregistry.route.promoted.v1"
 	EventRouteRolledBack       = "io.evoregistry.route.rolled_back.v1"
 	EventEvolutionQuarantined  = "io.evoregistry.evolution.quarantined.v1"

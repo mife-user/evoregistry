@@ -233,6 +233,7 @@ func NewAllInOne(cfg config.Config) (*Application, error) {
 	sb.RegisterSubscriptions(bus)
 	dw.RegisterSubscriptions(bus)
 	pol.RegisterSubscriptions(bus)
+	mcpSrv.RegisterSubscriptions(bus)
 
 	relay := ledger.NewOutboxRelay(st, bus, cfg.Outbox)
 
@@ -270,11 +271,16 @@ func NewAllInOne(cfg config.Config) (*Application, error) {
 	return app, nil
 }
 
-// Close 优雅释放后台监听资源（Outbox 补偿协程、透明出向代理与在途影子镜像任务）。
+// Close 优雅释放后台监听资源（Outbox 补偿协程、MCP SSE 长连接、透明出向代理与在途影子镜像任务）。
 func (a *Application) Close(ctx context.Context) error {
 	var errs []error
 	if a.OutboxRelay != nil {
 		if err := a.OutboxRelay.Stop(ctx); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if a.MCP != nil {
+		if err := a.MCP.Close(); err != nil {
 			errs = append(errs, err)
 		}
 	}
@@ -637,8 +643,9 @@ func (a *Application) Handler() http.Handler {
 		writeJSON(w, http.StatusOK, summary)
 	})
 
-	// 原生 MCP Streamable HTTP 端点
-	mux.Handle("POST /mcp", a.MCP)
+	// 原生 MCP Streamable HTTP 端点（支持 POST / GET SSE / DELETE）与传统 GET /mcp/sse 兼容端点
+	mux.Handle("/mcp", a.MCP)
+	mux.HandleFunc("GET /mcp/sse", a.MCP.ServeLegacySSE)
 
 	return mux
 }

@@ -18,12 +18,29 @@ import (
 
 // Service 是控制面唯一状态权威源（The Ledger Purist），只维护内容寻址哈希、证明链与事务发件箱。
 type Service struct {
-	store store.Store
-	bus   events.EventBus
+	store     store.Store
+	bus       events.EventBus
+	outboxCfg OutboxRelayConfig
 }
 
 func NewService(st store.Store, bus events.EventBus) *Service {
-	return &Service{store: st, bus: bus}
+	return NewServiceWithConfig(st, bus, DefaultOutboxRelayConfig())
+}
+
+// NewServiceWithConfig 允许注入与 OutboxRelay 保持一致的退避/最大重试配置。
+func NewServiceWithConfig(st store.Store, bus events.EventBus, cfg OutboxRelayConfig) *Service {
+	return &Service{
+		store:     st,
+		bus:       bus,
+		outboxCfg: normalizeOutboxConfig(cfg),
+	}
+}
+
+func (s *Service) nowUTC() time.Time {
+	if s.outboxCfg.Now != nil {
+		return s.outboxCfg.Now().UTC()
+	}
+	return time.Now().UTC()
 }
 
 // SubmitArtifact 校验并计算内容寻址哈希，以 draft 写入后推进至 pending_audit，并通过 Outbox 发布审计事件。
@@ -80,6 +97,11 @@ func (s *Service) SubmitArtifact(ctx context.Context, art v1.ToolArtifact, runID
 		State:     model.ArtifactPendingAudit, // draft -> pending_audit 原子推进
 		UpdatedAt: time.Now().UTC(),
 	}
+	if s.bus != nil {
+		// 先获取纯内存租约再落盘，防止后台 OutboxRelay 在同步投递完成前并发捞起同一事件。
+		s.store.TryClaimOutbox(evt.ID, defaultOutboxClaimTTL)
+		defer s.store.ReleaseOutboxClaim(evt.ID)
+	}
 	if err := s.store.PutArtifact(rec, &evt); err != nil {
 		return store.ArtifactRecord{}, err
 	}
@@ -88,7 +110,8 @@ func (s *Service) SubmitArtifact(ctx context.Context, art v1.ToolArtifact, runID
 		if pubErr := s.bus.Publish(ctx, evt); pubErr == nil {
 			_ = s.store.MarkOutboxDispatched(evt.ID)
 		} else if ctx.Err() == nil {
-			_, _ = s.store.RecordOutboxFailure(evt.ID, pubErr.Error(), time.Now().UTC().Add(defaultOutboxBaseBackoff), defaultOutboxMaxRetries)
+			delay := computeOutboxBackoff(s.outboxCfg.BaseBackoff, s.outboxCfg.MaxBackoff, 0)
+			_, _ = s.store.RecordOutboxFailure(evt.ID, pubErr.Error(), s.nowUTC().Add(delay), s.outboxCfg.MaxRetries)
 		}
 	}
 	// 返回最新状态（同步内存总线可能已在处理链中推进其状态）
@@ -137,6 +160,10 @@ func (s *Service) TransitionWithAttestation(
 		att.ID = newAttestationID()
 		att.IssuedAt = time.Now().UTC()
 	}
+	if evt != nil && s.bus != nil {
+		s.store.TryClaimOutbox(evt.ID, defaultOutboxClaimTTL)
+		defer s.store.ReleaseOutboxClaim(evt.ID)
+	}
 	rec, err := s.store.UpdateArtifactState(contentHash, to, att, evt)
 	if err != nil {
 		return store.ArtifactRecord{}, err
@@ -145,8 +172,12 @@ func (s *Service) TransitionWithAttestation(
 		if pubErr := s.bus.Publish(ctx, *evt); pubErr == nil {
 			_ = s.store.MarkOutboxDispatched(evt.ID)
 		} else if ctx.Err() == nil {
-			_, _ = s.store.RecordOutboxFailure(evt.ID, pubErr.Error(), time.Now().UTC().Add(defaultOutboxBaseBackoff), defaultOutboxMaxRetries)
+			delay := computeOutboxBackoff(s.outboxCfg.BaseBackoff, s.outboxCfg.MaxBackoff, 0)
+			_, _ = s.store.RecordOutboxFailure(evt.ID, pubErr.Error(), s.nowUTC().Add(delay), s.outboxCfg.MaxRetries)
 		}
+	}
+	if updated, ok := s.store.GetArtifact(contentHash); ok {
+		return updated, nil
 	}
 	return rec, nil
 }

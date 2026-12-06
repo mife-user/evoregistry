@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -80,7 +81,7 @@ func NewAllInOne(cfg config.Config) (*Application, error) {
 		return nil, err
 	}
 	bus := events.NewMemoryBus(200)
-	led := ledger.NewService(st, bus)
+	led := ledger.NewServiceWithConfig(st, bus, cfg.Outbox)
 	rt := alias.NewRouter(st, bus)
 	mockRunner := runtime.NewLocalRunner()
 
@@ -280,6 +281,10 @@ func (a *Application) Handler() http.Handler {
 		if a.EgressProxy != nil {
 			egressStatus = "ready (" + a.EgressProxy.Addr() + ")"
 		}
+		outboxStatus := "stopped"
+		if a.OutboxRelay != nil && a.OutboxRelay.Running() {
+			outboxStatus = "ready"
+		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"status":        "ok",
 			"mode":          a.Config.Mode,
@@ -288,7 +293,7 @@ func (a *Application) Handler() http.Handler {
 			"version":       Version,
 			"components": map[string]string{
 				"ledger_core":      "ready",
-				"outbox_relay":     "ready",
+				"outbox_relay":     outboxStatus,
 				"alias_router":     "ready",
 				"mcp_gateway":      "ready",
 				"egress_proxy":     egressStatus,
@@ -305,9 +310,22 @@ func (a *Application) Handler() http.Handler {
 	})
 
 	mux.HandleFunc("POST /v1/tools", func(w http.ResponseWriter, r *http.Request) {
+		if !a.authorizeAdmin(w, r) {
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 		var art v1.ToolArtifact
 		if err := json.NewDecoder(r.Body).Decode(&art); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		switch art.ActorRole {
+		case "", v1.ActorHuman, v1.ActorDarwin:
+		case v1.ActorSystem:
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": "actor_role=system cannot be submitted over public HTTP API"})
+			return
+		default:
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": fmt.Sprintf("unsupported actor_role %q", art.ActorRole)})
 			return
 		}
 		rec, err := a.Ledger.SubmitArtifact(r.Context(), art, "")
@@ -336,6 +354,10 @@ func (a *Application) Handler() http.Handler {
 	})
 
 	mux.HandleFunc("POST /v1/routes/promote", func(w http.ResponseWriter, r *http.Request) {
+		if !a.authorizeAdmin(w, r) {
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 		var req struct {
 			AliasURI string `json:"alias_uri"`
 		}
@@ -352,6 +374,10 @@ func (a *Application) Handler() http.Handler {
 	})
 
 	mux.HandleFunc("POST /v1/routes/rollback", func(w http.ResponseWriter, r *http.Request) {
+		if !a.authorizeAdmin(w, r) {
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 		var req struct {
 			AliasURI string `json:"alias_uri"`
 			Reason   string `json:"reason"`
@@ -392,23 +418,43 @@ func (a *Application) Handler() http.Handler {
 	})
 
 	mux.HandleFunc("POST /v1/outbox/{id}/replay", func(w http.ResponseWriter, r *http.Request) {
+		if !a.authorizeAdmin(w, r) {
+			return
+		}
 		id := r.PathValue("id")
-		if _, ok := a.Store.GetOutbox(id); !ok {
+		cur, ok := a.Store.GetOutbox(id)
+		if !ok {
 			writeJSON(w, http.StatusNotFound, map[string]any{"error": "outbox event not found"})
 			return
 		}
-		if _, err := a.Store.RequeueDeadLetter(id); err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		if cur.Status != store.OutboxStatusDeadLetter {
+			writeJSON(w, http.StatusBadRequest, map[string]any{
+				"error": fmt.Sprintf("outbox event %s is %s, not %s", id, cur.Status, store.OutboxStatusDeadLetter),
+			})
 			return
 		}
-		if a.OutboxRelay != nil {
-			a.OutboxRelay.Sweep(r.Context())
+		if a.OutboxRelay == nil {
+			rec, err := a.Store.RequeueDeadLetter(id)
+			if err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+				return
+			}
+			writeJSON(w, http.StatusOK, rec)
+			return
 		}
-		rec, _ := a.Store.GetOutbox(id)
+		rec, err := a.OutboxRelay.ReplayEvent(r.Context(), id)
+		if err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error(), "record": rec})
+			return
+		}
 		writeJSON(w, http.StatusOK, rec)
 	})
 
 	mux.HandleFunc("POST /v1/demo/trigger-evolution", func(w http.ResponseWriter, r *http.Request) {
+		if !a.authorizeAdmin(w, r) {
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 		var req struct {
 			Mode string `json:"mode"` // heal | quarantine
 		}
@@ -480,6 +526,25 @@ func defaultSeedSource(executorMode string) string {
     rev = resp_json["data"]["annual_revenue"]
     return {"revenue_usd": rev, "source_url": url}
 `
+}
+
+func (a *Application) authorizeAdmin(w http.ResponseWriter, r *http.Request) bool {
+	expected := strings.TrimSpace(a.Config.AdminToken)
+	if expected == "" {
+		return true
+	}
+	auth := strings.TrimSpace(r.Header.Get("Authorization"))
+	const prefix = "Bearer "
+	if len(auth) <= len(prefix) || !strings.EqualFold(auth[:len(prefix)], prefix) {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "missing bearer admin token"})
+		return false
+	}
+	provided := strings.TrimSpace(auth[len(prefix):])
+	if subtle.ConstantTimeCompare([]byte(provided), []byte(expected)) != 1 {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "invalid admin token"})
+		return false
+	}
+	return true
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

@@ -17,6 +17,7 @@ type Config struct {
 	LLMProvider       string // "deterministic_local" | "openai" | "openai_compatible" | "anthropic"
 	LLMModel          string
 	LLMBaseURL        string
+	AdminToken        string // 可选控制面写接口 Bearer 鉴权令牌（非 --dev 模式推荐配置）
 	Telemetry         telemetry.Config
 	Outbox            ledger.OutboxRelayConfig
 }

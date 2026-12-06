@@ -2,6 +2,7 @@ package sandbox
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -152,6 +153,9 @@ func (r *Runner) HandleAuditPassed(ctx context.Context, evt cloudevents.Event) e
 			},
 		)
 		_, err := r.ledger.TransitionWithAttestation(ctx, contentHash, model.ArtifactTestFailed, att, &failEvt)
+		if errors.Is(err, store.ErrArtifactTransitionConflict) {
+			return nil
+		}
 		return err
 	}
 
@@ -182,16 +186,23 @@ func (r *Runner) HandleAuditPassed(ctx context.Context, evt cloudevents.Event) e
 		},
 	)
 	if _, err := r.ledger.TransitionWithAttestation(ctx, contentHash, model.ArtifactActive, att, &passEvt); err != nil {
+		if errors.Is(err, store.ErrArtifactTransitionConflict) {
+			return nil
+		}
 		return err
 	}
 
 	if r.router != nil {
 		if route, found := r.router.FindAliasByTool(rec.Artifact.Name); found {
-			primaryHealthy := true
-			if pRec, ok := r.store.GetArtifact(route.PrimaryHash); ok && pRec.State != model.ArtifactActive {
-				primaryHealthy = false
+			if route.PrimaryHash != contentHash && route.CandidateHash != contentHash {
+				primaryHealthy := true
+				if pRec, ok := r.store.GetArtifact(route.PrimaryHash); ok && pRec.State != model.ArtifactActive {
+					primaryHealthy = false
+				}
+				if _, err := r.router.StartCandidateRollout(ctx, route.AliasURI, contentHash, primaryHealthy, 5); err != nil {
+					return err
+				}
 			}
-			_, _ = r.router.StartCandidateRollout(ctx, route.AliasURI, contentHash, primaryHealthy, 5)
 		}
 	}
 	return nil

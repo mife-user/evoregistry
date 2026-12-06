@@ -1,7 +1,7 @@
 # EvoRegistry（智体工具舱）项目演进路线图与实时任务进度总表 (Roadmap)
 
 **文档定位**：项目全局演进路线图与单一权威任务进度账本（Single Source of Truth）  
-**最后更新时间**：2026-12-05  
+**最后更新时间**：2026-12-06  
 **关联核心文档**：
 - 原始产品规格（v3.1）：[evoregistry_v0.0.1_prd.md](file:///D:/vscode/AI/Evoregistry/docs/evoregistry_v0.0.1_prd.md)
 - v4.0 架构重构与技术栈决策：[architecture_v4_redesign.md](file:///D:/vscode/AI/Evoregistry/docs/architecture_v4_redesign.md)
@@ -31,7 +31,7 @@
 flowchart LR
     P0["Phase 0: 架构重构与骨架基线<br/>v0.0.1-skeleton (✅ 100%)"]
     P1["Phase 1: MVP 生产就绪硬化<br/>v0.1.0-mvp (✅ 100%)"]
-    P2["Phase 2: 持久化与容器隔离<br/>v0.2.0 (⏳ 待启动)"]
+    P2["Phase 2: 持久化与容器隔离<br/>v0.2.0 (🚧 进行中 1/6)"]
     P3["Phase 3: 分布式云原生自治<br/>v0.3.0 (⏳ 待启动)"]
     P4["Phase 4: 企业生态与 GA<br/>v1.0.0 (⏳ 待启动)"]
 
@@ -48,7 +48,7 @@ flowchart LR
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **Phase 0** | `v0.0.1-skeleton` | PRD 诊断、v4.0 四平面重构、技术栈 ADR 与零依赖可编译测试全链路骨架 | **100% (10/10)** | `✅ 已完成` | `go vet` / `go test` 全绿，端到端自愈与 3 次熔断闭环通过 |
 | **Phase 1** | `v0.1.0-mvp` | MVP 核心工程硬化（真实子进程执行、透明 Egress 代理、真实 LLM HTTP 适配、压测基线） | **100% (12/12)** | `✅ 已完成` | 单二进制 `--dev` 接入真实 Python 工具与 LLM 跑通完整自愈，路由 `P99 < 1ms` |
-| **Phase 2** | `v0.2.0` | 关系型持久化（SQLite/PG）、Tier 1 容器沙盒、完整 Skill DAG 并行编排、MCP SSE 推送 | **0% (0/6)** | `⏳ 待启动` | 支持重启强持久、Docker 容器隔离回放与多节点 DAG 调度 |
+| **Phase 2** | `v0.2.0` | 关系型持久化（SQLite/PG）、Tier 1 容器沙盒、完整 Skill DAG 并行编排、MCP SSE 推送 | **17% (1/6)** | `🚧 进行中` | 支持重启强持久、Docker 容器隔离回放与多节点 DAG 调度 |
 | **Phase 3** | `v0.3.0` | NATS/Webhook 分布式事件总线、六服务独立拆分布署、分布式演化互斥锁与预算治理 | **0% (0/5)** | `⏳ 待启动` | 多副本高可用集群压测通过，防并发造物风暴与成本封顶生效 |
 | **Phase 4** | `v1.0.0` | Tier 2 Firecracker/Wasmtime 微虚拟机、BYO 企业 Webhook 双向验签、多租户 RBAC 与 Helm GA | **0% (0/5)** | `⏳ 待启动` | 满足 `99.99%` 路由 SLA、`MTTR-Rollback < 500ms` 与安全红蓝渗透审计 |
 
@@ -91,10 +91,10 @@ flowchart LR
 
 ---
 
-### Phase 2：持久化存储、容器隔离与完整 Skill DAG 编排 (`v0.2.0`) — `⏳ 待启动 (0/6)`
+### Phase 2：持久化存储、容器隔离与完整 Skill DAG 编排 (`v0.2.0`) — `🚧 进行中 (1/6)`
 
 - [!] **P2-01** `⛔ 待授权`：引入无 CGO SQLite 驱动（`modernc.org/sqlite`）与 YAML 解析库（`gopkg.in/yaml.v3`），落地 [mvp_implementation_plan.md](file:///D:/vscode/AI/Evoregistry/docs/mvp_implementation_plan.md) 第 3 章的 6 张关系表 DDL（须获用户联网下载依赖授权）
-- [ ] **P2-02** `⏳ 待启动`：实现 `Transactional Outbox` 后台轮询补偿协程与死信队列重试机制，确保进程异常崩溃重启后状态机零卡死
+- [x] **P2-02** `✅ 已完成 (2026-12-06)`：实现 `Transactional Outbox` 后台轮询补偿协程与死信队列重试机制，确保进程异常崩溃重启后状态机零卡死 → [outbox_relay.go](file:///D:/vscode/AI/Evoregistry/internal/ledger/outbox_relay.go)、[memory_wal.go](file:///D:/vscode/AI/Evoregistry/internal/store/memory_wal.go)
 - [!] **P2-03** `⛔ 待授权`：引入严格 JSON Schema Draft 2020-12 校验器（`jsonschema/v6`），升级沙盒输出断言与入参预检精度
 - [ ] **P2-04** `⏳ 待启动`：实现 Tier 1 `ContainerDriver`（基于 Docker / Rootless Podman 只读根文件系统、禁用特权与自定义隔离网桥对接 Egress Proxy）
 - [ ] **P2-05** `⏳ 待启动`：实现 `Skill` 多节点 DAG 并发编排执行引擎（支持 JSONPath 节点间数据映射、分支失败降级策略与超时传播）
@@ -135,3 +135,4 @@ flowchart LR
 | `2026-12-05` | `P1-10` | 升级 [proxy.go](file:///D:/vscode/AI/Evoregistry/internal/egress/proxy.go) 为独立监听 HTTP/HTTPS CONNECT 透明出向代理（Per-Session 鉴权、VCR 完整头体回放、CONNECT 哨兵防绕过、隧道回收）并通过子 agent 审查与修复 | `✅ 已完成` |
 | `2026-12-05` | `P1-11` | 交付 OpenAI/Anthropic HTTP `LLMProvider`（纵深脱敏、重试、Worker 失败推进熔断）与隔离态 `python -I -X utf8` 两遍 AST 安全扫描（拦截后置/别名/反射/`__dict__` 绕过）并通过子 agent 审查与修复 | `✅ 已完成` |
 | `2026-12-05` | `P1-12` | 补齐原子 WAL/Outbox 批量持久化与重放单测、Router SLO 压测（非 `-race` 并发 `Resolve` `34.21 ns/op` / 均摊 `P99=1.586µs`、千条路由回滚 max `571µs`、KeepAlive `HeapAlloc=0.97 MB`；`-race` 均摊 `P99=7.988µs`、回滚 `3.0761ms`、`HeapAlloc=0.98 MB`）、控制台 JS 与全 REST API/二进制冒烟，并通过独立子 agent 审查与修复，Phase 1 100% 收口 | `✅ 已完成` |
+| `2026-12-06` | `P2-02` | 实现 `Transactional Outbox` 后台轮询补偿中继（指数退避、死信队列、`/v1/outbox` 与定向重放、纯内存租约防双发、消费端/状态机幂等并发锁护栏），并通过独立子 agent 审查与修复 | `✅ 已完成` |

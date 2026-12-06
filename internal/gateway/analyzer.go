@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"regexp"
 	"strings"
@@ -63,8 +64,8 @@ func (g *SecurityGateway) HandleDraftCreated(ctx context.Context, evt cloudevent
 	if !ok {
 		return fmt.Errorf("gateway: artifact %s not found", contentHash)
 	}
-	// 幂等保护：若 Outbox 重试投递到达时该制品已离开待审计态，直接跳过避免重复签发证明或非法状态跃迁。
-	if rec.State != model.ArtifactPendingAudit && rec.State != model.ArtifactDraft {
+	// 幂等保护：仅 pending_audit 状态需要执行静态审计（避免重复签发或非法跃迁）。
+	if rec.State != model.ArtifactPendingAudit {
 		return nil
 	}
 
@@ -98,6 +99,9 @@ func (g *SecurityGateway) HandleDraftCreated(ctx context.Context, evt cloudevent
 			},
 		)
 		_, err := g.ledger.TransitionWithAttestation(ctx, contentHash, model.ArtifactAuditRejected, att, &rejectEvt)
+		if errors.Is(err, store.ErrArtifactTransitionConflict) {
+			return nil
+		}
 		return err
 	}
 
@@ -122,6 +126,9 @@ func (g *SecurityGateway) HandleDraftCreated(ctx context.Context, evt cloudevent
 		},
 	)
 	_, err := g.ledger.TransitionWithAttestation(ctx, contentHash, model.ArtifactTesting, att, &passEvt)
+	if errors.Is(err, store.ErrArtifactTransitionConflict) {
+		return nil
+	}
 	return err
 }
 

@@ -130,12 +130,19 @@ func runMCPStdio(args []string) {
 		fmt.Fprintf(os.Stderr, "init error: %v\n", err)
 		os.Exit(1)
 	}
-	if err := application.MCP.ServeStdio(context.Background(), os.Stdin, os.Stdout); err != nil {
-		_ = application.Close(context.Background())
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	if err := application.MCP.ServeStdio(ctx, os.Stdin, os.Stdout); err != nil {
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		_ = application.Close(shutdownCtx)
+		cancel()
 		fmt.Fprintf(os.Stderr, "mcp-stdio error: %v\n", err)
 		os.Exit(1)
 	}
-	_ = application.Close(context.Background())
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	_ = application.Close(shutdownCtx)
+	cancel()
 }
 
 func runSplitComponentPlaceholder(component string, args []string) {

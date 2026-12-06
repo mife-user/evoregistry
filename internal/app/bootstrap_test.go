@@ -629,4 +629,58 @@ func TestOutboxCrashRecoveryAndIdempotentHandlers(t *testing.T) {
 	if rec404.Code != http.StatusNotFound {
 		t.Fatalf("expected 404 for unknown outbox replay, got %d", rec404.Code)
 	}
+
+	// 非 dead_letter 记录调用 replay 返回 400
+	req400Replay := httptest.NewRequest(http.MethodPost, "/v1/outbox/"+dlEvt.ID+"/replay", nil)
+	rec400Replay := httptest.NewRecorder()
+	h.ServeHTTP(rec400Replay, req400Replay)
+	if rec400Replay.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 replaying non-dead-letter outbox event, got %d", rec400Replay.Code)
+	}
+
+	// 公共 POST /v1/tools 拒绝伪造 actor_role=system
+	sysBody, _ := json.Marshal(v1.ToolArtifact{
+		Name:      "tool:forged_sys",
+		ActorRole: v1.ActorSystem,
+		Payload:   v1.ToolPayload{Entrypoint: "main:execute", SourceCode: "def execute(p): return {}"},
+	})
+	reqSys := httptest.NewRequest(http.MethodPost, "/v1/tools", bytes.NewBuffer(sysBody))
+	reqSys.Header.Set("Content-Type", "application/json")
+	recSys := httptest.NewRecorder()
+	h.ServeHTTP(recSys, reqSys)
+	if recSys.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for actor_role=system via HTTP API, got %d", recSys.Code)
+	}
+
+	// 校验关闭后 /v1/health 反映 outbox_relay=stopped
+	_ = restartedApp.Close(context.Background())
+	reqH := httptest.NewRequest(http.MethodGet, "/v1/health", nil)
+	recH := httptest.NewRecorder()
+	h.ServeHTTP(recH, reqH)
+	if !strings.Contains(recH.Body.String(), `"outbox_relay":"stopped"`) {
+		t.Fatalf("expected outbox_relay=stopped after Close, got %s", recH.Body.String())
+	}
+
+	// 校验 Policy.Engine 按 evt.ID 去重 & AdminToken 鉴权
+	cfgAuth := config.DefaultDevConfig()
+	cfgAuth.AdminToken = "top-secret-token"
+	authApp, err := NewAllInOne(cfgAuth)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer authApp.Close(context.Background())
+
+	qEvt := cloudevents.NewEvent(cloudevents.EventEvolutionQuarantined, "test", "tool:dup", nil)
+	_ = authApp.Policy.HandleEvent(context.Background(), qEvt)
+	_ = authApp.Policy.HandleEvent(context.Background(), qEvt)
+	if len(authApp.Policy.Logs()) != 1 {
+		t.Fatalf("expected policy engine to deduplicate by event ID, got %d logs", len(authApp.Policy.Logs()))
+	}
+
+	reqUnauth := httptest.NewRequest(http.MethodPost, "/v1/routes/promote", bytes.NewBufferString(`{"alias_uri":"x"}`))
+	recUnauth := httptest.NewRecorder()
+	authApp.Handler().ServeHTTP(recUnauth, reqUnauth)
+	if recUnauth.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without admin token, got %d", recUnauth.Code)
+	}
 }

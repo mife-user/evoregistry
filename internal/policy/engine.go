@@ -30,23 +30,33 @@ type DispatchLog struct {
 
 // Engine 实现模式 C (registry-policy.yaml) 声明式事件策略匹配引擎。
 type Engine struct {
-	mu    sync.RWMutex
-	rules []Rule
-	logs  []DispatchLog
+	mu         sync.RWMutex
+	rules      []Rule
+	logs       []DispatchLog
+	seenEvents map[string]bool
 }
 
 func NewEngine(rules []Rule) *Engine {
-	return &Engine{rules: rules}
+	return &Engine{
+		rules:      rules,
+		seenEvents: make(map[string]bool),
+	}
 }
 
 func (e *Engine) RegisterSubscriptions(bus events.EventBus) {
 	bus.Subscribe("*", e.HandleEvent)
 }
 
-// HandleEvent 匹配命名空间与事件类型，在离线/MVP 骨架中以安全 DryRun 记录触发审计（不主动外联公网）。
+// HandleEvent 匹配命名空间与事件类型，按 evt.ID 去重并在离线/MVP 骨架中以安全 DryRun 记录触发审计。
 func (e *Engine) HandleEvent(_ context.Context, evt cloudevents.Event) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if evt.ID != "" {
+		if e.seenEvents[evt.ID] {
+			return nil
+		}
+		e.seenEvents[evt.ID] = true
+	}
 	subject := evt.Subject
 	for _, r := range e.rules {
 		if r.TriggerEvent != evt.Type {

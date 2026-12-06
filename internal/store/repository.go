@@ -1,12 +1,16 @@
 package store
 
 import (
+	"errors"
 	"time"
 
 	"github.com/evoregistry/evoregistry/internal/model"
 	v1 "github.com/evoregistry/evoregistry/pkg/api/v1"
 	"github.com/evoregistry/evoregistry/pkg/cloudevents"
 )
+
+// ErrArtifactTransitionConflict 表示目标状态已被并发处理提交（附带证明或事件时视为幂等冲突）。
+var ErrArtifactTransitionConflict = errors.New("artifact state transition conflict")
 
 // ArtifactRecord 组合不可变制品体与其当前受控状态。
 type ArtifactRecord struct {
@@ -58,6 +62,8 @@ type Store interface {
 	ListOutbox() []OutboxRecord
 	GetOutbox(eventID string) (OutboxRecord, bool)
 	ListPendingOutbox(now time.Time) []OutboxRecord
+	TryClaimOutbox(eventID string, ttl time.Duration) bool
+	ReleaseOutboxClaim(eventID string)
 	MarkOutboxDispatched(eventID string) error
 	RecordOutboxFailure(eventID, lastErr string, nextAttempt time.Time, maxRetries int) (OutboxRecord, error)
 	RequeueDeadLetter(eventID string) (OutboxRecord, error)

@@ -2,6 +2,7 @@ package ledger
 
 import (
 	"context"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -15,6 +16,7 @@ const (
 	defaultOutboxBaseBackoff  = 200 * time.Millisecond
 	defaultOutboxMaxBackoff   = 30 * time.Second
 	defaultOutboxMaxRetries   = 5
+	defaultOutboxClaimTTL     = 30 * time.Second
 )
 
 // OutboxRelayConfig 配置 Transactional Outbox 后台补偿协程与指数退避策略。
@@ -36,7 +38,26 @@ func DefaultOutboxRelayConfig() OutboxRelayConfig {
 	}
 }
 
-// OutboxRelayStats 汇总 Outbox 中继投递计数与当前队列积压画像。
+func normalizeOutboxConfig(cfg OutboxRelayConfig) OutboxRelayConfig {
+	if cfg.PollInterval <= 0 {
+		cfg.PollInterval = defaultOutboxPollInterval
+	}
+	if cfg.BaseBackoff <= 0 {
+		cfg.BaseBackoff = defaultOutboxBaseBackoff
+	}
+	if cfg.MaxBackoff <= 0 {
+		cfg.MaxBackoff = defaultOutboxMaxBackoff
+	}
+	if cfg.MaxBackoff < cfg.BaseBackoff {
+		cfg.MaxBackoff = cfg.BaseBackoff
+	}
+	if cfg.MaxRetries <= 0 {
+		cfg.MaxRetries = defaultOutboxMaxRetries
+	}
+	return cfg
+}
+
+// OutboxRelayStats 汇总 Outbox 中继在当前进程生命周期内的投递计数与队列积压画像。
 type OutboxRelayStats struct {
 	DispatchedTotal int64 `json:"dispatched_total"`
 	FailedTotal     int64 `json:"failed_total"`
@@ -47,6 +68,7 @@ type OutboxRelayStats struct {
 
 // OutboxRelay 周期性扫描持久化 Outbox 中的 pending 记录并投递至 EventBus，
 // 在进程重启恢复与下游瞬时异常时提供指数退避重试与死信队列隔离能力。
+// 约束：EventBus 订阅者回调不得在同线程/同协程内同步反向调用 Sweep。
 type OutboxRelay struct {
 	store store.Store
 	bus   events.EventBus
@@ -66,25 +88,10 @@ type OutboxRelay struct {
 
 // NewOutboxRelay 创建 Outbox 补偿中继实例。
 func NewOutboxRelay(st store.Store, bus events.EventBus, cfg OutboxRelayConfig) *OutboxRelay {
-	if cfg.PollInterval <= 0 {
-		cfg.PollInterval = defaultOutboxPollInterval
-	}
-	if cfg.BaseBackoff <= 0 {
-		cfg.BaseBackoff = defaultOutboxBaseBackoff
-	}
-	if cfg.MaxBackoff <= 0 {
-		cfg.MaxBackoff = defaultOutboxMaxBackoff
-	}
-	if cfg.MaxBackoff < cfg.BaseBackoff {
-		cfg.MaxBackoff = cfg.BaseBackoff
-	}
-	if cfg.MaxRetries <= 0 {
-		cfg.MaxRetries = defaultOutboxMaxRetries
-	}
 	return &OutboxRelay{
 		store: st,
 		bus:   bus,
-		cfg:   cfg,
+		cfg:   normalizeOutboxConfig(cfg),
 	}
 }
 
@@ -95,7 +102,14 @@ func (r *OutboxRelay) nowUTC() time.Time {
 	return time.Now().UTC()
 }
 
-// Start 幂等启动后台补偿协程；启动时先同步执行首轮扫描以完成崩溃重启补偿。
+// Running 返回后台补偿协程当前是否处于运行状态。
+func (r *OutboxRelay) Running() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.running
+}
+
+// Start 幂等启动后台补偿协程；在后台协程内首帧完成崩溃重启遗留事件的同步补偿扫描。
 func (r *OutboxRelay) Start(ctx context.Context) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -107,16 +121,17 @@ func (r *OutboxRelay) Start(ctx context.Context) {
 	}
 	runCtx, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})
+	initialReady := make(chan struct{})
 	r.running = true
 	r.cancel = cancel
 	r.done = done
 	r.mu.Unlock()
 
-	// 启动首帧即完成重启前遗留 pending 事件的同步补偿。
-	r.Sweep(runCtx)
-
 	go func() {
 		defer close(done)
+		r.Sweep(runCtx)
+		close(initialReady)
+
 		ticker := time.NewTicker(r.cfg.PollInterval)
 		defer ticker.Stop()
 		for {
@@ -128,9 +143,14 @@ func (r *OutboxRelay) Start(ctx context.Context) {
 			}
 		}
 	}()
+
+	select {
+	case <-initialReady:
+	case <-runCtx.Done():
+	}
 }
 
-// Stop 优雅停止后台补偿协程并等待在途扫描退出。
+// Stop 优雅停止后台补偿协程；仅在协程彻底退出后清理运行句柄，防止超时后重入导致协程泄漏。
 func (r *OutboxRelay) Stop(ctx context.Context) error {
 	r.mu.Lock()
 	if !r.running {
@@ -139,27 +159,31 @@ func (r *OutboxRelay) Stop(ctx context.Context) error {
 	}
 	cancel := r.cancel
 	done := r.done
-	r.running = false
-	r.cancel = nil
-	r.done = nil
 	r.mu.Unlock()
 
 	if cancel != nil {
 		cancel()
 	}
-	if done == nil {
-		return nil
+	if done != nil {
+		if ctx == nil {
+			<-done
+		} else {
+			select {
+			case <-done:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
 	}
-	if ctx == nil {
-		<-done
-		return nil
+
+	r.mu.Lock()
+	if r.done == done {
+		r.running = false
+		r.cancel = nil
+		r.done = nil
 	}
-	select {
-	case <-done:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	}
+	r.mu.Unlock()
+	return nil
 }
 
 // Sweep 扫描当前到期可投递的 pending Outbox 记录并按指数退避策略更新状态。
@@ -184,31 +208,93 @@ func (r *OutboxRelay) Sweep(ctx context.Context) (dispatched, failed, deadLetter
 		if ctx.Err() != nil {
 			break
 		}
-		err := r.bus.Publish(ctx, rec.Event)
-		if err == nil {
-			if markErr := r.store.MarkOutboxDispatched(rec.Event.ID); markErr == nil {
-				dispatched++
-				r.dispatchedTotal.Add(1)
-			}
+		if !r.store.TryClaimOutbox(rec.Event.ID, defaultOutboxClaimTTL) {
 			continue
 		}
-		// 进程正在取消/关闭期间不误增加重试次数，留待下次重启继续补偿。
-		if ctx.Err() != nil {
+		ok, dead := r.deliverOne(ctx, rec)
+		r.store.ReleaseOutboxClaim(rec.Event.ID)
+		if ctx.Err() != nil && !ok && !dead {
 			break
 		}
-		delay := computeOutboxBackoff(r.cfg.BaseBackoff, r.cfg.MaxBackoff, rec.RetryCount)
-		updated, recErr := r.store.RecordOutboxFailure(rec.Event.ID, err.Error(), r.nowUTC().Add(delay), r.cfg.MaxRetries)
-		if recErr != nil {
-			continue
-		}
-		failed++
-		r.failedTotal.Add(1)
-		if updated.Status == store.OutboxStatusDeadLetter {
-			deadLettered++
-			r.deadLetterTotal.Add(1)
+		if ok {
+			dispatched++
+		} else if ctx.Err() == nil {
+			failed++
+			if dead {
+				deadLettered++
+			}
 		}
 	}
 	return dispatched, failed, deadLettered
+}
+
+// ReplayEvent 针对单个 dead_letter 事件执行定向重入与投递，避免对其他到期记录产生连带副作用。
+func (r *OutboxRelay) ReplayEvent(ctx context.Context, eventID string) (store.OutboxRecord, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if r.store == nil {
+		return store.OutboxRecord{}, fmt.Errorf("outbox store unavailable")
+	}
+	rec, err := r.store.RequeueDeadLetter(eventID)
+	if err != nil {
+		return store.OutboxRecord{}, err
+	}
+	if r.bus == nil {
+		return rec, nil
+	}
+	if !r.store.TryClaimOutbox(eventID, defaultOutboxClaimTTL) {
+		return store.OutboxRecord{}, fmt.Errorf("outbox event %s is currently in-flight", eventID)
+	}
+	defer r.store.ReleaseOutboxClaim(eventID)
+
+	if pubErr := r.bus.Publish(ctx, rec.Event); pubErr == nil {
+		if markErr := r.store.MarkOutboxDispatched(rec.Event.ID); markErr != nil {
+			return store.OutboxRecord{}, markErr
+		}
+		r.dispatchedTotal.Add(1)
+		updated, _ := r.store.GetOutbox(eventID)
+		return updated, nil
+	} else {
+		if ctx.Err() != nil {
+			updated, _ := r.store.GetOutbox(eventID)
+			return updated, ctx.Err()
+		}
+		delay := computeOutboxBackoff(r.cfg.BaseBackoff, r.cfg.MaxBackoff, rec.RetryCount)
+		updated, recErr := r.store.RecordOutboxFailure(rec.Event.ID, pubErr.Error(), r.nowUTC().Add(delay), r.cfg.MaxRetries)
+		if recErr == nil {
+			r.failedTotal.Add(1)
+			if updated.Status == store.OutboxStatusDeadLetter {
+				r.deadLetterTotal.Add(1)
+			}
+		}
+		return updated, pubErr
+	}
+}
+
+func (r *OutboxRelay) deliverOne(ctx context.Context, rec store.OutboxRecord) (dispatched bool, deadLettered bool) {
+	err := r.bus.Publish(ctx, rec.Event)
+	if err == nil {
+		if markErr := r.store.MarkOutboxDispatched(rec.Event.ID); markErr == nil {
+			r.dispatchedTotal.Add(1)
+			return true, false
+		}
+		return false, false
+	}
+	if ctx.Err() != nil {
+		return false, false
+	}
+	delay := computeOutboxBackoff(r.cfg.BaseBackoff, r.cfg.MaxBackoff, rec.RetryCount)
+	updated, recErr := r.store.RecordOutboxFailure(rec.Event.ID, err.Error(), r.nowUTC().Add(delay), r.cfg.MaxRetries)
+	if recErr != nil {
+		return false, false
+	}
+	r.failedTotal.Add(1)
+	if updated.Status == store.OutboxStatusDeadLetter {
+		r.deadLetterTotal.Add(1)
+		return false, true
+	}
+	return false, false
 }
 
 // Stats 返回 Outbox 中继投递统计与当前队列积压状况。

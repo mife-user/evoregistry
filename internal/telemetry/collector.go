@@ -138,7 +138,10 @@ func (c *Collector) RecordExecution(
 	rate := ws.successRate()
 	consecSucc := ws.consecutiveSuccess
 	consecErr := ws.consecutiveErrors
-	alreadyNotified := ws.degradedNotified
+	shouldDegrade := !isCandidate && !res.Success && sampleCount >= c.cfg.MinSamples && rate < c.cfg.SLASuccessRate && !ws.degradedNotified
+	if shouldDegrade {
+		ws.degradedNotified = true
+	}
 	c.mu.Unlock()
 
 	// 1. 候选版本（probation / canary_split / shadow_mirror）观察期治理
@@ -158,11 +161,7 @@ func (c *Collector) RecordExecution(
 	}
 
 	// 2. 主版本运行期 SLA 滑动窗口监控
-	if !res.Success && sampleCount >= c.cfg.MinSamples && rate < c.cfg.SLASuccessRate && !alreadyNotified {
-		c.mu.Lock()
-		ws.degradedNotified = true
-		c.mu.Unlock()
-
+	if shouldDegrade {
 		_, _ = c.ledger.TransitionWithAttestation(ctx, contentHash, model.ArtifactDeprecated, nil, nil)
 		if c.bus != nil && snap != nil {
 			_ = c.bus.Publish(ctx, cloudevents.NewEvent(

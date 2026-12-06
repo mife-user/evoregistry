@@ -33,6 +33,7 @@ type MemoryWALStore struct {
 	snapshots    map[string]v1.ForensicSnapshot
 	runs         map[string]v1.EvolutionRun
 	outbox       map[string]OutboxRecord
+	outboxLeases map[string]time.Time // 纯内存租约：防止即时发送与后台补偿并发双发，重启后自动失效以便补偿
 }
 
 // NewMemoryWALStore 创建存储实例；walPath 为空时运行在纯内存模式（适用于单元测试）。
@@ -45,6 +46,7 @@ func NewMemoryWALStore(walPath string) (*MemoryWALStore, error) {
 		snapshots:    make(map[string]v1.ForensicSnapshot),
 		runs:         make(map[string]v1.EvolutionRun),
 		outbox:       make(map[string]OutboxRecord),
+		outboxLeases: make(map[string]time.Time),
 	}
 	if walPath != "" {
 		if err := os.MkdirAll(filepath.Dir(walPath), 0o755); err != nil {
@@ -218,6 +220,9 @@ func (s *MemoryWALStore) UpdateArtifactState(contentHash string, to model.Artifa
 	rec, ok := s.artifacts[contentHash]
 	if !ok {
 		return ArtifactRecord{}, fmt.Errorf("artifact %s not found", contentHash)
+	}
+	if rec.State == to && (att != nil || outbox != nil) {
+		return ArtifactRecord{}, fmt.Errorf("%w: artifact %s already in state %s", ErrArtifactTransitionConflict, contentHash, to)
 	}
 	if err := model.ValidateArtifactTransition(rec.State, to); err != nil {
 		return ArtifactRecord{}, err
@@ -406,6 +411,9 @@ func (s *MemoryWALStore) ListPendingOutbox(now time.Time) []OutboxRecord {
 		if o.Status != OutboxStatusPending {
 			continue
 		}
+		if until, leased := s.outboxLeases[o.Event.ID]; leased && until.After(now) {
+			continue
+		}
 		if o.NextAttemptAt != nil && o.NextAttemptAt.After(now) {
 			continue
 		}
@@ -420,12 +428,44 @@ func (s *MemoryWALStore) ListPendingOutbox(now time.Time) []OutboxRecord {
 	return out
 }
 
+func (s *MemoryWALStore) TryClaimOutbox(eventID string, ttl time.Duration) bool {
+	if eventID == "" {
+		return false
+	}
+	if ttl <= 0 {
+		ttl = 10 * time.Second
+	}
+	now := time.Now().UTC()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if until, ok := s.outboxLeases[eventID]; ok && until.After(now) {
+		return false
+	}
+	s.outboxLeases[eventID] = now.Add(ttl)
+	return true
+}
+
+func (s *MemoryWALStore) ReleaseOutboxClaim(eventID string) {
+	if eventID == "" {
+		return
+	}
+	s.mu.Lock()
+	delete(s.outboxLeases, eventID)
+	s.mu.Unlock()
+}
+
 func (s *MemoryWALStore) MarkOutboxDispatched(eventID string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	rec, ok := s.outbox[eventID]
 	if !ok {
 		return nil
+	}
+	if rec.Status == OutboxStatusDispatched {
+		return nil
+	}
+	if rec.Status == OutboxStatusDeadLetter {
+		return fmt.Errorf("outbox event %s is %s; requeue before marking dispatched", eventID, rec.Status)
 	}
 	now := time.Now().UTC()
 	rec.Status = OutboxStatusDispatched
@@ -447,7 +487,7 @@ func (s *MemoryWALStore) RecordOutboxFailure(eventID, lastErr string, nextAttemp
 	if !ok {
 		return OutboxRecord{}, fmt.Errorf("outbox event %s not found", eventID)
 	}
-	if rec.Status == OutboxStatusDispatched {
+	if rec.Status == OutboxStatusDispatched || rec.Status == OutboxStatusDeadLetter {
 		return cloneOutboxRecord(rec), nil
 	}
 	now := time.Now().UTC()

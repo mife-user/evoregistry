@@ -4,8 +4,8 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
-	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -81,29 +81,28 @@ def execute(params):
 
 // Worker 是自治面“达尔文造物主”，维护演化互斥锁与最多 3 次的有界自愈重试状态机。
 type Worker struct {
-	mu           sync.Mutex
-	provider     LLMProvider
-	store        store.Store
-	ledger       *ledger.Service
-	router       *alias.Router
-	bus          events.EventBus
-	activeLocks  map[string]time.Time
-	cooldown     time.Duration
-	maxAttempts  int
-	activeByTool map[string]string // toolName -> runID
+	mu          sync.Mutex
+	runMu       sync.Mutex // 仅保护 EvolutionRun 读写-修改-落盘的原子性，绝不跨越外部回调/LLM调用持有
+	provider    LLMProvider
+	store       store.Store
+	ledger      *ledger.Service
+	router      *alias.Router
+	bus         events.EventBus
+	activeLocks map[string]time.Time
+	cooldown    time.Duration
+	maxAttempts int
 }
 
 func NewWorker(provider LLMProvider, st store.Store, led *ledger.Service, rt *alias.Router, bus events.EventBus) *Worker {
 	return &Worker{
-		provider:     provider,
-		store:        st,
-		ledger:       led,
-		router:       rt,
-		bus:          bus,
-		activeLocks:  make(map[string]time.Time),
-		cooldown:     5 * time.Second,
-		maxAttempts:  model.MaxEvolutionAttempts,
-		activeByTool: make(map[string]string),
+		provider:    provider,
+		store:       st,
+		ledger:      led,
+		router:      rt,
+		bus:         bus,
+		activeLocks: make(map[string]time.Time),
+		cooldown:    5 * time.Second,
+		maxAttempts: model.MaxEvolutionAttempts,
 	}
 }
 
@@ -130,7 +129,6 @@ func (w *Worker) HandleSLABreached(ctx context.Context, evt cloudevents.Event) e
 	}
 	w.activeLocks[lockKey] = time.Now().UTC().Add(w.cooldown)
 	runID := newRunID()
-	w.activeByTool[toolName] = runID
 	w.mu.Unlock()
 
 	run := v1.EvolutionRun{
@@ -151,36 +149,90 @@ func (w *Worker) HandleSLABreached(ctx context.Context, evt cloudevents.Event) e
 }
 
 // HandleAttemptFailure 当审计网关驳回或沙盒回放失败时，驱动下一轮带报错反馈的重试，满 3 次立即触发刚性熔断。
+// 按 evt.ID 严格去重，防止 Outbox 重试或手动重放重复消耗尝试配额。
 func (w *Worker) HandleAttemptFailure(ctx context.Context, evt cloudevents.Event) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	runID, _ := evt.Data["run_id"].(string)
 	if runID == "" {
 		return nil
 	}
+	if evt.ID != "" {
+		w.runMu.Lock()
+		run, ok := w.store.GetEvolutionRun(runID)
+		if !ok {
+			w.runMu.Unlock()
+			return nil
+		}
+		if slices.Contains(run.ProcessedEventIDs, evt.ID) {
+			w.runMu.Unlock()
+			return nil
+		}
+		run.ProcessedEventIDs = append(run.ProcessedEventIDs, evt.ID)
+		if err := w.store.PutEvolutionRun(run); err != nil {
+			w.runMu.Unlock()
+			return err
+		}
+		w.runMu.Unlock()
+	}
 	feedback := fmt.Sprintf("event=%s details=%v", evt.Type, evt.Data)
-	return w.executeNextAttempt(ctx, runID, feedback)
+	err := w.executeNextAttempt(ctx, runID, feedback)
+	if err != nil && ctx.Err() != nil && evt.ID != "" {
+		// 上下文取消/超时未消耗重试次数，回滚 ProcessedEventIDs 以便 Outbox 后续重投同一事件恢复推进
+		w.runMu.Lock()
+		if run, ok := w.store.GetEvolutionRun(runID); ok {
+			filtered := make([]string, 0, len(run.ProcessedEventIDs))
+			for _, id := range run.ProcessedEventIDs {
+				if id != evt.ID {
+					filtered = append(filtered, id)
+				}
+			}
+			run.ProcessedEventIDs = filtered
+			_ = w.store.PutEvolutionRun(run)
+		}
+		w.runMu.Unlock()
+	}
+	return err
 }
 
 // HandleRoutePromoted 晋升成功后将演化工单收口为 promoted 并释放锁。
 func (w *Worker) HandleRoutePromoted(_ context.Context, evt cloudevents.Event) error {
 	aliasURI, _ := evt.Data["alias_uri"].(string)
+	w.runMu.Lock()
+	var unlockedKeys []string
 	for _, run := range w.store.ListEvolutionRuns() {
 		if run.AliasURI == aliasURI && (run.State == string(model.RunVerifying) || run.State == string(model.RunMutating)) {
 			run.State = string(model.RunPromoted)
 			_ = w.store.PutEvolutionRun(run)
-			w.mu.Lock()
-			delete(w.activeLocks, run.LockKey)
-			w.mu.Unlock()
+			unlockedKeys = append(unlockedKeys, run.LockKey)
 		}
+	}
+	w.runMu.Unlock()
+
+	if len(unlockedKeys) > 0 {
+		w.mu.Lock()
+		for _, k := range unlockedKeys {
+			delete(w.activeLocks, k)
+		}
+		w.mu.Unlock()
 	}
 	return nil
 }
 
 func (w *Worker) executeNextAttempt(ctx context.Context, runID, feedback string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	w.runMu.Lock()
 	run, ok := w.store.GetEvolutionRun(runID)
 	if !ok {
+		w.runMu.Unlock()
 		return nil
 	}
 	if run.State == string(model.RunQuarantined) || run.State == string(model.RunPromoted) {
+		w.runMu.Unlock()
 		return nil
 	}
 
@@ -189,6 +241,8 @@ func (w *Worker) executeNextAttempt(ctx context.Context, runID, feedback string)
 		run.State = string(model.RunQuarantined)
 		run.LastFeedback = feedback
 		_ = w.store.PutEvolutionRun(run)
+		w.runMu.Unlock()
+
 		if w.router != nil && run.AliasURI != "" {
 			_, _ = w.router.InstantRollback(ctx, run.AliasURI, "darwin exhausted max 3 attempts")
 		}
@@ -213,26 +267,47 @@ func (w *Worker) executeNextAttempt(ctx context.Context, runID, feedback string)
 
 	parentRec, ok := w.store.GetArtifact(run.ParentHash)
 	if !ok {
+		w.runMu.Unlock()
 		return fmt.Errorf("darwin: parent artifact %s not found", run.ParentHash)
 	}
 	snap, _ := w.store.GetSnapshot(run.SnapshotID)
 
-	run.AttemptCount++
+	prevState := run.State
+	nextAttempt := run.AttemptCount + 1
 	run.State = string(model.RunMutating)
 	run.LastFeedback = feedback
 	_ = w.store.PutEvolutionRun(run)
+	w.runMu.Unlock()
 
 	patchedCode, err := w.provider.GeneratePatch(ctx, RepairRequest{
 		ToolName:       run.ToolName,
 		ParentCode:     parentRec.Artifact.Payload.SourceCode,
 		Snapshot:       snap,
-		Attempt:        run.AttemptCount,
+		Attempt:        nextAttempt,
 		PreviousErrors: feedback,
 	})
 	if err != nil {
-		if errors.Is(err, context.Canceled) {
-			return err
+		// 上下文取消或超时不得消耗重试次数或误触发熔断，回滚工单状态以便后续继续。
+		if ctx.Err() != nil {
+			w.runMu.Lock()
+			if cur, exists := w.store.GetEvolutionRun(runID); exists && cur.State == string(model.RunMutating) {
+				cur.State = prevState
+				_ = w.store.PutEvolutionRun(cur)
+			}
+			w.runMu.Unlock()
+			return ctx.Err()
 		}
+		w.runMu.Lock()
+		if cur, exists := w.store.GetEvolutionRun(runID); exists {
+			if cur.State == string(model.RunQuarantined) || cur.State == string(model.RunPromoted) {
+				w.runMu.Unlock()
+				return nil
+			}
+			cur.AttemptCount = nextAttempt
+			cur.LastFeedback = fmt.Sprintf("llm_error: %v", err)
+			_ = w.store.PutEvolutionRun(cur)
+		}
+		w.runMu.Unlock()
 		// HTTP LLM 失败/解析失败同样必须推进有界重试状态机直至满 3 次刚性熔断 quarantined，绝不将工单卡死在 mutating
 		return w.executeNextAttempt(ctx, runID, fmt.Sprintf("llm_error: %v", err))
 	}
@@ -246,19 +321,31 @@ func (w *Worker) executeNextAttempt(ctx context.Context, runID, feedback string)
 	candidate.CreatedAt = time.Now().UTC()
 	candidate.Payload.SourceCode = patchedCode
 
-	run.State = string(model.RunVerifying)
-	_ = w.store.PutEvolutionRun(run)
+	w.runMu.Lock()
+	cur, exists := w.store.GetEvolutionRun(runID)
+	if !exists || cur.State == string(model.RunQuarantined) || cur.State == string(model.RunPromoted) {
+		w.runMu.Unlock()
+		return nil
+	}
+	cur.AttemptCount = nextAttempt
+	cur.State = string(model.RunVerifying)
+	_ = w.store.PutEvolutionRun(cur)
+	w.runMu.Unlock()
 
 	rec, err := w.ledger.SubmitArtifact(ctx, candidate, run.RunID)
 	if err != nil {
 		return err
 	}
 
-	// 回写本轮尝试产生的候选哈希
+	// 回写本轮尝试产生的候选哈希（在锁保护下追加，避免并发覆盖）
+	w.runMu.Lock()
 	if latestRun, exists := w.store.GetEvolutionRun(run.RunID); exists {
-		latestRun.CandidateHashes = append(latestRun.CandidateHashes, rec.Artifact.ContentHash)
-		_ = w.store.PutEvolutionRun(latestRun)
+		if !slices.Contains(latestRun.CandidateHashes, rec.Artifact.ContentHash) {
+			latestRun.CandidateHashes = append(latestRun.CandidateHashes, rec.Artifact.ContentHash)
+			_ = w.store.PutEvolutionRun(latestRun)
+		}
 	}
+	w.runMu.Unlock()
 	return nil
 }
 

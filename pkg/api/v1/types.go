@@ -129,16 +129,17 @@ type ForensicSnapshot struct {
 
 // EvolutionRun 跟踪一次达尔文有界自愈工单及其重试状态。
 type EvolutionRun struct {
-	RunID           string    `json:"run_id"`
-	LockKey         string    `json:"lock_key"`
-	ToolName        string    `json:"tool_name"`
-	AliasURI        string    `json:"alias_uri"`
-	ParentHash      string    `json:"parent_hash"`
-	SnapshotID      string    `json:"snapshot_id"`
-	State           string    `json:"state"` // open | mutating | verifying | promoted | quarantined
-	AttemptCount    int       `json:"attempt_count"`
-	CandidateHashes []string  `json:"candidate_hashes"`
-	LastFeedback    string    `json:"last_feedback,omitempty"`
-	CreatedAt       time.Time `json:"created_at"`
-	UpdatedAt       time.Time `json:"updated_at"`
+	RunID             string    `json:"run_id"`
+	LockKey           string    `json:"lock_key"`
+	ToolName          string    `json:"tool_name"`
+	AliasURI          string    `json:"alias_uri"`
+	ParentHash        string    `json:"parent_hash"`
+	SnapshotID        string    `json:"snapshot_id"`
+	State             string    `json:"state"` // open | mutating | verifying | promoted | quarantined
+	AttemptCount      int       `json:"attempt_count"`
+	CandidateHashes   []string  `json:"candidate_hashes"`
+	ProcessedEventIDs []string  `json:"processed_event_ids,omitempty"`
+	LastFeedback      string    `json:"last_feedback,omitempty"`
+	CreatedAt         time.Time `json:"created_at"`
+	UpdatedAt         time.Time `json:"updated_at"`
 }

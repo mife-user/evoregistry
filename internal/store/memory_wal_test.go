@@ -135,9 +135,6 @@ func TestMemoryWALReplayFullRecoveryAndImmutableGuard(t *testing.T) {
 	if err := st2.PutArtifact(rec, nil); err == nil {
 		t.Fatal("expected duplicate PutArtifact to be rejected after WAL replay")
 	}
-	if _, err := st2.UpdateArtifactState("sha256:v1", model.ArtifactActive, nil, nil); err == nil {
-		// ArtifactTesting -> ArtifactActive 是合法的，这里先确认非法跳级（例如不存在的回退）会拒绝
-	}
 	att2 := &v1.Attestation{
 		ID:          "att-2",
 		ContentHash: "sha256:v1",
@@ -149,6 +146,10 @@ func TestMemoryWALReplayFullRecoveryAndImmutableGuard(t *testing.T) {
 	}
 	if _, err := st2.UpdateArtifactState("sha256:v1", model.ArtifactActive, att2, nil); err != nil {
 		t.Fatalf("expected valid transition testing->active on replayed store: %v", err)
+	}
+	// 同态重复附带证明提交必须触发幂等冲突保护
+	if _, err := st2.UpdateArtifactState("sha256:v1", model.ArtifactActive, att2, nil); err == nil {
+		t.Fatal("expected duplicate active transition with attestation to return conflict error")
 	}
 	// 非法回退 active -> draft 必须拒绝
 	if _, err := st2.UpdateArtifactState("sha256:v1", model.ArtifactDraft, nil, nil); err == nil {
@@ -214,6 +215,36 @@ func TestMemoryWALReplayFullRecoveryAndImmutableGuard(t *testing.T) {
 	}
 	if ob, err := st4.RequeueDeadLetter(evtDL.ID); err != nil || ob.Status != OutboxStatusPending || ob.RetryCount != 0 {
 		t.Fatalf("expected requeue to reset status=pending retry=0, got ob=%+v err=%v", ob, err)
+	}
+	// MarkOutboxDispatched 幂等与拒绝直接标记 dead_letter
+	if err := st4.MarkOutboxDispatched(evt1.ID); err != nil {
+		t.Fatalf("expected idempotent MarkOutboxDispatched on dispatched record: %v", err)
+	}
+	if _, err := st4.RecordOutboxFailure(evtDL.ID, "fail-again", nextAt, 1); err != nil {
+		t.Fatal(err)
+	}
+	// 再次对已 dead_letter 的记录调用 RecordOutboxFailure 不得覆盖/递增 RetryCount
+	if obKeep, err := st4.RecordOutboxFailure(evtDL.ID, "extra-err", nextAt, 0); err != nil || obKeep.Status != OutboxStatusDeadLetter || obKeep.RetryCount != 1 {
+		t.Fatalf("expected dead_letter preserved on RecordOutboxFailure, got ob=%+v err=%v", obKeep, err)
+	}
+	if err := st4.MarkOutboxDispatched(evtDL.ID); err == nil {
+		t.Fatal("expected MarkOutboxDispatched to reject dead_letter without RequeueDeadLetter")
+	}
+
+	// 模拟末尾半截损坏行截断，再重放并追加写入新记录
+	fTail, err := os.OpenFile(walPath, os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = fTail.WriteString(`{"kind":"outbox","data":{"truncated":`)
+	_ = fTail.Close()
+
+	st5, err := NewMemoryWALStore(walPath)
+	if err != nil {
+		t.Fatalf("replay with truncated tail failed: %v", err)
+	}
+	if ob, ok := st5.GetOutbox(evtDL.ID); !ok || ob.Status != OutboxStatusDeadLetter {
+		t.Fatalf("expected dead_letter preserved after truncated-tail replay, got ok=%v ob=%+v", ok, ob)
 	}
 }
 

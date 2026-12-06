@@ -20,7 +20,7 @@
 
 - [x] **Phase 0 (`v0.0.1-skeleton`)**：PRD 深度评估、v4.0 四平面架构重构、Go 单二进制骨架、全量单测与端到端自愈/3 次熔断闭环验证 —— **`✅ 已完成 (100%)`**
 - [x] **Phase 1 (`v0.1.0-mvp`)**：MVP 生产硬化（跨平台 Python/Node 受限子进程执行器、HTTP/HTTPS CONNECT 透明 Egress 代理、OpenAI/Anthropic HTTP LLMProvider、隔离态 Python AST 审计、WAL/Outbox 重放与 SLO 压测） —— **`✅ 已完成 (100%)`**
-- [ ] **Phase 2 (`v0.2.0`)**：SQLite/PostgreSQL 持久化、Tier 1 Docker 容器沙盒与完整 Skill DAG 并行编排 —— **`⏳ 待启动`**
+- [-] **Phase 2 (`v0.2.0`)**：Transactional Outbox 后台补偿与死信队列（`P2-02` ✅）、Tier 1 Docker/Podman `ContainerDriver`（`P2-04` ✅）、Skill DAG 并发编排与 JSONPath 引擎（`P2-05` ✅）、MCP Streamable HTTP / SSE 长连接推送（`P2-06` ✅）；`P2-01`（SQLite/YAML）与 `P2-03`（JSON Schema v6）待联网依赖授权 —— **`🚧 进行中 (4/6, 67%)`**
 - [ ] **Phase 3 ~ 4 (`v0.3.0 ~ v1.0.0`)**：NATS 分布式云原生拆分布署、Firecracker MicroVM 与企业级 GA —— **`⏳ 待启动`**
 
 ---

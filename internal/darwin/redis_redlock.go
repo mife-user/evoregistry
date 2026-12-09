@@ -17,6 +17,7 @@ import (
 
 const (
 	defaultRedisTimeout = 2 * time.Second
+	maxRESPBulkBytes    = 1 << 20 // 1 MiB RESP2 Bulk String 上限防 OOM
 	redlockUnlockScript = `if redis.call("get", KEYS[1]) == ARGV[1] then return redis.call("del", KEYS[1]) else return 0 end`
 )
 
@@ -71,12 +72,31 @@ func (r *RedisRedlock) TryAcquire(ctx context.Context, key string, ttl time.Dura
 
 	start := time.Now()
 	quorum := len(r.nodes)/2 + 1
-	var acquiredNodes []RedisNodeConfig
 
-	for _, node := range r.nodes {
-		ok, err := r.lockNode(ctx, node, key, token, ttlMS)
-		if err == nil && ok {
-			acquiredNodes = append(acquiredNodes, node)
+	type nodeOutcome struct {
+		node RedisNodeConfig
+		ok   bool
+		err  error
+	}
+	outcomes := make([]nodeOutcome, len(r.nodes))
+	var wg sync.WaitGroup
+	for i, node := range r.nodes {
+		wg.Add(1)
+		go func(idx int, n RedisNodeConfig) {
+			defer wg.Done()
+			ok, err := r.lockNode(ctx, n, key, token, ttlMS)
+			outcomes[idx] = nodeOutcome{node: n, ok: ok, err: err}
+		}(i, node)
+	}
+	wg.Wait()
+
+	var acquiredNodes []RedisNodeConfig
+	var nodeErrs []error
+	for _, out := range outcomes {
+		if out.err != nil {
+			nodeErrs = append(nodeErrs, out.err)
+		} else if out.ok {
+			acquiredNodes = append(acquiredNodes, out.node)
 		}
 	}
 
@@ -97,6 +117,11 @@ func (r *RedisRedlock) TryAcquire(ctx context.Context, key string, ttl time.Dura
 	// 未达成多数派或有效时间不足：立即回滚释放已抢占节点
 	for _, node := range acquiredNodes {
 		_ = r.unlockNode(context.Background(), node, key, token)
+	}
+	// 若因网络/鉴权故障导致可用节点数不足以达成多数派，返回明确错误而非误判为正常锁竞争
+	healthyNodes := len(r.nodes) - len(nodeErrs)
+	if healthyNodes < quorum && len(nodeErrs) > 0 {
+		return nil, false, fmt.Errorf("redlock quorum unreachable (%d/%d nodes failed): %w", len(nodeErrs), len(r.nodes), errors.Join(nodeErrs...))
 	}
 	return nil, false, nil
 }
@@ -252,9 +277,15 @@ func readRESPValue(r *bufio.Reader) (respValue, error) {
 		if n < 0 {
 			return respValue{kind: '$', isNull: true}, nil
 		}
+		if n > maxRESPBulkBytes {
+			return respValue{}, fmt.Errorf("resp bulk string length %d exceeds limit %d", n, maxRESPBulkBytes)
+		}
 		buf := make([]byte, n+2)
 		if _, err := io.ReadFull(r, buf); err != nil {
 			return respValue{}, err
+		}
+		if buf[n] != '\r' || buf[n+1] != '\n' {
+			return respValue{}, errors.New("malformed resp bulk string terminator")
 		}
 		return respValue{kind: '$', str: string(buf[:n])}, nil
 	default:

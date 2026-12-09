@@ -7,8 +7,10 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -133,6 +135,12 @@ func (p *PostgresAdvisoryLocker) TryAcquire(ctx context.Context, key string, ttl
 	lockID := AdvisoryLockID(key)
 	var acquired bool
 	if err := conn.QueryRowContext(ctx, `SELECT pg_try_advisory_lock($1)`, lockID).Scan(&acquired); err != nil {
+		if ctx.Err() != nil {
+			uCtx, uCancel := context.WithTimeout(context.Background(), 2*time.Second)
+			var unused bool
+			_ = conn.QueryRowContext(uCtx, `SELECT pg_advisory_unlock($1)`, lockID).Scan(&unused)
+			uCancel()
+		}
 		_ = conn.Close()
 		return nil, false, fmt.Errorf("pg_try_advisory_lock: %w", err)
 	}
@@ -147,9 +155,10 @@ func (p *PostgresAdvisoryLocker) TryAcquire(ctx context.Context, key string, ttl
 		conn:      conn,
 		expiresAt: time.Now().UTC().Add(ttl),
 	}
-	lease.timer = time.AfterFunc(ttl, func() {
+	t := time.AfterFunc(ttl, func() {
 		_ = lease.Release(context.Background())
 	})
+	lease.timer.Store(t)
 	return lease, true, nil
 }
 
@@ -158,7 +167,7 @@ type pgAdvisoryLease struct {
 	lockID    int64
 	conn      *sql.Conn
 	expiresAt time.Time
-	timer     *time.Timer
+	timer     atomic.Pointer[time.Timer]
 	once      sync.Once
 }
 
@@ -168,19 +177,30 @@ func (l *pgAdvisoryLease) ExpiresAt() time.Time { return l.expiresAt }
 func (l *pgAdvisoryLease) Release(ctx context.Context) error {
 	var releaseErr error
 	l.once.Do(func() {
-		if l.timer != nil {
-			l.timer.Stop()
+		if t := l.timer.Load(); t != nil {
+			t.Stop()
 		}
 		if ctx == nil {
 			ctx = context.Background()
 		}
-		unlockCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		unlockCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 		defer cancel()
 		var unlocked bool
 		err := l.conn.QueryRowContext(unlockCtx, `SELECT pg_advisory_unlock($1)`, l.lockID).Scan(&unlocked)
+		if err != nil || !unlocked {
+			// 解锁失败或锁状态未知：强制关闭底层物理连接，防止带锁连接归还至连接池
+			_ = l.conn.Raw(func(driverConn any) error {
+				if c, ok := driverConn.(io.Closer); ok {
+					return c.Close()
+				}
+				return nil
+			})
+		}
 		closeErr := l.conn.Close()
 		if err != nil {
 			releaseErr = err
+		} else if !unlocked {
+			releaseErr = fmt.Errorf("pg_advisory_unlock(%d) returned false", l.lockID)
 		} else if closeErr != nil {
 			releaseErr = closeErr
 		}

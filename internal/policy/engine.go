@@ -13,6 +13,7 @@ import (
 const (
 	maxPolicyLogs       = 500
 	maxSeenEventEntries = 10000
+	maxRateLimitKeys    = 4096
 )
 
 // Rule 定义企业级 BYO 插件替换路由规则。
@@ -129,6 +130,7 @@ func (e *Engine) HandleEvent(_ context.Context, evt cloudevents.Event) error {
 
 		// 1. 告警静默去重窗口检查
 		if r.DedupeWindowSec > 0 {
+			e.pruneAlertMapsLocked(now)
 			if until, ok := e.dedupeUntil[alertKey]; ok && until.After(now) {
 				e.deduplicatedTotal++
 				e.appendLogLocked(DispatchLog{
@@ -147,6 +149,7 @@ func (e *Engine) HandleEvent(_ context.Context, evt cloudevents.Event) error {
 
 		// 2. 每分钟滑动窗口限流检查
 		if r.RateLimitPerMinute > 0 {
+			e.pruneAlertMapsLocked(now)
 			winStart := now.Add(-1 * time.Minute)
 			hist := e.rateWindows[alertKey]
 			kept := hist[:0]
@@ -187,6 +190,48 @@ func (e *Engine) HandleEvent(_ context.Context, evt cloudevents.Event) error {
 		})
 	}
 	return nil
+}
+
+func (e *Engine) pruneAlertMapsLocked(now time.Time) {
+	if len(e.dedupeUntil) >= maxRateLimitKeys {
+		for k, until := range e.dedupeUntil {
+			if !until.After(now) {
+				delete(e.dedupeUntil, k)
+			}
+		}
+		if len(e.dedupeUntil) >= maxRateLimitKeys {
+			for k := range e.dedupeUntil {
+				delete(e.dedupeUntil, k)
+				if len(e.dedupeUntil) < maxRateLimitKeys/2 {
+					break
+				}
+			}
+		}
+	}
+	if len(e.rateWindows) >= maxRateLimitKeys {
+		winStart := now.Add(-1 * time.Minute)
+		for k, hist := range e.rateWindows {
+			kept := hist[:0]
+			for _, ts := range hist {
+				if ts.After(winStart) {
+					kept = append(kept, ts)
+				}
+			}
+			if len(kept) == 0 {
+				delete(e.rateWindows, k)
+			} else {
+				e.rateWindows[k] = kept
+			}
+		}
+		if len(e.rateWindows) >= maxRateLimitKeys {
+			for k := range e.rateWindows {
+				delete(e.rateWindows, k)
+				if len(e.rateWindows) < maxRateLimitKeys/2 {
+					break
+				}
+			}
+		}
+	}
 }
 
 func (e *Engine) appendLogLocked(l DispatchLog) {

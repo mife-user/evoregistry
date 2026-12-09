@@ -254,12 +254,12 @@ func TestRedisRedlockQuorumAndRollback(t *testing.T) {
 		t.Fatalf("lease Release failed: %v", err)
 	}
 
-	// 2. 2 个节点宕机 -> 未达多数派 -> 返回 false 且自动回滚释放第 1 个节点
+	// 2. 2 个节点宕机 -> 未达多数派 -> 返回明确错误且自动回滚释放第 1 个节点
 	n2.down.Store(true)
 	n3.down.Store(true)
 	_, ok3, err := rl.TryAcquire(context.Background(), "lock-b", 500*time.Millisecond)
-	if err != nil || ok3 {
-		t.Fatalf("expected quorum failure when 2/3 nodes down, ok=%v err=%v", ok3, err)
+	if err == nil || ok3 {
+		t.Fatalf("expected quorum unreachable error when 2/3 nodes down, ok=%v err=%v", ok3, err)
 	}
 	n1.mu.Lock()
 	_, stillLockedOnN1 := n1.kv["lock-b"]
@@ -429,7 +429,17 @@ func TestPostgresAdvisoryLocker(t *testing.T) {
 	if err != nil || !ok3 {
 		t.Fatalf("expected acquire succeeded after release, ok=%v err=%v", ok3, err)
 	}
-	_ = lease2.Release(context.Background())
+	// 已取消的 ctx 传给 Release 也必须使用 WithoutCancel 解锁，不得泄漏会话锁
+	canceledCtx, cancelFn := context.WithCancel(context.Background())
+	cancelFn()
+	if err := lease2.Release(canceledCtx); err != nil {
+		t.Fatalf("Release with canceled ctx failed: %v", err)
+	}
+	lease3, ok4, err := locker.TryAcquire(context.Background(), "tool:fin|v1|err", 2*time.Second)
+	if err != nil || !ok4 {
+		t.Fatalf("expected acquire succeeded after canceled-ctx release, ok=%v err=%v", ok4, err)
+	}
+	_ = lease3.Release(context.Background())
 }
 
 func TestBudgetGuardAndWorkerEnforcement(t *testing.T) {
@@ -489,5 +499,23 @@ func TestBudgetGuardAndWorkerEnforcement(t *testing.T) {
 	runs := st.ListEvolutionRuns()
 	if len(runs) != 1 || runs[0].State != string(model.RunQuarantined) {
 		t.Fatalf("expected evolution run quarantined on budget exceeded, got %+v", runs)
+	}
+
+	// 验证 Reserve/Settle 防止并发 TOCTOU 超额
+	bg2 := NewBudgetGuard(BudgetConfig{
+		MaxTokensPerHour: 100,
+		Now:              func() time.Time { return now },
+	})
+	res1, err := bg2.Reserve("tool:c", 80)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := bg2.Reserve("tool:c", 50); !errors.Is(err, ErrBudgetExceeded) {
+		t.Fatalf("expected second concurrent Reserve blocked after first reserved 80/100, got %v", err)
+	}
+	// 失败回滚：Settle(0) 释放预占后可再次 Reserve
+	bg2.Settle(&res1, TokenUsage{})
+	if _, err := bg2.Reserve("tool:c", 50); err != nil {
+		t.Fatalf("expected Reserve allowed after zero settle rollback, got %v", err)
 	}
 }

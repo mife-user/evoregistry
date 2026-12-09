@@ -207,6 +207,12 @@ func LoadConfigFile(path string) (Config, error) {
 			if v, ok := asFloat(bdg["max_cost_usd_per_day"]); ok && v > 0 {
 				cfg.DarwinBudget.MaxCostUSDPerDay = v
 			}
+			if v, ok := asFloat(bdg["cost_per_1k_prompt_usd"]); ok && v > 0 {
+				cfg.DarwinBudget.CostPer1KPromptUSD = v
+			}
+			if v, ok := asFloat(bdg["cost_per_1k_completion_usd"]); ok && v > 0 {
+				cfg.DarwinBudget.CostPer1KCompletionUSD = v
+			}
 		}
 	}
 	return cfg, nil

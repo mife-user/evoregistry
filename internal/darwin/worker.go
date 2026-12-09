@@ -176,8 +176,8 @@ func (w *Worker) HandleSLABreached(ctx context.Context, evt cloudevents.Event) e
 		return nil // 分布式互斥锁生效，抑制并发造物风暴
 	}
 	w.mu.Lock()
-	w.leases[lockKey] = lease
 	runID := newRunID()
+	w.leases[runID] = lease
 	w.mu.Unlock()
 
 	run := v1.EvolutionRun{
@@ -192,20 +192,20 @@ func (w *Worker) HandleSLABreached(ctx context.Context, evt cloudevents.Event) e
 		CreatedAt:    time.Now().UTC(),
 	}
 	if err := w.store.PutEvolutionRun(run); err != nil {
-		w.releaseLockKey(ctx, lockKey)
+		w.releaseRunLease(ctx, runID)
 		return err
 	}
 	return w.executeNextAttempt(ctx, runID, "")
 }
 
-func (w *Worker) releaseLockKey(ctx context.Context, lockKey string) {
-	if lockKey == "" {
+func (w *Worker) releaseRunLease(ctx context.Context, runID string) {
+	if runID == "" {
 		return
 	}
 	w.mu.Lock()
-	lease, ok := w.leases[lockKey]
+	lease, ok := w.leases[runID]
 	if ok {
-		delete(w.leases, lockKey)
+		delete(w.leases, runID)
 	}
 	w.mu.Unlock()
 	if ok && lease != nil {
@@ -265,20 +265,18 @@ func (w *Worker) HandleAttemptFailure(ctx context.Context, evt cloudevents.Event
 func (w *Worker) HandleRoutePromoted(_ context.Context, evt cloudevents.Event) error {
 	aliasURI, _ := evt.Data["alias_uri"].(string)
 	w.runMu.Lock()
-	var unlockedKeys []string
+	var unlockedRunIDs []string
 	for _, run := range w.store.ListEvolutionRuns() {
 		if run.AliasURI == aliasURI && (run.State == string(model.RunVerifying) || run.State == string(model.RunMutating)) {
 			run.State = string(model.RunPromoted)
 			_ = w.store.PutEvolutionRun(run)
-			unlockedKeys = append(unlockedKeys, run.LockKey)
+			unlockedRunIDs = append(unlockedRunIDs, run.RunID)
 		}
 	}
 	w.runMu.Unlock()
 
-	if len(unlockedKeys) > 0 {
-		for _, k := range unlockedKeys {
-			w.releaseLockKey(context.Background(), k)
-		}
+	for _, id := range unlockedRunIDs {
+		w.releaseRunLease(context.Background(), id)
 	}
 	return nil
 }
@@ -299,13 +297,18 @@ func (w *Worker) executeNextAttempt(ctx context.Context, runID, feedback string)
 		return nil
 	}
 
+	w.mu.Lock()
+	maxAttempts := w.maxAttempts
+	budget := w.budget
+	w.mu.Unlock()
+
 	// 熔断红线 1：连续 3 次自动修复失败 -> 立即刚性熔断为 quarantined 并通知人工接管
-	if run.AttemptCount >= w.maxAttempts {
+	if run.AttemptCount >= maxAttempts {
 		run.State = string(model.RunQuarantined)
 		run.LastFeedback = feedback
 		_ = w.store.PutEvolutionRun(run)
 		w.runMu.Unlock()
-		w.releaseLockKey(ctx, run.LockKey)
+		w.releaseRunLease(ctx, runID)
 
 		if w.router != nil && run.AliasURI != "" {
 			_, _ = w.router.InstantRollback(ctx, run.AliasURI, "darwin exhausted max 3 attempts")
@@ -332,6 +335,7 @@ func (w *Worker) executeNextAttempt(ctx context.Context, runID, feedback string)
 	parentRec, ok := w.store.GetArtifact(run.ParentHash)
 	if !ok {
 		w.runMu.Unlock()
+		w.releaseRunLease(ctx, runID)
 		return fmt.Errorf("darwin: parent artifact %s not found", run.ParentHash)
 	}
 	snap, _ := w.store.GetSnapshot(run.SnapshotID)
@@ -343,11 +347,21 @@ func (w *Worker) executeNextAttempt(ctx context.Context, runID, feedback string)
 	_ = w.store.PutEvolutionRun(run)
 	w.runMu.Unlock()
 
-	w.mu.Lock()
-	budget := w.budget
-	w.mu.Unlock()
+	repairReq := RepairRequest{
+		ToolName:       run.ToolName,
+		ParentCode:     parentRec.Artifact.Payload.SourceCode,
+		Snapshot:       snap,
+		Attempt:        nextAttempt,
+		PreviousErrors: feedback,
+	}
+	sysPrompt, userPrompt := BuildForensicPrompt(repairReq)
+	estPromptTokens := estimateTokenUsage(sysPrompt+userPrompt, "").PromptTokens
+
+	var res BudgetReservation
 	if budget != nil {
-		if bErr := budget.CheckAllowed(run.ToolName); bErr != nil {
+		var bErr error
+		res, bErr = budget.Reserve(run.ToolName, estPromptTokens)
+		if bErr != nil {
 			w.runMu.Lock()
 			if cur, exists := w.store.GetEvolutionRun(runID); exists {
 				cur.State = string(model.RunQuarantined)
@@ -355,7 +369,7 @@ func (w *Worker) executeNextAttempt(ctx context.Context, runID, feedback string)
 				_ = w.store.PutEvolutionRun(cur)
 			}
 			w.runMu.Unlock()
-			w.releaseLockKey(ctx, run.LockKey)
+			w.releaseRunLease(ctx, runID)
 			if w.router != nil && run.AliasURI != "" {
 				_, _ = w.router.InstantRollback(ctx, run.AliasURI, bErr.Error())
 			}
@@ -379,13 +393,6 @@ func (w *Worker) executeNextAttempt(ctx context.Context, runID, feedback string)
 		}
 	}
 
-	repairReq := RepairRequest{
-		ToolName:       run.ToolName,
-		ParentCode:     parentRec.Artifact.Payload.SourceCode,
-		Snapshot:       snap,
-		Attempt:        nextAttempt,
-		PreviousErrors: feedback,
-	}
 	var patchedCode string
 	var err error
 	var usage TokenUsage
@@ -394,11 +401,11 @@ func (w *Worker) executeNextAttempt(ctx context.Context, runID, feedback string)
 	} else {
 		patchedCode, err = w.provider.GeneratePatch(ctx, repairReq)
 		if err == nil {
-			usage = estimateTokenUsage(parentRec.Artifact.Payload.SourceCode+feedback, patchedCode)
+			usage = estimateTokenUsage(sysPrompt+userPrompt, patchedCode)
 		}
 	}
-	if budget != nil && usage.TotalTokens > 0 {
-		budget.RecordUsage(run.ToolName, usage)
+	if budget != nil {
+		budget.Settle(&res, usage)
 	}
 	if err != nil {
 		// 上下文取消或超时不得消耗重试次数或误触发熔断，回滚工单状态以便后续继续。
@@ -448,6 +455,7 @@ func (w *Worker) executeNextAttempt(ctx context.Context, runID, feedback string)
 
 	rec, err := w.ledger.SubmitArtifact(ctx, candidate, run.RunID)
 	if err != nil {
+		w.releaseRunLease(ctx, runID)
 		return err
 	}
 

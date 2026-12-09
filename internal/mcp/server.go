@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"reflect"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -18,10 +19,14 @@ import (
 	"github.com/evoregistry/evoregistry/internal/runtime"
 	"github.com/evoregistry/evoregistry/internal/schema"
 	"github.com/evoregistry/evoregistry/internal/store"
-	"github.com/evoregistry/evoregistry/internal/telemetry"
 	v1 "github.com/evoregistry/evoregistry/pkg/api/v1"
 	"github.com/evoregistry/evoregistry/pkg/cloudevents"
 )
+
+// TelemetryRecorder 抽象执行遥测上报器（兼容本地 Collector 与远程 Telemetry 服务）。
+type TelemetryRecorder interface {
+	RecordExecution(ctx context.Context, aliasURI, toolName, contentHash string, isCandidate bool, input map[string]any, res runtime.ExecutionResult)
+}
 
 var (
 	errInvalidToolParams = errors.New("invalid tool arguments")
@@ -66,7 +71,7 @@ type Server struct {
 	store       store.Store
 	router      *alias.Router
 	executor    runtime.ToolExecutor
-	telemetry   *telemetry.Collector
+	telemetry   TelemetryRecorder
 	schemaCache *schema.Cache
 
 	mu                sync.RWMutex
@@ -84,7 +89,13 @@ type Server struct {
 	mirrorSem  chan struct{}
 }
 
-func NewServer(st store.Store, rt *alias.Router, exec runtime.ToolExecutor, tel *telemetry.Collector) *Server {
+func NewServer(st store.Store, rt *alias.Router, exec runtime.ToolExecutor, tel TelemetryRecorder) *Server {
+	if tel != nil {
+		rv := reflect.ValueOf(tel)
+		if rv.Kind() == reflect.Ptr && rv.IsNil() {
+			tel = nil
+		}
+	}
 	baseCtx, baseCancel := context.WithCancel(context.Background())
 	return &Server{
 		store:             st,

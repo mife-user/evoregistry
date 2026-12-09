@@ -1,41 +1,146 @@
-version: "3.9"
-
 # EvoRegistry v4.0 四平面六服务容器化部署清单（单一镜像，按子命令拆分独立扩缩容）
 services:
   core:
+    build:
+      context: ..
+      dockerfile: Dockerfile
     image: evoregistry:v4.0
-    command: ["evoregistry", "core", "--addr", ":8080"]
+    command:
+      - "core"
+      - "--addr"
+      - ":8080"
+      - "--storage"
+      - "${EVOREGISTRY_STORAGE_DRIVER:-embedded}"
+      - "--dsn"
+      - "${EVOREGISTRY_PG_DSN:-}"
+      - "--data-dir"
+      - "/data/embedded"
+      - "--runtime-url"
+      - "http://runtime-pool:8080"
+      - "--telemetry-url"
+      - "http://telemetry:8080"
     ports:
       - "8080:8080" # Control API & MCP Gateway
     environment:
-      - EVOREGISTRY_MODE=production
+      - EVOREGISTRY_INTERNAL_TOKEN=${EVOREGISTRY_INTERNAL_TOKEN:-dev-internal-token}
+      - EVOREGISTRY_WEBHOOK_SECRET=${EVOREGISTRY_WEBHOOK_SECRET:-dev-webhook-secret}
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/v1/health"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
     restart: unless-stopped
 
   runtime-pool:
+    build:
+      context: ..
+      dockerfile: Dockerfile
     image: evoregistry:v4.0
-    command: ["evoregistry", "runtime", "--target-core", "http://core:8080"]
+    command:
+      - "runtime"
+      - "--addr"
+      - ":8080"
+      - "--executor"
+      - "${EVOREGISTRY_EXECUTOR:-subprocess}"
+      - "--egress-addr"
+      - "0.0.0.0:18081"
     environment:
-      - EVOREGISTRY_EGRESS_PROXY=http://runtime-pool:18081
+      - EVOREGISTRY_INTERNAL_TOKEN=${EVOREGISTRY_INTERNAL_TOKEN:-dev-internal-token}
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/v1/health"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
     restart: unless-stopped
 
   gateway:
+    build:
+      context: ..
+      dockerfile: Dockerfile
     image: evoregistry:v4.0
-    command: ["evoregistry", "gateway", "--target-core", "http://core:8080"]
+    depends_on:
+      core:
+        condition: service_healthy
+    command:
+      - "gateway"
+      - "--addr"
+      - ":8080"
+      - "--target-core"
+      - "http://core:8080"
+      - "--advertise-url"
+      - "http://gateway:8080/v1/events/ingest"
+    environment:
+      - EVOREGISTRY_INTERNAL_TOKEN=${EVOREGISTRY_INTERNAL_TOKEN:-dev-internal-token}
+      - EVOREGISTRY_WEBHOOK_SECRET=${EVOREGISTRY_WEBHOOK_SECRET:-dev-webhook-secret}
     restart: unless-stopped
 
   sandbox-runner:
+    build:
+      context: ..
+      dockerfile: Dockerfile
     image: evoregistry:v4.0
-    command: ["evoregistry", "sandbox", "--driver", "container", "--target-core", "http://core:8080"]
+    depends_on:
+      core:
+        condition: service_healthy
+    command:
+      - "sandbox"
+      - "--addr"
+      - ":8080"
+      - "--driver"
+      - "${EVOREGISTRY_SANDBOX_DRIVER:-subprocess}"
+      - "--target-core"
+      - "http://core:8080"
+      - "--advertise-url"
+      - "http://sandbox-runner:8080/v1/events/ingest"
+    environment:
+      - EVOREGISTRY_INTERNAL_TOKEN=${EVOREGISTRY_INTERNAL_TOKEN:-dev-internal-token}
+      - EVOREGISTRY_WEBHOOK_SECRET=${EVOREGISTRY_WEBHOOK_SECRET:-dev-webhook-secret}
     restart: unless-stopped
 
   telemetry:
+    build:
+      context: ..
+      dockerfile: Dockerfile
     image: evoregistry:v4.0
-    command: ["evoregistry", "telemetry", "--target-core", "http://core:8080", "--redact-pii=true"]
+    depends_on:
+      core:
+        condition: service_healthy
+    command:
+      - "telemetry"
+      - "--addr"
+      - ":8080"
+      - "--target-core"
+      - "http://core:8080"
+      - "--advertise-url"
+      - "http://telemetry:8080/v1/events/ingest"
+      - "--redact-pii=true"
+    environment:
+      - EVOREGISTRY_INTERNAL_TOKEN=${EVOREGISTRY_INTERNAL_TOKEN:-dev-internal-token}
+      - EVOREGISTRY_WEBHOOK_SECRET=${EVOREGISTRY_WEBHOOK_SECRET:-dev-webhook-secret}
     restart: unless-stopped
 
   darwin-worker:
+    build:
+      context: ..
+      dockerfile: Dockerfile
     image: evoregistry:v4.0
-    command: ["evoregistry", "worker", "--max-attempts", "3", "--target-core", "http://core:8080"]
+    depends_on:
+      core:
+        condition: service_healthy
+    command:
+      - "worker"
+      - "--addr"
+      - ":8080"
+      - "--max-attempts"
+      - "3"
+      - "--target-core"
+      - "http://core:8080"
+      - "--advertise-url"
+      - "http://darwin-worker:8080/v1/events/ingest"
+      - "--llm-provider"
+      - "${EVOREGISTRY_LLM_PROVIDER:-deterministic_local}"
     environment:
+      - EVOREGISTRY_INTERNAL_TOKEN=${EVOREGISTRY_INTERNAL_TOKEN:-dev-internal-token}
+      - EVOREGISTRY_WEBHOOK_SECRET=${EVOREGISTRY_WEBHOOK_SECRET:-dev-webhook-secret}
       - EVOREGISTRY_LLM_API_KEY=${EVOREGISTRY_LLM_API_KEY:-}
     restart: unless-stopped

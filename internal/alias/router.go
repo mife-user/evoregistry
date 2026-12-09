@@ -186,8 +186,11 @@ func (r *Router) StartCandidateRollout(ctx context.Context, aliasURI, candidateH
 	}
 	r.mu.Lock()
 
-	m := *r.snapshot.Load()
-	rt, ok := m[aliasURI]
+	rt, ok := r.store.GetRoute(aliasURI)
+	if !ok {
+		m := *r.snapshot.Load()
+		rt, ok = m[aliasURI]
+	}
 	if !ok {
 		r.mu.Unlock()
 		return v1.AliasRoute{}, fmt.Errorf("alias %q not found", aliasURI)
@@ -226,8 +229,8 @@ func (r *Router) StartCandidateRollout(ctx context.Context, aliasURI, candidateH
 		return v1.AliasRoute{}, err
 	}
 
-	// 若主目标指针切换至 fallback 或进入 probation（从 quarantined_open 等状态恢复），通知 MCP 客户端刷新工具列表
-	if r.bus != nil && (rt.PrimaryHash != oldPrimary || (rt.Mode == string(model.RouteModeProbation) && oldMode == string(model.RouteModeQuarantinedOpen))) {
+	// 通知多副本路由与订阅端同步（无论是否切换主指针，均需广播最新候选路由状态）
+	if r.bus != nil {
 		_ = r.bus.Publish(ctx, cloudevents.NewEvent(
 			cloudevents.EventRouteBound,
 			"evoregistry://core/router",
@@ -237,6 +240,7 @@ func (r *Router) StartCandidateRollout(ctx context.Context, aliasURI, candidateH
 				"tool_name":    rt.ToolName,
 				"primary_hash": rt.PrimaryHash,
 				"mode":         rt.Mode,
+				"notify_mcp":   rt.PrimaryHash != oldPrimary || (rt.Mode == string(model.RouteModeProbation) && oldMode == string(model.RouteModeQuarantinedOpen)),
 			},
 		))
 	}
@@ -246,8 +250,11 @@ func (r *Router) StartCandidateRollout(ctx context.Context, aliasURI, candidateH
 // PromoteCandidate 将观察达标的候选哈希原子晋升为 100% PrimaryHash，旧版本记录为 FallbackHash。
 func (r *Router) PromoteCandidate(ctx context.Context, aliasURI string) (v1.AliasRoute, error) {
 	r.mu.Lock()
-	m := *r.snapshot.Load()
-	rt, ok := m[aliasURI]
+	rt, ok := r.store.GetRoute(aliasURI)
+	if !ok {
+		m := *r.snapshot.Load()
+		rt, ok = m[aliasURI]
+	}
 	if !ok {
 		r.mu.Unlock()
 		return v1.AliasRoute{}, fmt.Errorf("alias %q not found", aliasURI)
@@ -287,8 +294,11 @@ func (r *Router) PromoteCandidate(ctx context.Context, aliasURI string) (v1.Alia
 // InstantRollback 毫秒级熔断回滚：若有候选版正在灰度则清零回切主版；若处于无回退版秒崩则熔断打开转人工。
 func (r *Router) InstantRollback(ctx context.Context, aliasURI, reason string) (v1.AliasRoute, error) {
 	r.mu.Lock()
-	m := *r.snapshot.Load()
-	rt, ok := m[aliasURI]
+	rt, ok := r.store.GetRoute(aliasURI)
+	if !ok {
+		m := *r.snapshot.Load()
+		rt, ok = m[aliasURI]
+	}
 	if !ok {
 		r.mu.Unlock()
 		return v1.AliasRoute{}, fmt.Errorf("alias %q not found", aliasURI)

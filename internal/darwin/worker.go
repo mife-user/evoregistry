@@ -88,7 +88,9 @@ type Worker struct {
 	ledger      *ledger.Service
 	router      *alias.Router
 	bus         events.EventBus
-	activeLocks map[string]time.Time
+	locker      Locker
+	leases      map[string]LockLease
+	budget      *BudgetGuard
 	cooldown    time.Duration
 	maxAttempts int
 }
@@ -100,10 +102,39 @@ func NewWorker(provider LLMProvider, st store.Store, led *ledger.Service, rt *al
 		ledger:      led,
 		router:      rt,
 		bus:         bus,
-		activeLocks: make(map[string]time.Time),
+		locker:      NewMemoryLocker(),
+		leases:      make(map[string]LockLease),
 		cooldown:    5 * time.Second,
 		maxAttempts: model.MaxEvolutionAttempts,
 	}
+}
+
+// SetLocker 注入分布式演化互斥锁实现（如 PostgresAdvisoryLocker / RedisRedlock）。
+func (w *Worker) SetLocker(l Locker) {
+	if l == nil {
+		return
+	}
+	w.mu.Lock()
+	w.locker = l
+	w.mu.Unlock()
+}
+
+// SetBudgetGuard 注入全局/单工具 Token 与成本预算守卫。
+func (w *Worker) SetBudgetGuard(g *BudgetGuard) {
+	w.mu.Lock()
+	w.budget = g
+	w.mu.Unlock()
+}
+
+// BudgetSnapshot 返回当前 Token 预算消耗画像。
+func (w *Worker) BudgetSnapshot() BudgetSnapshot {
+	w.mu.Lock()
+	g := w.budget
+	w.mu.Unlock()
+	if g == nil {
+		return BudgetSnapshot{}
+	}
+	return g.Snapshot()
 }
 
 // SetMaxAttempts 配置有界自愈最大尝试次数（<=0 时保持默认）。
@@ -133,11 +164,19 @@ func (w *Worker) HandleSLABreached(ctx context.Context, evt cloudevents.Event) e
 
 	lockKey := fmt.Sprintf("%s|%s|%s", toolName, parentHash, errSig)
 	w.mu.Lock()
-	if until, locked := w.activeLocks[lockKey]; locked && time.Now().UTC().Before(until) {
-		w.mu.Unlock()
-		return nil // 互斥锁生效，抑制并发造物风暴
+	locker := w.locker
+	cooldown := w.cooldown
+	w.mu.Unlock()
+
+	lease, acquired, err := locker.TryAcquire(ctx, lockKey, cooldown)
+	if err != nil {
+		return err
 	}
-	w.activeLocks[lockKey] = time.Now().UTC().Add(w.cooldown)
+	if !acquired {
+		return nil // 分布式互斥锁生效，抑制并发造物风暴
+	}
+	w.mu.Lock()
+	w.leases[lockKey] = lease
 	runID := newRunID()
 	w.mu.Unlock()
 
@@ -153,9 +192,25 @@ func (w *Worker) HandleSLABreached(ctx context.Context, evt cloudevents.Event) e
 		CreatedAt:    time.Now().UTC(),
 	}
 	if err := w.store.PutEvolutionRun(run); err != nil {
+		w.releaseLockKey(ctx, lockKey)
 		return err
 	}
 	return w.executeNextAttempt(ctx, runID, "")
+}
+
+func (w *Worker) releaseLockKey(ctx context.Context, lockKey string) {
+	if lockKey == "" {
+		return
+	}
+	w.mu.Lock()
+	lease, ok := w.leases[lockKey]
+	if ok {
+		delete(w.leases, lockKey)
+	}
+	w.mu.Unlock()
+	if ok && lease != nil {
+		_ = lease.Release(ctx)
+	}
 }
 
 // HandleAttemptFailure 当审计网关驳回或沙盒回放失败时，驱动下一轮带报错反馈的重试，满 3 次立即触发刚性熔断。
@@ -221,11 +276,9 @@ func (w *Worker) HandleRoutePromoted(_ context.Context, evt cloudevents.Event) e
 	w.runMu.Unlock()
 
 	if len(unlockedKeys) > 0 {
-		w.mu.Lock()
 		for _, k := range unlockedKeys {
-			delete(w.activeLocks, k)
+			w.releaseLockKey(context.Background(), k)
 		}
-		w.mu.Unlock()
 	}
 	return nil
 }
@@ -252,6 +305,7 @@ func (w *Worker) executeNextAttempt(ctx context.Context, runID, feedback string)
 		run.LastFeedback = feedback
 		_ = w.store.PutEvolutionRun(run)
 		w.runMu.Unlock()
+		w.releaseLockKey(ctx, run.LockKey)
 
 		if w.router != nil && run.AliasURI != "" {
 			_, _ = w.router.InstantRollback(ctx, run.AliasURI, "darwin exhausted max 3 attempts")
@@ -289,13 +343,63 @@ func (w *Worker) executeNextAttempt(ctx context.Context, runID, feedback string)
 	_ = w.store.PutEvolutionRun(run)
 	w.runMu.Unlock()
 
-	patchedCode, err := w.provider.GeneratePatch(ctx, RepairRequest{
+	w.mu.Lock()
+	budget := w.budget
+	w.mu.Unlock()
+	if budget != nil {
+		if bErr := budget.CheckAllowed(run.ToolName); bErr != nil {
+			w.runMu.Lock()
+			if cur, exists := w.store.GetEvolutionRun(runID); exists {
+				cur.State = string(model.RunQuarantined)
+				cur.LastFeedback = bErr.Error()
+				_ = w.store.PutEvolutionRun(cur)
+			}
+			w.runMu.Unlock()
+			w.releaseLockKey(ctx, run.LockKey)
+			if w.router != nil && run.AliasURI != "" {
+				_, _ = w.router.InstantRollback(ctx, run.AliasURI, bErr.Error())
+			}
+			if w.bus != nil {
+				_ = w.bus.Publish(ctx, cloudevents.NewEvent(
+					cloudevents.EventEvolutionQuarantined,
+					"evoregistry://autonomy/darwin",
+					run.ToolName,
+					map[string]any{
+						"run_id":        run.RunID,
+						"tool_name":     run.ToolName,
+						"alias_uri":     run.AliasURI,
+						"parent_hash":   run.ParentHash,
+						"attempt_count": run.AttemptCount,
+						"last_error":    bErr.Error(),
+						"snapshot_id":   run.SnapshotID,
+					},
+				))
+			}
+			return bErr
+		}
+	}
+
+	repairReq := RepairRequest{
 		ToolName:       run.ToolName,
 		ParentCode:     parentRec.Artifact.Payload.SourceCode,
 		Snapshot:       snap,
 		Attempt:        nextAttempt,
 		PreviousErrors: feedback,
-	})
+	}
+	var patchedCode string
+	var err error
+	var usage TokenUsage
+	if up, ok := w.provider.(UsageReportingProvider); ok {
+		patchedCode, usage, err = up.GeneratePatchWithUsage(ctx, repairReq)
+	} else {
+		patchedCode, err = w.provider.GeneratePatch(ctx, repairReq)
+		if err == nil {
+			usage = estimateTokenUsage(parentRec.Artifact.Payload.SourceCode+feedback, patchedCode)
+		}
+	}
+	if budget != nil && usage.TotalTokens > 0 {
+		budget.RecordUsage(run.ToolName, usage)
+	}
 	if err != nil {
 		// 上下文取消或超时不得消耗重试次数或误触发熔断，回滚工单状态以便后续继续。
 		if ctx.Err() != nil {

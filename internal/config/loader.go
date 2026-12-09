@@ -172,6 +172,42 @@ func LoadConfigFile(path string) (Config, error) {
 		if baseURL, ok := asString(dw["base_url"]); ok {
 			cfg.LLMBaseURL = baseURL
 		}
+		if ld, ok := asString(dw["lock_driver"]); ok && ld != "" {
+			cfg.DarwinLockDriver = ld
+		}
+		if rpw, ok := asString(dw["redis_password"]); ok {
+			cfg.DarwinRedisPassword = rpw
+		}
+		if ra, exists := dw["redis_addrs"]; exists {
+			switch tv := ra.(type) {
+			case []any:
+				for _, item := range tv {
+					if s, ok := asString(item); ok && strings.TrimSpace(s) != "" {
+						cfg.DarwinRedisAddrs = append(cfg.DarwinRedisAddrs, strings.TrimSpace(s))
+					}
+				}
+			case string:
+				for _, part := range strings.Split(tv, ",") {
+					if p := strings.TrimSpace(part); p != "" {
+						cfg.DarwinRedisAddrs = append(cfg.DarwinRedisAddrs, p)
+					}
+				}
+			}
+		}
+		if bdg, ok := asMap(dw["budget"]); ok {
+			if v, ok := asInt(bdg["max_tokens_per_hour"]); ok && v > 0 {
+				cfg.DarwinBudget.MaxTokensPerHour = int64(v)
+			}
+			if v, ok := asInt(bdg["max_tokens_per_day"]); ok && v > 0 {
+				cfg.DarwinBudget.MaxTokensPerDay = int64(v)
+			}
+			if v, ok := asInt(bdg["max_tokens_per_tool_per_hour"]); ok && v > 0 {
+				cfg.DarwinBudget.MaxTokensPerToolPerHour = int64(v)
+			}
+			if v, ok := asFloat(bdg["max_cost_usd_per_day"]); ok && v > 0 {
+				cfg.DarwinBudget.MaxCostUSDPerDay = v
+			}
+		}
 	}
 	return cfg, nil
 }
@@ -217,6 +253,8 @@ func LoadPolicyFile(path string) ([]policy.Rule, error) {
 			plug, _ := asString(m["plugin"])
 			u, _ := asString(m["url"])
 			tms, _ := asInt(m["timeout_ms"])
+			rlm, _ := asInt(m["rate_limit_per_minute"])
+			dws, _ := asInt(m["dedupe_window_sec"])
 			var hdrs map[string]string
 			if hm, ok := asMap(m["headers"]); ok {
 				hdrs = make(map[string]string, len(hm))
@@ -227,12 +265,14 @@ func LoadPolicyFile(path string) ([]policy.Rule, error) {
 				}
 			}
 			rules = append(rules, policy.Rule{
-				NamespacePattern: nsPattern,
-				TriggerEvent:     trig,
-				Plugin:           plug,
-				WebhookURL:       u,
-				TimeoutMS:        tms,
-				Headers:          hdrs,
+				NamespacePattern:   nsPattern,
+				TriggerEvent:       trig,
+				Plugin:             plug,
+				WebhookURL:         u,
+				TimeoutMS:          tms,
+				RateLimitPerMinute: rlm,
+				DedupeWindowSec:    dws,
+				Headers:            hdrs,
 			})
 		}
 	}

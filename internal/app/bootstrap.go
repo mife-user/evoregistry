@@ -266,6 +266,39 @@ func NewAllInOneWithDeps(cfg config.Config, customStore store.Store, customBus e
 	}
 	prov, _ := activeProvider.(*darwin.DeterministicRepairProvider)
 	dw := darwin.NewWorker(activeProvider, st, led, rt, bus)
+	dw.SetBudgetGuard(darwin.NewBudgetGuard(cfg.DarwinBudget))
+	switch strings.ToLower(strings.TrimSpace(cfg.DarwinLockDriver)) {
+	case "", "memory":
+	case "postgres":
+		sqlSt, ok := st.(*store.SQLStore)
+		if !ok || sqlSt.DB() == nil {
+			cleanupDeps()
+			return nil, fmt.Errorf("darwin lock_driver=postgres requires postgres storage driver")
+		}
+		pgLocker, lErr := darwin.NewPostgresAdvisoryLocker(sqlSt.DB())
+		if lErr != nil {
+			cleanupDeps()
+			return nil, lErr
+		}
+		dw.SetLocker(pgLocker)
+	case "redis":
+		nodes := make([]darwin.RedisNodeConfig, 0, len(cfg.DarwinRedisAddrs))
+		for _, addr := range cfg.DarwinRedisAddrs {
+			nodes = append(nodes, darwin.RedisNodeConfig{
+				Addr:     addr,
+				Password: cfg.DarwinRedisPassword,
+			})
+		}
+		redlock, lErr := darwin.NewRedisRedlock(nodes)
+		if lErr != nil {
+			cleanupDeps()
+			return nil, lErr
+		}
+		dw.SetLocker(redlock)
+	default:
+		cleanupDeps()
+		return nil, fmt.Errorf("unsupported darwin lock_driver %q (expected memory, postgres, or redis)", cfg.DarwinLockDriver)
+	}
 	policyRules := cfg.PolicyRules
 	if len(policyRules) == 0 {
 		policyRules = []policy.Rule{
@@ -734,7 +767,12 @@ func (a *Application) Handler() http.Handler {
 			"snapshots":      a.Store.ListSnapshots(),
 			"evolution_runs": a.Store.ListEvolutionRuns(),
 			"policy_logs":    a.Policy.Logs(),
+			"policy_stats":   a.Policy.Stats(),
 		})
+	})
+
+	mux.HandleFunc("GET /v1/darwin/budget", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, a.Darwin.BudgetSnapshot())
 	})
 
 	mux.HandleFunc("GET /v1/events", func(w http.ResponseWriter, r *http.Request) {

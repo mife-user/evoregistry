@@ -27,6 +27,28 @@ const (
 	maxRetryBackoff         = 10 * time.Second
 )
 
+// UsageReportingProvider 是可选扩展接口，用于在返回补丁代码的同时上报真实或估算的 Token 消耗。
+type UsageReportingProvider interface {
+	LLMProvider
+	GeneratePatchWithUsage(ctx context.Context, req RepairRequest) (string, TokenUsage, error)
+}
+
+func estimateTokenUsage(promptText, completionText string) TokenUsage {
+	pt := int64(len(promptText)+3) / 4
+	ct := int64(len(completionText)+3) / 4
+	if pt < 1 && promptText != "" {
+		pt = 1
+	}
+	if ct < 1 && completionText != "" {
+		ct = 1
+	}
+	return TokenUsage{
+		PromptTokens:     pt,
+		CompletionTokens: ct,
+		TotalTokens:      pt + ct,
+	}
+}
+
 // HTTPProviderConfig 配置真实 OpenAI 兼容或 Anthropic LLM 修复提供方。
 type HTTPProviderConfig struct {
 	Provider   string // deterministic_local | openai | openai_compatible | anthropic
@@ -203,8 +225,13 @@ func (p *OpenAICompatibleProvider) Name() string {
 }
 
 func (p *OpenAICompatibleProvider) GeneratePatch(ctx context.Context, req RepairRequest) (string, error) {
+	code, _, err := p.GeneratePatchWithUsage(ctx, req)
+	return code, err
+}
+
+func (p *OpenAICompatibleProvider) GeneratePatchWithUsage(ctx context.Context, req RepairRequest) (string, TokenUsage, error) {
 	if p.cfg.APIKey == "" {
-		return "", errors.New("openai provider: missing API key (set OPENAI_API_KEY)")
+		return "", TokenUsage{}, errors.New("openai provider: missing API key (set OPENAI_API_KEY)")
 	}
 	sysPrompt, userPrompt := BuildForensicPrompt(req)
 	payload := map[string]any{
@@ -217,7 +244,7 @@ func (p *OpenAICompatibleProvider) GeneratePatch(ctx context.Context, req Repair
 	}
 	bodyBytes, err := json.Marshal(payload)
 	if err != nil {
-		return "", err
+		return "", TokenUsage{}, err
 	}
 	endpoint := strings.TrimRight(p.cfg.BaseURL, "/") + "/chat/completions"
 
@@ -231,7 +258,7 @@ func (p *OpenAICompatibleProvider) GeneratePatch(ctx context.Context, req Repair
 		return httpReq, nil
 	})
 	if err != nil {
-		return "", sanitizeError(err, p.cfg.APIKey)
+		return "", TokenUsage{}, sanitizeError(err, p.cfg.APIKey)
 	}
 
 	var parsed struct {
@@ -240,15 +267,29 @@ func (p *OpenAICompatibleProvider) GeneratePatch(ctx context.Context, req Repair
 				Content any `json:"content"`
 			} `json:"message"`
 		} `json:"choices"`
+		Usage struct {
+			PromptTokens     int64 `json:"prompt_tokens"`
+			CompletionTokens int64 `json:"completion_tokens"`
+			TotalTokens      int64 `json:"total_tokens"`
+		} `json:"usage"`
 	}
 	if err := json.Unmarshal(respBytes, &parsed); err != nil {
-		return "", fmt.Errorf("openai response decode failed: %w", err)
+		return "", TokenUsage{}, fmt.Errorf("openai response decode failed: %w", err)
 	}
 	if len(parsed.Choices) == 0 {
-		return "", errors.New("openai response contained no choices")
+		return "", TokenUsage{}, errors.New("openai response contained no choices")
 	}
 	rawText := extractOpenAIContent(parsed.Choices[0].Message.Content)
-	return ExtractPatchedSource(rawText)
+	code, err := ExtractPatchedSource(rawText)
+	usage := TokenUsage{
+		PromptTokens:     parsed.Usage.PromptTokens,
+		CompletionTokens: parsed.Usage.CompletionTokens,
+		TotalTokens:      parsed.Usage.TotalTokens,
+	}
+	if usage.TotalTokens <= 0 {
+		usage = estimateTokenUsage(sysPrompt+userPrompt, rawText)
+	}
+	return code, usage, err
 }
 
 func extractOpenAIContent(c any) string {
@@ -298,8 +339,13 @@ func (p *AnthropicProvider) Name() string {
 }
 
 func (p *AnthropicProvider) GeneratePatch(ctx context.Context, req RepairRequest) (string, error) {
+	code, _, err := p.GeneratePatchWithUsage(ctx, req)
+	return code, err
+}
+
+func (p *AnthropicProvider) GeneratePatchWithUsage(ctx context.Context, req RepairRequest) (string, TokenUsage, error) {
 	if p.cfg.APIKey == "" {
-		return "", errors.New("anthropic provider: missing API key (set ANTHROPIC_API_KEY)")
+		return "", TokenUsage{}, errors.New("anthropic provider: missing API key (set ANTHROPIC_API_KEY)")
 	}
 	sysPrompt, userPrompt := BuildForensicPrompt(req)
 	payload := map[string]any{
@@ -313,7 +359,7 @@ func (p *AnthropicProvider) GeneratePatch(ctx context.Context, req RepairRequest
 	}
 	bodyBytes, err := json.Marshal(payload)
 	if err != nil {
-		return "", err
+		return "", TokenUsage{}, err
 	}
 	endpoint := strings.TrimRight(p.cfg.BaseURL, "/") + "/messages"
 
@@ -328,7 +374,7 @@ func (p *AnthropicProvider) GeneratePatch(ctx context.Context, req RepairRequest
 		return httpReq, nil
 	})
 	if err != nil {
-		return "", sanitizeError(err, p.cfg.APIKey)
+		return "", TokenUsage{}, sanitizeError(err, p.cfg.APIKey)
 	}
 
 	var parsed struct {
@@ -336,9 +382,13 @@ func (p *AnthropicProvider) GeneratePatch(ctx context.Context, req RepairRequest
 			Type string `json:"type"`
 			Text string `json:"text"`
 		} `json:"content"`
+		Usage struct {
+			InputTokens  int64 `json:"input_tokens"`
+			OutputTokens int64 `json:"output_tokens"`
+		} `json:"usage"`
 	}
 	if err := json.Unmarshal(respBytes, &parsed); err != nil {
-		return "", fmt.Errorf("anthropic response decode failed: %w", err)
+		return "", TokenUsage{}, fmt.Errorf("anthropic response decode failed: %w", err)
 	}
 	var sb strings.Builder
 	for _, blk := range parsed.Content {
@@ -346,7 +396,17 @@ func (p *AnthropicProvider) GeneratePatch(ctx context.Context, req RepairRequest
 			sb.WriteString(blk.Text)
 		}
 	}
-	return ExtractPatchedSource(sb.String())
+	rawText := sb.String()
+	code, err := ExtractPatchedSource(rawText)
+	usage := TokenUsage{
+		PromptTokens:     parsed.Usage.InputTokens,
+		CompletionTokens: parsed.Usage.OutputTokens,
+		TotalTokens:      parsed.Usage.InputTokens + parsed.Usage.OutputTokens,
+	}
+	if usage.TotalTokens <= 0 {
+		usage = estimateTokenUsage(sysPrompt+userPrompt, rawText)
+	}
+	return code, usage, err
 }
 
 func normalizeHTTPProviderConfig(cfg *HTTPProviderConfig) {

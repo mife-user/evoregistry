@@ -1,6 +1,7 @@
 package config
 
 import (
+	"github.com/evoregistry/evoregistry/internal/darwin"
 	"github.com/evoregistry/evoregistry/internal/ledger"
 	"github.com/evoregistry/evoregistry/internal/policy"
 	"github.com/evoregistry/evoregistry/internal/telemetry"
@@ -31,10 +32,14 @@ type Config struct {
 	ContainerProxyHost string
 	EnableEgressProxy  bool
 	EgressProxyAddr    string
-	LLMProvider        string // "deterministic_local" | "openai" | "openai_compatible" | "anthropic"
-	LLMModel           string
-	LLMBaseURL         string
-	AdminToken         string // 可选控制面写接口 Bearer 鉴权令牌（非 --dev 模式推荐配置）
+	LLMProvider         string // "deterministic_local" | "openai" | "openai_compatible" | "anthropic"
+	LLMModel            string
+	LLMBaseURL          string
+	DarwinLockDriver    string // "memory" | "postgres" | "redis"
+	DarwinRedisAddrs    []string
+	DarwinRedisPassword string
+	DarwinBudget        darwin.BudgetConfig
+	AdminToken          string // 可选控制面写接口 Bearer 鉴权令牌（非 --dev 模式推荐配置）
 	PolicyRules        []policy.Rule
 	Telemetry          telemetry.Config
 	Outbox             ledger.OutboxRelayConfig
@@ -55,6 +60,7 @@ func DefaultDevConfig() Config {
 		EnableEgressProxy: false,
 		EgressProxyAddr:   "127.0.0.1:0",
 		LLMProvider:       "deterministic_local",
+		DarwinLockDriver:  "memory",
 		Telemetry:         telemetry.DefaultConfig(),
 		Outbox:            ledger.DefaultOutboxRelayConfig(),
 	}

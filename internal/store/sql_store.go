@@ -78,6 +78,9 @@ func (s *SQLStore) Close() error {
 	return nil
 }
 
+// DB 返回底层 *sql.DB（供分布式 Advisory Lock 等复用连接池）。
+func (s *SQLStore) DB() *sql.DB { return s.db }
+
 // InitSchema 幂等初始化 6+1 关系表与索引。
 func (s *SQLStore) InitSchema(ctx context.Context) error {
 	if s.db == nil {

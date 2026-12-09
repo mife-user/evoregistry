@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -1430,28 +1431,89 @@ func TestPersistentVCRAndHumanApprovalUnquarantineWorkflow(t *testing.T) {
 
 func TestEmbeddedConsoleZeroExternalDepsAndSyntax(t *testing.T) {
 	html := string(console.IndexHTML)
-	if strings.Contains(html, "<script src=") || strings.Contains(html, "<link href=\"http") || strings.Contains(html, "https://cdn") {
-		t.Fatal("console index.html must remain 100% zero-external-link")
+
+	// 剥离 <script>...</script> 内嵌演示数据后再校验外链，避免把 mock URL 误判为页面外部资源引用
+	scriptBlockRe := regexp.MustCompile(`(?is)<script[^>]*>(.*?)</script>`)
+	htmlNoScripts := scriptBlockRe.ReplaceAllString(html, "")
+	extPatterns := []*regexp.Regexp{
+		regexp.MustCompile(`(?is)<(?:script|img|iframe|link)\b[^>]*\b(?:src|href)\s*=\s*['"]?\s*(?:https?:|//)`),
+		regexp.MustCompile(`(?is)@import\s+(?:url\s*\(\s*)?['"]?\s*(?:https?:|//)`),
+		regexp.MustCompile(`(?is)url\(\s*['"]?\s*(?:https?:|//)`),
 	}
+	for _, re := range extPatterns {
+		if m := re.FindString(htmlNoScripts); m != "" {
+			t.Fatalf("console index.html must remain 100%% zero-external-link, found: %q", m)
+		}
+	}
+
 	for _, marker := range []string{"diffSection", "computeLineDiff", "dagSection", "renderSkillDAG", "approvalSection", "unquarantineRoute", "approveItem"} {
 		if !strings.Contains(html, marker) {
 			t.Fatalf("console index.html missing expected P3-05 feature marker %q", marker)
 		}
 	}
 
-	start := strings.Index(html, "<script>")
-	end := strings.LastIndex(html, "</script>")
-	if start < 0 || end <= start {
+	matches := scriptBlockRe.FindAllStringSubmatch(html, -1)
+	if len(matches) == 0 {
 		t.Fatal("missing inline <script> block in console index.html")
 	}
-	js := html[start+len("<script>") : end]
 	if nodeBin, err := exec.LookPath("node"); err == nil {
-		tmpJS := filepath.Join(t.TempDir(), "console_check.js")
-		if err := os.WriteFile(tmpJS, []byte(js), 0o600); err != nil {
+		tmpDir := t.TempDir()
+		for i, m := range matches {
+			tmpJS := filepath.Join(tmpDir, "console_check_"+string(rune('0'+i))+".js")
+			if err := os.WriteFile(tmpJS, []byte(m[1]), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if out, err := exec.Command(nodeBin, "--check", tmpJS).CombinedOutput(); err != nil {
+				t.Fatalf("console JS syntax check failed (block %d): %v\n%s", i, err, string(out))
+			}
+		}
+
+		// 轻量运行时单测：验证 esc / computeLineDiff / 环状 DAG & 原型链键名安全性
+		runtimeHarness := `
+const assert = require("assert");
+const elements = new Map();
+function makeEl(id) {
+  return {
+    id, value: "", textContent: "", innerHTML: "", className: "",
+    scrollIntoView() {}
+  };
+}
+global.document = {
+  getElementById(id) {
+    if (!elements.has(id)) elements.set(id, makeEl(id));
+    return elements.get(id);
+  }
+};
+global.window = { location: { protocol: "file:" } };
+` + matches[0][1] + `
+assert.strictEqual(esc("<script>'\"&"), "&lt;script&gt;&#39;&quot;&amp;");
+const diffOps = computeLineDiff(["a", "b", "c"], ["a", "x", "c", "d"]);
+assert.strictEqual(diffOps.filter(o => o.type === "del").length, 1);
+assert.strictEqual(diffOps.filter(o => o.type === "add").length, 2);
+assert.deepStrictEqual(computeLineDiff([], []), []);
+
+// 原型链键名 + 环依赖 + 缺失依赖
+currentData = {
+  skills: [{
+    name: "cycle-skill",
+    nodes: [
+      { id: "toString", tool_ref: "tool:a@stable", depends_on: ["constructor", "missing_node"] },
+      { id: "constructor", tool_ref: "tool:b@stable", depends_on: ["toString"] }
+    ]
+  }]
+};
+elements.get("skillSelect").value = "cycle-skill";
+renderSkillDAG();
+const canvasHTML = elements.get("dagCanvas").innerHTML;
+assert(canvasHTML.includes("检测到环状依赖"), "expected cycle warning in SVG canvas");
+assert(canvasHTML.includes("missing_node"), "expected missing dependency warning in SVG canvas");
+`
+		tmpRun := filepath.Join(tmpDir, "console_runtime_test.js")
+		if err := os.WriteFile(tmpRun, []byte(runtimeHarness), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if out, err := exec.Command(nodeBin, "--check", tmpJS).CombinedOutput(); err != nil {
-			t.Fatalf("console JS syntax check failed: %v\n%s", err, string(out))
+		if out, err := exec.Command(nodeBin, tmpRun).CombinedOutput(); err != nil {
+			t.Fatalf("console JS runtime unit check failed: %v\n%s", err, string(out))
 		}
 	}
 }

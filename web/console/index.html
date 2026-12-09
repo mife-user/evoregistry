@@ -182,11 +182,14 @@
       max-height: 280px;
       overflow: auto;
     }
-    .diff-line { padding: 2px 10px; white-space: pre-wrap; word-break: break-all; border-left: 3px solid transparent; }
+    .diff-line { display: flex; gap: 10px; padding: 2px 10px; white-space: pre-wrap; word-break: break-all; border-left: 3px solid transparent; }
+    .diff-lno { min-width: 64px; color: #64748b; user-select: none; text-align: right; flex-shrink: 0; }
+    .diff-txt { flex: 1; }
     .diff-add { background: rgba(34, 197, 94, 0.12); color: #86efac; border-left-color: var(--green); }
     .diff-del { background: rgba(239, 68, 68, 0.12); color: #fca5a5; border-left-color: var(--red); }
     .diff-ctx { color: #94a3b8; }
     .diff-meta { font-size: 12px; font-family: var(--mono); color: var(--muted); margin-bottom: 8px; }
+    .dag-warn { padding: 6px 10px; font-size: 11px; font-family: var(--mono); background: rgba(245, 158, 11, 0.14); color: #fcd34d; border-bottom: 1px solid rgba(245, 158, 11, 0.35); }
 
     .dag-wrap {
       background: #080d1a;
@@ -226,7 +229,7 @@
     </div>
     <div class="toolbar">
       <span id="connMode" class="mode-pill">MODE: DETECTING...</span>
-      <input id="adminTokenInput" type="password" placeholder="可选 Admin Bearer Token" style="width:185px" />
+      <input id="adminTokenInput" type="password" placeholder="可选 Admin Bearer Token" style="width:185px" onchange="refreshAll()" />
       <button class="primary" onclick="triggerHeal()">模拟上游变更并触发自愈闭环</button>
       <button class="danger" onclick="triggerQuarantine()">模拟 3 次违规触发刚性熔断</button>
       <button class="success" onclick="refreshAll()">刷新状态</button>
@@ -477,6 +480,8 @@
     };
 
     let currentData = offlineState;
+    let approvalsAuthError = "";
+    const inFlightActions = new Set();
 
     function esc(v) {
       return String(v == null ? "" : v)
@@ -490,6 +495,25 @@
     function shortHash(h) {
       if (!h) return "—";
       return h.length > 18 ? h.slice(0, 18) + "…" : h;
+    }
+
+    function truncText(s, maxLen) {
+      const str = String(s == null ? "" : s);
+      return str.length > maxLen ? str.slice(0, maxLen - 1) + "…" : str;
+    }
+
+    function canonicalJSON(val) {
+      if (Array.isArray(val)) return "[" + val.map(canonicalJSON).join(",") + "]";
+      if (val && typeof val === "object") {
+        const keys = Object.keys(val).sort();
+        return "{" + keys.map(k => JSON.stringify(k) + ":" + canonicalJSON(val[k])).join(",") + "}";
+      }
+      return JSON.stringify(val);
+    }
+
+    function splitLines(src) {
+      if (!src) return [];
+      return String(src).split(/\r?\n/);
     }
 
     function showStatus(msg, isErr) {
@@ -528,13 +552,23 @@
         : "MODE: LIVE LOCAL DEV SERVER (HTTP)";
 
       const routesBody = document.getElementById("routesBody");
-      routesBody.innerHTML = (data.routes || []).map(rt => {
-        const candW = rt.mode === "probation" ? 100 : (rt.canary_weight || 0);
+      routesBody.innerHTML = (data.routes || []).map((rt, idx) => {
+        const rawCandW = rt.mode === "probation" ? 100 : (Number(rt.canary_weight) || 0);
+        const candW = Math.min(100, Math.max(0, rawCandW));
         const primW = 100 - candW;
         const canPromote = !!rt.candidate_hash;
         const isQuarantined = rt.mode === "quarantined_open";
         const uriAttr = esc(rt.alias_uri);
-        const hashAttr = esc(rt.primary_hash);
+        const hashChoices = Array.from(new Set([rt.candidate_hash, rt.primary_hash, rt.fallback_hash].filter(Boolean)));
+        const selId = `unqHash_${idx}`;
+        const unsealHTML = isQuarantined ? `
+          <span style="display:inline-flex;gap:4px;align-items:center">
+            <select id="${selId}" style="padding:3px 6px;font-size:11px;max-width:125px" title="选择解封目标哈希">
+              ${hashChoices.map(h => `<option value="${esc(h)}">${esc(shortHash(h))}</option>`).join("")}
+            </select>
+            <button class="warn" style="padding:4px 8px;font-size:11px" data-uri="${uriAttr}" data-sel="${selId}" onclick="unquarantineRoute(this.dataset.uri, document.getElementById(this.dataset.sel).value)">人工解封</button>
+          </span>
+        ` : "";
         return `<tr>
           <td class="mono"><strong>${esc(rt.alias_uri)}</strong></td>
           <td class="mono">${esc(shortHash(rt.primary_hash))}</td>
@@ -542,14 +576,14 @@
           <td class="mono">${esc(shortHash(rt.fallback_hash))}</td>
           <td><span class="badge b-${esc(rt.mode)}">${esc(rt.mode)}</span></td>
           <td>
-            <div class="traffic-bar" title="主版 ${primW}% / 候选 ${candW}%">
+            <div class="traffic-bar" title="${esc(`主版 ${primW}% / 候选 ${candW}%`)}">
               <div class="traffic-primary" style="width:${primW}%"></div>
               <div class="traffic-cand" style="width:${candW}%"></div>
             </div>
           </td>
           <td>
             ${canPromote ? `<button class="success" style="padding:4px 8px;font-size:11px" data-uri="${uriAttr}" onclick="promoteRoute(this.dataset.uri)">晋升</button>` : ""}
-            ${isQuarantined ? `<button class="warn" style="padding:4px 8px;font-size:11px" data-uri="${uriAttr}" data-hash="${hashAttr}" onclick="unquarantineRoute(this.dataset.uri, this.dataset.hash)">人工解封</button>` : ""}
+            ${unsealHTML}
             <button class="danger" style="padding:4px 8px;font-size:11px" data-uri="${uriAttr}" onclick="rollbackRoute(this.dataset.uri)">回滚</button>
           </td>
         </tr>`;
@@ -645,43 +679,67 @@
     }
 
     function computeLineDiff(aLines, bLines) {
-      const maxLines = 400;
-      if (aLines.length > maxLines || bLines.length > maxLines) {
-        const out = [];
-        const maxLen = Math.max(aLines.length, bLines.length);
+      const mTotal = aLines.length, nTotal = bLines.length;
+      let prefix = 0;
+      while (prefix < mTotal && prefix < nTotal && aLines[prefix] === bLines[prefix]) {
+        prefix++;
+      }
+      let suffix = 0;
+      while (
+        suffix < (mTotal - prefix) &&
+        suffix < (nTotal - prefix) &&
+        aLines[mTotal - 1 - suffix] === bLines[nTotal - 1 - suffix]
+      ) {
+        suffix++;
+      }
+
+      const ops = [];
+      let oldLine = 1, newLine = 1;
+      for (let k = 0; k < prefix; k++) {
+        ops.push({ type: "ctx", text: aLines[k], oldLine: oldLine++, newLine: newLine++ });
+      }
+
+      const midA = aLines.slice(prefix, mTotal - suffix);
+      const midB = bLines.slice(prefix, nTotal - suffix);
+      const maxMid = 400;
+      if (midA.length > maxMid || midB.length > maxMid) {
+        const maxLen = Math.max(midA.length, midB.length);
         for (let i = 0; i < maxLen; i++) {
-          if (i < aLines.length && i < bLines.length && aLines[i] === bLines[i]) {
-            out.push({ type: "ctx", text: aLines[i] });
+          if (i < midA.length && i < midB.length && midA[i] === midB[i]) {
+            ops.push({ type: "ctx", text: midA[i], oldLine: oldLine++, newLine: newLine++ });
           } else {
-            if (i < aLines.length) out.push({ type: "del", text: aLines[i] });
-            if (i < bLines.length) out.push({ type: "add", text: bLines[i] });
+            if (i < midA.length) ops.push({ type: "del", text: midA[i], oldLine: oldLine++, newLine: null });
+            if (i < midB.length) ops.push({ type: "add", text: midB[i], oldLine: null, newLine: newLine++ });
           }
         }
-        return out;
-      }
-      const m = aLines.length, n = bLines.length;
-      const dp = Array.from({ length: m + 1 }, () => new Uint16Array(n + 1));
-      for (let i = m - 1; i >= 0; i--) {
-        for (let j = n - 1; j >= 0; j--) {
-          dp[i][j] = aLines[i] === bLines[j] ? 1 + dp[i + 1][j + 1] : Math.max(dp[i + 1][j], dp[i][j + 1]);
+      } else if (midA.length > 0 || midB.length > 0) {
+        const m = midA.length, n = midB.length;
+        const dp = Array.from({ length: m + 1 }, () => new Uint16Array(n + 1));
+        for (let i = m - 1; i >= 0; i--) {
+          for (let j = n - 1; j >= 0; j--) {
+            dp[i][j] = midA[i] === midB[j] ? 1 + dp[i + 1][j + 1] : Math.max(dp[i + 1][j], dp[i][j + 1]);
+          }
         }
-      }
-      const ops = [];
-      let i = 0, j = 0;
-      while (i < m && j < n) {
-        if (aLines[i] === bLines[j]) {
-          ops.push({ type: "ctx", text: aLines[i] });
-          i++; j++;
-        } else if (dp[i + 1][j] >= dp[i][j + 1]) {
-          ops.push({ type: "del", text: aLines[i] });
-          i++;
-        } else {
-          ops.push({ type: "add", text: bLines[j] });
-          j++;
+        let i = 0, j = 0;
+        while (i < m && j < n) {
+          if (midA[i] === midB[j]) {
+            ops.push({ type: "ctx", text: midA[i], oldLine: oldLine++, newLine: newLine++ });
+            i++; j++;
+          } else if (dp[i + 1][j] >= dp[i][j + 1]) {
+            ops.push({ type: "del", text: midA[i], oldLine: oldLine++, newLine: null });
+            i++;
+          } else {
+            ops.push({ type: "add", text: midB[j], oldLine: null, newLine: newLine++ });
+            j++;
+          }
         }
+        while (i < m) ops.push({ type: "del", text: midA[i++], oldLine: oldLine++, newLine: null });
+        while (j < n) ops.push({ type: "add", text: midB[j++], oldLine: null, newLine: newLine++ });
       }
-      while (i < m) ops.push({ type: "del", text: aLines[i++] });
-      while (j < n) ops.push({ type: "add", text: bLines[j++] });
+
+      for (let k = mTotal - suffix; k < mTotal; k++) {
+        ops.push({ type: "ctx", text: aLines[k], oldLine: oldLine++, newLine: newLine++ });
+      }
       return ops;
     }
 
@@ -699,17 +757,22 @@
         return;
       }
       const a = baseRec.artifact, b = tgtRec.artifact;
-      const allowSame = JSON.stringify(a.security_manifest || {}) === JSON.stringify(b.security_manifest || {});
+      const allowSame = canonicalJSON(a.security_manifest || {}) === canonicalJSON(b.security_manifest || {});
       const schemaSame = (a.contract && a.contract.schema_fingerprint) === (b.contract && b.contract.schema_fingerprint);
       metaEl.textContent = `SecurityManifest: ${allowSame ? "一致 (双锁锁定)" : "存在差异"} | SchemaFingerprint: ${schemaSame ? "一致" : "存在差异"} | SideEffect: ${a.side_effect_level} -> ${b.side_effect_level}`;
 
-      const aLines = ((a.payload && a.payload.source_code) || "").split(/\r?\n/);
-      const bLines = ((b.payload && b.payload.source_code) || "").split(/\r?\n/);
+      const aLines = splitLines(a.payload && a.payload.source_code);
+      const bLines = splitLines(b.payload && b.payload.source_code);
       const ops = computeLineDiff(aLines, bLines);
+      if (ops.length === 0) {
+        boxEl.innerHTML = `<div class="diff-line diff-ctx"><span class="diff-lno">—</span><span class="diff-txt">(空源码)</span></div>`;
+        return;
+      }
       boxEl.innerHTML = ops.map(op => {
         const prefix = op.type === "add" ? "+ " : (op.type === "del" ? "- " : "  ");
         const cls = op.type === "add" ? "diff-add" : (op.type === "del" ? "diff-del" : "diff-ctx");
-        return `<div class="diff-line ${cls}">${esc(prefix + op.text)}</div>`;
+        const lno = `${op.oldLine != null ? op.oldLine : ""}:${op.newLine != null ? op.newLine : ""}`;
+        return `<div class="diff-line ${cls}"><span class="diff-lno">${esc(lno)}</span><span class="diff-txt">${esc(prefix + op.text)}</span></div>`;
       }).join("");
     }
 
@@ -735,81 +798,123 @@
         return;
       }
 
-      // 计算拓扑层级
-      const nodeMap = {};
-      sk.nodes.forEach(n => { nodeMap[n.id] = n; });
-      const levels = {};
+      // 使用 Map/Set 计算拓扑层级并检测环、悬空依赖与重复 ID
+      const nodeMap = new Map();
+      const duplicateIDs = [];
+      sk.nodes.forEach(n => {
+        if (nodeMap.has(n.id)) duplicateIDs.push(n.id);
+        else nodeMap.set(n.id, n);
+      });
+      const uniqueNodes = Array.from(nodeMap.values());
+      const missingDeps = [];
+      let hasCycle = false;
+      const backEdges = new Set();
+
+      const levels = new Map();
       function getLevel(id, visiting) {
-        if (levels[id] != null) return levels[id];
-        if (visiting[id]) return 0;
-        visiting[id] = true;
-        const n = nodeMap[id];
-        let lv = 0;
-        if (n && Array.isArray(n.depends_on)) {
-          n.depends_on.forEach(dep => { lv = Math.max(lv, getLevel(dep, visiting) + 1); });
+        if (levels.has(id)) return levels.get(id);
+        if (visiting.has(id)) {
+          hasCycle = true;
+          return 0;
         }
-        levels[id] = lv;
+        const n = nodeMap.get(id);
+        if (!n) return 0;
+        visiting.add(id);
+        let lv = 0;
+        if (Array.isArray(n.depends_on)) {
+          n.depends_on.forEach(dep => {
+            if (!nodeMap.has(dep)) {
+              missingDeps.push(`${id}->${dep}`);
+              return;
+            }
+            if (visiting.has(dep)) {
+              hasCycle = true;
+              backEdges.add(`${dep}=>${id}`);
+              return;
+            }
+            lv = Math.max(lv, getLevel(dep, visiting) + 1);
+          });
+        }
+        visiting.delete(id);
+        levels.set(id, lv);
         return lv;
       }
-      sk.nodes.forEach(n => getLevel(n.id, {}));
+      uniqueNodes.forEach(n => getLevel(n.id, new Set()));
 
-      const layers = {};
+      const layers = new Map();
       let maxLv = 0;
-      sk.nodes.forEach(n => {
-        const lv = levels[n.id] || 0;
+      uniqueNodes.forEach(n => {
+        const lv = levels.get(n.id) || 0;
         maxLv = Math.max(maxLv, lv);
-        if (!layers[lv]) layers[lv] = [];
-        layers[lv].push(n);
+        if (!layers.has(lv)) layers.set(lv, []);
+        layers.get(lv).push(n);
       });
 
       const nodeW = 210, nodeH = 68, colGap = 72, rowGap = 24, padX = 24, padY = 20;
       let maxRows = 1;
       for (let l = 0; l <= maxLv; l++) {
-        maxRows = Math.max(maxRows, (layers[l] || []).length);
+        maxRows = Math.max(maxRows, (layers.get(l) || []).length);
       }
       const svgW = Math.max(620, padX * 2 + (maxLv + 1) * nodeW + maxLv * colGap);
       const svgH = Math.max(200, padY * 2 + maxRows * nodeH + (maxRows - 1) * rowGap);
 
-      const pos = {};
+      const pos = new Map();
       for (let l = 0; l <= maxLv; l++) {
-        const col = layers[l] || [];
+        const col = layers.get(l) || [];
         const totalH = col.length * nodeH + (col.length - 1) * rowGap;
         const startY = (svgH - totalH) / 2;
         col.forEach((n, idx) => {
-          pos[n.id] = { x: padX + l * (nodeW + colGap), y: startY + idx * (nodeH + rowGap) };
+          pos.set(n.id, { x: padX + l * (nodeW + colGap), y: startY + idx * (nodeH + rowGap) });
         });
       }
 
       let edgesSVG = "";
-      sk.nodes.forEach(n => {
-        const to = pos[n.id];
+      uniqueNodes.forEach(n => {
+        const to = pos.get(n.id);
         (n.depends_on || []).forEach(dep => {
-          const from = pos[dep];
+          const from = pos.get(dep);
           if (!from || !to) return;
+          const isBack = backEdges.has(`${dep}=>${n.id}`) || from.x >= to.x;
+          if (isBack) hasCycle = true;
           const x1 = from.x + nodeW, y1 = from.y + nodeH / 2;
           const x2 = to.x, y2 = to.y + nodeH / 2;
           const cx = (x1 + x2) / 2;
-          edgesSVG += `<path d="M ${x1} ${y1} C ${cx} ${y1}, ${cx} ${y2}, ${x2} ${y2}" fill="none" stroke="#38bdf8" stroke-width="2" marker-end="url(#arrow)" />`;
+          const stroke = isBack ? "#ef4444" : "#38bdf8";
+          const dash = isBack ? ' stroke-dasharray="5 4"' : "";
+          const marker = isBack ? "url(#arrow-cycle)" : "url(#arrow)";
+          edgesSVG += `<path d="M ${x1} ${y1} C ${cx} ${y1}, ${cx} ${y2}, ${x2} ${y2}" fill="none" stroke="${stroke}" stroke-width="2"${dash} marker-end="${marker}" />`;
         });
       });
 
       let nodesSVG = "";
-      sk.nodes.forEach(n => {
-        const p = pos[n.id];
+      uniqueNodes.forEach(n => {
+        const p = pos.get(n.id);
         const pol = n.on_failure || "fail_fast";
         const polColor = pol === "fail_fast" ? "#fca5a5" : "#fcd34d";
+        const timeoutMs = Number(n.timeout_ms) || 5000;
+        const titleText = `${n.id}\n${n.tool_ref || ""}\n${pol} · ${timeoutMs}ms`;
         nodesSVG += `<g class="dag-node" data-node="${esc(n.id)}" onclick="inspectDAGNode(this.dataset.node)">
+          <title>${esc(titleText)}</title>
           <rect x="${p.x}" y="${p.y}" width="${nodeW}" height="${nodeH}" rx="10" fill="#17213b" stroke="#334155" stroke-width="1.5" />
-          <text x="${p.x + 12}" y="${p.y + 22}" fill="#e6ecf8" font-size="12" font-weight="700" font-family="monospace">${esc(n.id)}</text>
-          <text x="${p.x + 12}" y="${p.y + 40}" fill="#8ea0c6" font-size="11" font-family="monospace">${esc(shortHash(n.tool_ref))}</text>
-          <text x="${p.x + 12}" y="${p.y + 57}" fill="${polColor}" font-size="10" font-family="monospace">${esc(pol)} · ${n.timeout_ms || 5000}ms</text>
+          <text x="${p.x + 12}" y="${p.y + 22}" fill="#e6ecf8" font-size="12" font-weight="700" font-family="monospace">${esc(truncText(n.id, 24))}</text>
+          <text x="${p.x + 12}" y="${p.y + 40}" fill="#8ea0c6" font-size="11" font-family="monospace">${esc(truncText(n.tool_ref, 26))}</text>
+          <text x="${p.x + 12}" y="${p.y + 57}" fill="${polColor}" font-size="10" font-family="monospace">${esc(truncText(pol, 14))} · ${esc(timeoutMs)}ms</text>
         </g>`;
       });
 
-      canvas.innerHTML = `<svg width="${svgW}" height="${svgH}" viewBox="0 0 ${svgW} ${svgH}" xmlns="http://www.w3.org/2000/svg">
+      const warnings = [];
+      if (hasCycle) warnings.push("检测到环状依赖（红虚线标识回边）");
+      if (missingDeps.length > 0) warnings.push("存在缺失依赖节点: " + missingDeps.join(", "));
+      if (duplicateIDs.length > 0) warnings.push("忽略重复节点 ID: " + duplicateIDs.join(", "));
+      const warnHTML = warnings.length > 0 ? `<div class="dag-warn">⚠ ${esc(warnings.join(" | "))}</div>` : "";
+
+      canvas.innerHTML = `${warnHTML}<svg width="${svgW}" height="${svgH}" viewBox="0 0 ${svgW} ${svgH}" xmlns="http://www.w3.org/2000/svg">
         <defs>
           <marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto">
             <path d="M0,0 L8,4 L0,8 Z" fill="#38bdf8" />
+          </marker>
+          <marker id="arrow-cycle" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto">
+            <path d="M0,0 L8,4 L0,8 Z" fill="#ef4444" />
           </marker>
         </defs>
         ${edgesSVG}
@@ -830,6 +935,8 @@
     async function executeSelectedSkill() {
       const name = document.getElementById("skillSelect").value;
       if (!name) return;
+      const actionKey = "skill:" + name;
+      if (inFlightActions.has(actionKey)) return;
       let inputObj = {};
       try {
         inputObj = JSON.parse(document.getElementById("skillInputJSON").value || "{}");
@@ -838,31 +945,46 @@
         return;
       }
       if (isFileMode) {
+        const sk = (offlineState.skills || []).find(s => s.name === name);
+        const nodeResults = {};
+        ((sk && sk.nodes) || []).forEach((n, idx) => {
+          nodeResults[n.id] = {
+            success: true,
+            duration_ms: 8 + idx * 3,
+            tool_ref: n.tool_ref,
+            output: { ok: true, node: n.id, input_sample: inputObj }
+          };
+        });
         document.getElementById("dagDetailBox").textContent = JSON.stringify({
           skill: name,
           success: true,
           mode: "offline-simulated-dag",
           input: inputObj,
-          node_results: {
-            fetch_fin: { success: true, duration_ms: 14, output: { revenue_usd: 120500000000 } },
-            fetch_risk: { success: true, duration_ms: 11, output: { risk_level: "medium" } },
-            synthesize: { success: true, duration_ms: 9, output: { summary: "NVDA FY2025 revenue $120.5B" } }
-          }
+          node_results: nodeResults
         }, null, 2);
         showStatus(`离线演示：Skill ${name} DAG 编排执行完成`, false);
         return;
       }
+      inFlightActions.add(actionKey);
       try {
-        const res = await apiFetch(`/v1/skills/${encodeURIComponent(name)}/execute`, {
+        const resp = await fetch(`/v1/skills/${encodeURIComponent(name)}/execute`, {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: authHeaders({ "Content-Type": "application/json" }),
           body: JSON.stringify(inputObj)
         });
-        document.getElementById("dagDetailBox").textContent = JSON.stringify(res, null, 2);
+        const res = await resp.json().catch(() => ({}));
+        if (res && (res.node_results || Object.keys(res).length > 0)) {
+          document.getElementById("dagDetailBox").textContent = JSON.stringify(res, null, 2);
+        }
+        if (!resp.ok) {
+          throw new Error(res.error || ("HTTP " + resp.status));
+        }
         showStatus(`Skill ${name} 执行成功`, false);
         await refreshAll();
       } catch (err) {
         showStatus("Skill 执行失败: " + err.message, true);
+      } finally {
+        inFlightActions.delete(actionKey);
       }
     }
 
@@ -870,6 +992,10 @@
       const pendingCnt = approvals.filter(a => a.status === "pending").length;
       document.getElementById("approvalCount").textContent = `${pendingCnt} pending / ${approvals.length} total`;
       const tbody = document.getElementById("approvalsBody");
+      if (approvalsAuthError) {
+        tbody.innerHTML = `<tr><td colspan="5" class="mono" style="color:var(--amber)">${esc(approvalsAuthError)}</td></tr>`;
+        return;
+      }
       if (approvals.length === 0) {
         tbody.innerHTML = `<tr><td colspan="5" class="mono" style="color:var(--muted)">暂无人工审批工单</td></tr>`;
         return;
@@ -893,6 +1019,8 @@
     }
 
     async function approveItem(id) {
+      const actionKey = "approval:" + id;
+      if (inFlightActions.has(actionKey)) return;
       const reviewedBy = (document.getElementById("reviewerInput").value || "human:operator").trim();
       const comment = (document.getElementById("reviewCommentInput").value || "").trim();
       if (isFileMode) {
@@ -901,6 +1029,19 @@
           ap.status = "approved";
           ap.reviewed_by = reviewedBy;
           ap.comment = comment;
+          const rt = offlineState.routes.find(r => r.alias_uri === ap.alias_uri);
+          if (rt && ap.target_hash) {
+            if (ap.action === "unquarantine") {
+              rt.primary_hash = ap.target_hash;
+              rt.mode = "direct";
+              rt.candidate_hash = "";
+              rt.canary_weight = 0;
+            } else {
+              rt.candidate_hash = ap.target_hash;
+              rt.mode = "canary";
+              rt.canary_weight = 20;
+            }
+          }
           offlineState.events.unshift({
             type: "io.evoregistry.approval.resolved.v1",
             time: new Date().toISOString(),
@@ -911,6 +1052,7 @@
         }
         return;
       }
+      inFlightActions.add(actionKey);
       try {
         await apiFetch(`/v1/approvals/${encodeURIComponent(id)}/approve`, {
           method: "POST",
@@ -921,10 +1063,15 @@
         await refreshAll();
       } catch (err) {
         showStatus("审批失败: " + err.message, true);
+        await refreshAll();
+      } finally {
+        inFlightActions.delete(actionKey);
       }
     }
 
     async function rejectItem(id) {
+      const actionKey = "approval:" + id;
+      if (inFlightActions.has(actionKey)) return;
       const reviewedBy = (document.getElementById("reviewerInput").value || "human:operator").trim();
       const comment = (document.getElementById("reviewCommentInput").value || "").trim();
       if (isFileMode) {
@@ -938,6 +1085,7 @@
         }
         return;
       }
+      inFlightActions.add(actionKey);
       try {
         await apiFetch(`/v1/approvals/${encodeURIComponent(id)}/reject`, {
           method: "POST",
@@ -948,17 +1096,31 @@
         await refreshAll();
       } catch (err) {
         showStatus("驳回失败: " + err.message, true);
+        await refreshAll();
+      } finally {
+        inFlightActions.delete(actionKey);
       }
     }
 
     async function unquarantineRoute(aliasURI, targetHash) {
+      const actionKey = "route:" + aliasURI;
+      if (inFlightActions.has(actionKey)) return;
       const approver = (document.getElementById("reviewerInput").value || "human:operator").trim();
       const reason = (document.getElementById("reviewCommentInput").value || "manual unquarantine").trim();
       if (isFileMode) {
         const rt = offlineState.routes.find(r => r.alias_uri === aliasURI);
         if (rt) {
+          if (targetHash) rt.primary_hash = targetHash;
           rt.mode = "direct";
           rt.candidate_hash = "";
+          rt.canary_weight = 0;
+          offlineState.approvals.forEach(ap => {
+            if (ap.status === "pending" && ap.action === "unquarantine" && ap.alias_uri === aliasURI) {
+              ap.status = "approved";
+              ap.reviewed_by = approver;
+              ap.comment = reason;
+            }
+          });
           offlineState.events.unshift({
             type: "io.evoregistry.route.unquarantined.v1",
             time: new Date().toISOString(),
@@ -969,6 +1131,7 @@
         }
         return;
       }
+      inFlightActions.add(actionKey);
       try {
         await apiFetch("/v1/routes/unquarantine", {
           method: "POST",
@@ -979,23 +1142,45 @@
         await refreshAll();
       } catch (err) {
         showStatus("人工解封失败: " + err.message, true);
+        await refreshAll();
+      } finally {
+        inFlightActions.delete(actionKey);
       }
+    }
+
+    async function fetchJSONChecked(url, opts) {
+      const r = await fetch(url, opts);
+      if (!r.ok) {
+        const errData = await r.json().catch(() => ({}));
+        throw new Error(`${url} -> HTTP ${r.status}${errData.error ? ": " + errData.error : ""}`);
+      }
+      return r.json();
     }
 
     async function refreshAll() {
       if (isFileMode) {
+        approvalsAuthError = "";
         render(offlineState);
         return;
       }
       try {
-        const [routes, tools, incidents, events, skills, approvals] = await Promise.all([
-          fetch("/v1/routes").then(r => r.json()),
-          fetch("/v1/tools").then(r => r.json()),
-          fetch("/v1/incidents").then(r => r.json()),
-          fetch("/v1/events").then(r => r.json()),
-          fetch("/v1/skills").then(r => r.json()).catch(() => ({ skills: [] })),
-          fetch("/v1/approvals", { headers: authHeaders() }).then(r => r.ok ? r.json() : { approvals: [] }).catch(() => ({ approvals: [] }))
+        approvalsAuthError = "";
+        const [routes, tools, incidents, events, skills, approvalsResp] = await Promise.all([
+          fetchJSONChecked("/v1/routes"),
+          fetchJSONChecked("/v1/tools"),
+          fetchJSONChecked("/v1/incidents"),
+          fetchJSONChecked("/v1/events"),
+          fetchJSONChecked("/v1/skills").catch(() => ({ skills: [] })),
+          fetch("/v1/approvals", { headers: authHeaders() })
         ]);
+        let approvals = { approvals: [] };
+        if (approvalsResp.status === 401 || approvalsResp.status === 403) {
+          approvalsAuthError = `需要有效的 Admin Bearer Token 以加载人工审批队列 (HTTP ${approvalsResp.status})`;
+        } else if (!approvalsResp.ok) {
+          approvalsAuthError = `加载人工审批队列失败 (HTTP ${approvalsResp.status})`;
+        } else {
+          approvals = await approvalsResp.json().catch(() => ({ approvals: [] }));
+        }
         render({
           routes: routes.routes || [],
           artifacts: tools.artifacts || [],
@@ -1119,7 +1304,27 @@
     }
 
     async function promoteRoute(aliasURI) {
-      if (isFileMode) return;
+      const actionKey = "route:" + aliasURI;
+      if (inFlightActions.has(actionKey)) return;
+      if (isFileMode) {
+        const rt = offlineState.routes.find(r => r.alias_uri === aliasURI);
+        if (rt && rt.candidate_hash) {
+          rt.fallback_hash = rt.primary_hash;
+          rt.primary_hash = rt.candidate_hash;
+          rt.candidate_hash = "";
+          rt.mode = "direct";
+          rt.canary_weight = 0;
+          offlineState.events.unshift({
+            type: "io.evoregistry.route.promoted.v1",
+            time: new Date().toISOString(),
+            data: { alias_uri: aliasURI, new_primary_hash: rt.primary_hash, mode: "direct" }
+          });
+          render(offlineState);
+          showStatus(`路由 ${aliasURI} 已离线晋升`, false);
+        }
+        return;
+      }
+      inFlightActions.add(actionKey);
       try {
         await apiFetch("/v1/routes/promote", {
           method: "POST",
@@ -1129,19 +1334,26 @@
         await refreshAll();
       } catch (err) {
         showStatus("晋升失败: " + err.message, true);
+        await refreshAll();
+      } finally {
+        inFlightActions.delete(actionKey);
       }
     }
 
     async function rollbackRoute(aliasURI) {
+      const actionKey = "route:" + aliasURI;
+      if (inFlightActions.has(actionKey)) return;
       if (isFileMode) {
         const rt = offlineState.routes.find(r => r.alias_uri === aliasURI);
         if (rt) {
           rt.mode = "direct";
           rt.candidate_hash = "";
+          rt.canary_weight = 0;
         }
         render(offlineState);
         return;
       }
+      inFlightActions.add(actionKey);
       try {
         await apiFetch("/v1/routes/rollback", {
           method: "POST",
@@ -1151,6 +1363,9 @@
         await refreshAll();
       } catch (err) {
         showStatus("回滚失败: " + err.message, true);
+        await refreshAll();
+      } finally {
+        inFlightActions.delete(actionKey);
       }
     }
 

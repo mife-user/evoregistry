@@ -32,13 +32,13 @@
       display: flex;
       justify-content: space-between;
       align-items: center;
-      padding: 16px 24px;
+      padding: 14px 24px;
       border-bottom: 1px solid var(--border);
-      background: rgba(11, 16, 32, 0.85);
+      background: rgba(11, 16, 32, 0.9);
       backdrop-filter: blur(8px);
       position: sticky;
       top: 0;
-      z-index: 10;
+      z-index: 20;
       flex-wrap: wrap;
       gap: 12px;
     }
@@ -50,20 +50,30 @@
     }
     .brand h1 { font-size: 18px; letter-spacing: 0.3px; }
     .brand p { font-size: 12px; color: var(--muted); }
-    .toolbar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+    .toolbar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
     .mode-pill {
       font-size: 12px; padding: 5px 10px; border-radius: 999px;
       border: 1px solid var(--border); background: var(--panel); color: var(--accent);
       font-family: var(--mono);
     }
+    input, select, textarea {
+      background: #080d1a;
+      border: 1px solid var(--border);
+      color: var(--text);
+      border-radius: 8px;
+      padding: 6px 10px;
+      font-size: 12px;
+      font-family: var(--mono);
+    }
+    input:focus, select:focus, textarea:focus { outline: none; border-color: var(--accent); }
     button {
       border: 1px solid var(--border);
       background: var(--panel-alt);
       color: var(--text);
-      padding: 8px 14px;
+      padding: 7px 12px;
       border-radius: 8px;
       cursor: pointer;
-      font-size: 13px;
+      font-size: 12px;
       font-weight: 600;
       transition: all 0.15s ease;
     }
@@ -71,8 +81,22 @@
     button.primary { background: linear-gradient(135deg, #0284c7, #4f46e5); border-color: transparent; }
     button.danger { background: rgba(239, 68, 68, 0.16); border-color: rgba(239, 68, 68, 0.5); color: #fca5a5; }
     button.success { background: rgba(34, 197, 94, 0.16); border-color: rgba(34, 197, 94, 0.5); color: #86efac; }
+    button.warn { background: rgba(245, 158, 11, 0.16); border-color: rgba(245, 158, 11, 0.5); color: #fcd34d; }
 
-    main { max-width: 1380px; margin: 0 auto; padding: 20px 24px 40px; display: grid; gap: 18px; }
+    main { max-width: 1420px; margin: 0 auto; padding: 18px 24px 48px; display: grid; gap: 18px; }
+    .status-banner {
+      display: none;
+      padding: 9px 14px;
+      border-radius: 8px;
+      font-size: 12px;
+      font-family: var(--mono);
+      border: 1px solid var(--border);
+      background: var(--panel-alt);
+    }
+    .status-banner.show { display: flex; justify-content: space-between; align-items: center; }
+    .status-banner.err { border-color: rgba(239, 68, 68, 0.6); color: #fca5a5; background: rgba(239, 68, 68, 0.12); }
+    .status-banner.ok { border-color: rgba(34, 197, 94, 0.6); color: #86efac; background: rgba(34, 197, 94, 0.12); }
+
     .planes {
       display: grid;
       grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
@@ -95,17 +119,18 @@
     .plane-desc { font-size: 12px; color: var(--muted); }
     .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--green); display: inline-block; box-shadow: 0 0 8px var(--green); }
 
-    .grid-2 { display: grid; grid-template-columns: 1.25fr 1fr; gap: 18px; }
-    @media (max-width: 980px) { .grid-2 { grid-template-columns: 1fr; } }
+    .grid-2 { display: grid; grid-template-columns: 1.2fr 1fr; gap: 18px; }
+    @media (max-width: 1020px) { .grid-2 { grid-template-columns: 1fr; } }
 
     .panel {
       background: var(--panel);
       border: 1px solid var(--border);
       border-radius: 12px;
       padding: 16px 18px;
+      overflow-x: auto;
     }
     .panel-head {
-      display: flex; justify-content: space-between; align-items: center;
+      display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px;
       margin-bottom: 14px; padding-bottom: 10px; border-bottom: 1px solid rgba(37, 50, 86, 0.7);
     }
     .panel-head h2 { font-size: 15px; font-weight: 700; }
@@ -120,11 +145,11 @@
       display: inline-block; padding: 2px 8px; border-radius: 999px;
       font-size: 11px; font-weight: 700; font-family: var(--mono);
     }
-    .b-active, .b-direct, .b-promoted { background: rgba(34, 197, 94, 0.16); color: #86efac; border: 1px solid rgba(34, 197, 94, 0.4); }
-    .b-probation, .b-canary_split, .b-shadow_mirror, .b-testing, .b-mutating, .b-verifying {
+    .b-active, .b-direct, .b-promoted, .b-approved { background: rgba(34, 197, 94, 0.16); color: #86efac; border: 1px solid rgba(34, 197, 94, 0.4); }
+    .b-probation, .b-canary_split, .b-shadow_mirror, .b-testing, .b-mutating, .b-verifying, .b-pending {
       background: rgba(245, 158, 11, 0.16); color: #fcd34d; border: 1px solid rgba(245, 158, 11, 0.4);
     }
-    .b-deprecated, .b-audit_rejected, .b-test_failed, .b-quarantined, .b-quarantined_open {
+    .b-deprecated, .b-audit_rejected, .b-test_failed, .b-quarantined, .b-quarantined_open, .b-rejected {
       background: rgba(239, 68, 68, 0.16); color: #fca5a5; border: 1px solid rgba(239, 68, 68, 0.4);
     }
     .b-lock { background: rgba(167, 139, 250, 0.16); color: #ddd6fe; border: 1px solid rgba(167, 139, 250, 0.4); }
@@ -145,10 +170,37 @@
       color: #cbd5e1;
       overflow-x: auto;
       white-space: pre-wrap;
-      max-height: 220px;
+      max-height: 240px;
       overflow-y: auto;
     }
-    .event-list { display: flex; flex-direction: column; gap: 8px; max-height: 300px; overflow-y: auto; }
+    .diff-box {
+      background: #080d1a;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      font-family: var(--mono);
+      font-size: 12px;
+      max-height: 280px;
+      overflow: auto;
+    }
+    .diff-line { padding: 2px 10px; white-space: pre-wrap; word-break: break-all; border-left: 3px solid transparent; }
+    .diff-add { background: rgba(34, 197, 94, 0.12); color: #86efac; border-left-color: var(--green); }
+    .diff-del { background: rgba(239, 68, 68, 0.12); color: #fca5a5; border-left-color: var(--red); }
+    .diff-ctx { color: #94a3b8; }
+    .diff-meta { font-size: 12px; font-family: var(--mono); color: var(--muted); margin-bottom: 8px; }
+
+    .dag-wrap {
+      background: #080d1a;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      overflow: auto;
+      min-height: 210px;
+    }
+    .dag-node { cursor: pointer; }
+    .dag-node rect { transition: stroke 0.15s ease; }
+    .dag-node:hover rect { stroke: var(--accent); stroke-width: 2; }
+
+    .controls-row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 10px; }
+    .event-list { display: flex; flex-direction: column; gap: 8px; max-height: 280px; overflow-y: auto; }
     .event-item {
       background: var(--panel-alt);
       border: 1px solid rgba(37, 50, 86, 0.8);
@@ -169,11 +221,12 @@
       <div class="brand-icon">ER</div>
       <div>
         <h1>EvoRegistry v4.0 智体工具舱控制台</h1>
-        <p>双层寻址账本 · 双锁零信任网关 · 真实崩溃回放 · 达尔文有界自愈</p>
+        <p>双层寻址账本 · 双锁零信任网关 · Skill DAG 编排 · 人工审批与有界自愈</p>
       </div>
     </div>
     <div class="toolbar">
       <span id="connMode" class="mode-pill">MODE: DETECTING...</span>
+      <input id="adminTokenInput" type="password" placeholder="可选 Admin Bearer Token" style="width:185px" />
       <button class="primary" onclick="triggerHeal()">模拟上游变更并触发自愈闭环</button>
       <button class="danger" onclick="triggerQuarantine()">模拟 3 次违规触发刚性熔断</button>
       <button class="success" onclick="refreshAll()">刷新状态</button>
@@ -181,6 +234,11 @@
   </header>
 
   <main>
+    <div id="statusBanner" class="status-banner">
+      <span id="statusBannerText"></span>
+      <button style="padding:2px 8px;font-size:11px" onclick="hideStatus()">关闭</button>
+    </div>
+
     <section class="planes">
       <div class="plane-card" style="--bar-color: #38bdf8;">
         <div class="plane-title">Plane 1 · Control Plane</div>
@@ -190,17 +248,17 @@
       <div class="plane-card" style="--bar-color: #22c55e;">
         <div class="plane-title">Plane 2 · Data Plane</div>
         <div class="plane-name">MCP 网关与受控出向代理 <span class="dot"></span></div>
-        <div class="plane-desc">原生 MCP JSON-RPC · Runtime 执行池 &amp; Skill DAG · 统一 Egress 白名单/抓包/VCR</div>
+        <div class="plane-desc">原生 MCP JSON-RPC/SSE · Runtime 执行池 &amp; Skill DAG · 持久化脱敏 VCR</div>
       </div>
       <div class="plane-card" style="--bar-color: #a78bfa;">
         <div class="plane-title">Plane 3 · Verification Plane</div>
         <div class="plane-name">双锁安检门与回放沙盒 <span class="dot"></span></div>
-        <div class="plane-desc">权限与契约双锁（严禁 Darwin 篡改安全清单）· 真实崩溃现场回放校验</div>
+        <div class="plane-desc">权限与契约双锁（严禁 Darwin 篡改安全清单）· 写操作人工审批门禁</div>
       </div>
       <div class="plane-card" style="--bar-color: #f59e0b;">
         <div class="plane-title">Plane 4 · Autonomy Plane</div>
         <div class="plane-name">遥测法医与达尔文引擎 <span class="dot"></span></div>
-        <div class="plane-desc">PII/凭证自动脱敏 · 滑动窗口 SLA 与秒崩熔断 · 互斥锁有界 3 次重试闭环</div>
+        <div class="plane-desc">分布式互斥锁 · Token 预算守卫 · 滑动窗口 SLA · 有界 3 次重试闭环</div>
       </div>
     </section>
 
@@ -239,7 +297,7 @@
               <th>提交角色</th>
               <th>副作用等级</th>
               <th>状态</th>
-              <th>双锁校验</th>
+              <th>双锁校验 / Diff</th>
             </tr>
           </thead>
           <tbody id="artifactsBody"></tbody>
@@ -256,6 +314,64 @@
       </div>
     </section>
 
+    <!-- P3-05 新增模块 1：制品代码行级 Diff 对比视图 -->
+    <section id="diffSection" class="panel">
+      <div class="panel-head">
+        <h2>制品代码 Diff 对比视图 (Artifact Source &amp; Dual-Lock Diff)</h2>
+        <span>纯原生 LCS 行级对比 · 支持对比任意版本与父版本</span>
+      </div>
+      <div class="controls-row">
+        <label class="mono">基线版本:</label>
+        <select id="diffBaseSelect" onchange="renderDiffView()"></select>
+        <label class="mono">目标版本:</label>
+        <select id="diffTargetSelect" onchange="renderDiffView()"></select>
+        <button onclick="renderDiffView()">重新对比</button>
+      </div>
+      <div id="diffMeta" class="diff-meta"></div>
+      <div id="diffContainer" class="diff-box"></div>
+    </section>
+
+    <!-- P3-05 新增模块 2：Skill DAG 拓扑可视化与人工审批解封中心 -->
+    <section class="grid-2">
+      <div id="dagSection" class="panel">
+        <div class="panel-head">
+          <h2>Skill DAG 拓扑编排可视化 (SVG Topology)</h2>
+          <span id="skillCount">0 skills</span>
+        </div>
+        <div class="controls-row">
+          <select id="skillSelect" onchange="renderSkillDAG()"></select>
+          <input id="skillInputJSON" type="text" value='{"ticker":"NVDA","year":2025}' style="flex:1;min-width:180px" />
+          <button class="primary" onclick="executeSelectedSkill()">执行 Skill DAG</button>
+        </div>
+        <div id="dagCanvas" class="dag-wrap"></div>
+        <div id="dagDetailBox" class="code-box" style="margin-top:10px;max-height:150px">点击上方拓扑图任意节点查看 InputMapping / FallbackOutput 与执行结果。</div>
+      </div>
+
+      <div id="approvalSection" class="panel">
+        <div class="panel-head">
+          <h2>人工审批与熔断解封中心 (Human Approval Queue)</h2>
+          <span id="approvalCount">0 pending</span>
+        </div>
+        <div class="controls-row">
+          <input id="reviewerInput" type="text" value="human:operator" placeholder="审批人 (reviewed_by)" style="width:150px" />
+          <input id="reviewCommentInput" type="text" value="verified in sandbox & VCR" placeholder="审批/解封备注" style="flex:1;min-width:160px" />
+        </div>
+        <table>
+          <thead>
+            <tr>
+              <th>工单 ID</th>
+              <th>工具 / 别名</th>
+              <th>动作</th>
+              <th>状态</th>
+              <th>审批操作</th>
+            </tr>
+          </thead>
+          <tbody id="approvalsBody"></tbody>
+        </table>
+        <p class="hint">注：non_idempotent 写工具通过沙盒后将进入本队列等待人工放行；quarantined_open 路由可在路由表一键解封。</p>
+      </div>
+    </section>
+
     <section class="panel">
       <div class="panel-head">
         <h2>CloudEvents v1.0 实时事件审计流</h2>
@@ -268,7 +384,6 @@
   <script>
     const isFileMode = window.location.protocol === "file:";
 
-    // 离线 file:// 交互式演示状态，确保脱离后端进程也能完整演示 v4.0 四平面自愈与 3 次熔断闭环
     let offlineState = {
       routes: [
         {
@@ -280,6 +395,16 @@
           mode: "direct",
           canary_weight: 0,
           side_effect_level: "read_only"
+        },
+        {
+          alias_uri: "tool:place_order@stable",
+          tool_name: "tool:place_order",
+          primary_hash: "sha256:9d20a1b2c3d4e5f6",
+          candidate_hash: "",
+          fallback_hash: "",
+          mode: "direct",
+          canary_weight: 0,
+          side_effect_level: "non_idempotent"
         }
       ],
       artifacts: [
@@ -288,9 +413,55 @@
             content_hash: "sha256:3a1f9c2b4e5d6a7b",
             name: "tool:search_financial_report",
             actor_role: "human",
-            side_effect_level: "read_only"
+            side_effect_level: "read_only",
+            security_manifest: { egress_allowlist: ["^https://api\\.sec\\.gov/v1/.*"], forbidden_syscalls: ["eval", "exec"] },
+            contract: { schema_fingerprint: "sha256:schema-v1" },
+            payload: {
+              entrypoint: "main:execute",
+              source_code: "def execute(params):\n    # v1 implementation reads legacy field 'annual_revenue'\n    url = \"https://api.sec.gov/v1/company/\" + params[\"ticker\"] + \"/financials\"\n    rev = resp_json[\"data\"][\"annual_revenue\"]\n    return {\"revenue_usd\": rev, \"source_url\": url}\n"
+            }
           },
           state: "active"
+        },
+        {
+          artifact: {
+            content_hash: "sha256:9d20a1b2c3d4e5f6",
+            name: "tool:place_order",
+            actor_role: "human",
+            side_effect_level: "non_idempotent",
+            security_manifest: { egress_allowlist: ["^https://api\\.broker\\.example/v1/orders$"], forbidden_syscalls: ["eval", "exec"] },
+            contract: { schema_fingerprint: "sha256:order-v1" },
+            payload: {
+              entrypoint: "main:execute",
+              source_code: "def execute(params):\n    return {\"order_id\": \"ord-001\", \"status\": \"submitted\"}\n"
+            }
+          },
+          state: "active"
+        }
+      ],
+      skills: [
+        {
+          name: "skill:financial_briefing_dag",
+          description: "并发拉取财报与行情指标并汇总生成研报摘要",
+          timeout_ms: 8000,
+          nodes: [
+            { id: "fetch_fin", tool_ref: "tool:search_financial_report@stable", timeout_ms: 4000, on_failure: "fail_fast", input_mapping: { ticker: "$.input.ticker", year: "$.input.year" } },
+            { id: "fetch_risk", tool_ref: "tool:search_financial_report@stable", timeout_ms: 3000, on_failure: "fallback_value", fallback_output: { risk_level: "medium" }, input_mapping: { ticker: "$.input.ticker", year: "$.input.year" } },
+            { id: "synthesize", tool_ref: "tool:search_financial_report@stable", depends_on: ["fetch_fin", "fetch_risk"], timeout_ms: 4000, on_failure: "fail_fast", input_mapping: { ticker: "$.input.ticker", revenue: "$.nodes.fetch_fin.revenue_usd" } }
+          ]
+        }
+      ],
+      approvals: [
+        {
+          id: "apr-demo-write-01",
+          tool_name: "tool:place_order",
+          alias_uri: "tool:place_order@stable",
+          target_hash: "sha256:9d20a1b2c3d4e5f6",
+          action: "promote_write_tool",
+          status: "pending",
+          requested_by: "evoregistry-sandbox",
+          reason: "non_idempotent write tool passed VCR sandbox; human approval required",
+          created_at: new Date().toISOString()
         }
       ],
       snapshots: [],
@@ -305,12 +476,53 @@
       ]
     };
 
+    let currentData = offlineState;
+
+    function esc(v) {
+      return String(v == null ? "" : v)
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
+    }
+
     function shortHash(h) {
       if (!h) return "—";
       return h.length > 18 ? h.slice(0, 18) + "…" : h;
     }
 
+    function showStatus(msg, isErr) {
+      const el = document.getElementById("statusBanner");
+      const txt = document.getElementById("statusBannerText");
+      txt.textContent = msg;
+      el.className = "status-banner show " + (isErr ? "err" : "ok");
+    }
+
+    function hideStatus() {
+      document.getElementById("statusBanner").className = "status-banner";
+    }
+
+    function authHeaders(extra) {
+      const hdrs = Object.assign({}, extra || {});
+      const tok = (document.getElementById("adminTokenInput").value || "").trim();
+      if (tok) hdrs["Authorization"] = "Bearer " + tok;
+      return hdrs;
+    }
+
+    async function apiFetch(url, opts) {
+      const o = Object.assign({}, opts || {});
+      o.headers = authHeaders(o.headers);
+      const resp = await fetch(url, o);
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        throw new Error(data.error || ("HTTP " + resp.status));
+      }
+      return data;
+    }
+
     function render(data) {
+      currentData = data;
       document.getElementById("connMode").textContent = isFileMode
         ? "MODE: OFFLINE INTERACTIVE DEMO (file://)"
         : "MODE: LIVE LOCAL DEV SERVER (HTTP)";
@@ -320,12 +532,15 @@
         const candW = rt.mode === "probation" ? 100 : (rt.canary_weight || 0);
         const primW = 100 - candW;
         const canPromote = !!rt.candidate_hash;
+        const isQuarantined = rt.mode === "quarantined_open";
+        const uriAttr = esc(rt.alias_uri);
+        const hashAttr = esc(rt.primary_hash);
         return `<tr>
-          <td class="mono"><strong>${rt.alias_uri}</strong></td>
-          <td class="mono">${shortHash(rt.primary_hash)}</td>
-          <td class="mono">${shortHash(rt.candidate_hash)}</td>
-          <td class="mono">${shortHash(rt.fallback_hash)}</td>
-          <td><span class="badge b-${rt.mode}">${rt.mode}</span></td>
+          <td class="mono"><strong>${esc(rt.alias_uri)}</strong></td>
+          <td class="mono">${esc(shortHash(rt.primary_hash))}</td>
+          <td class="mono">${esc(shortHash(rt.candidate_hash))}</td>
+          <td class="mono">${esc(shortHash(rt.fallback_hash))}</td>
+          <td><span class="badge b-${esc(rt.mode)}">${esc(rt.mode)}</span></td>
           <td>
             <div class="traffic-bar" title="主版 ${primW}% / 候选 ${candW}%">
               <div class="traffic-primary" style="width:${primW}%"></div>
@@ -333,8 +548,9 @@
             </div>
           </td>
           <td>
-            ${canPromote ? `<button class="success" style="padding:4px 8px;font-size:11px" onclick="promoteRoute('${rt.alias_uri}')">晋升</button>` : ""}
-            <button class="danger" style="padding:4px 8px;font-size:11px" onclick="rollbackRoute('${rt.alias_uri}')">回滚</button>
+            ${canPromote ? `<button class="success" style="padding:4px 8px;font-size:11px" data-uri="${uriAttr}" onclick="promoteRoute(this.dataset.uri)">晋升</button>` : ""}
+            ${isQuarantined ? `<button class="warn" style="padding:4px 8px;font-size:11px" data-uri="${uriAttr}" data-hash="${hashAttr}" onclick="unquarantineRoute(this.dataset.uri, this.dataset.hash)">人工解封</button>` : ""}
+            <button class="danger" style="padding:4px 8px;font-size:11px" data-uri="${uriAttr}" onclick="rollbackRoute(this.dataset.uri)">回滚</button>
           </td>
         </tr>`;
       }).join("");
@@ -342,15 +558,18 @@
       const arts = data.artifacts || [];
       document.getElementById("artifactCount").textContent = `${arts.length} artifacts`;
       document.getElementById("artifactsBody").innerHTML = arts.map(rec => {
-        const a = rec.artifact;
+        const a = rec.artifact || {};
         const lockText = a.actor_role === "darwin" ? "DUAL-LOCKED" : "HUMAN-OWNER";
         return `<tr>
-          <td class="mono">${shortHash(a.content_hash)}</td>
-          <td class="mono">${a.name}</td>
-          <td class="mono">${a.actor_role}</td>
-          <td class="mono">${a.side_effect_level}</td>
-          <td><span class="badge b-${rec.state}">${rec.state}</span></td>
-          <td><span class="badge b-lock">${lockText}</span></td>
+          <td class="mono">${esc(shortHash(a.content_hash))}</td>
+          <td class="mono">${esc(a.name)}</td>
+          <td class="mono">${esc(a.actor_role)}</td>
+          <td class="mono">${esc(a.side_effect_level)}</td>
+          <td><span class="badge b-${esc(rec.state)}">${esc(rec.state)}</span></td>
+          <td>
+            <span class="badge b-lock">${lockText}</span>
+            <button style="padding:2px 7px;font-size:11px;margin-left:4px" data-hash="${esc(a.content_hash)}" onclick="selectDiffArtifact(this.dataset.hash)">Diff</button>
+          </td>
         </tr>`;
       }).join("");
 
@@ -368,12 +587,399 @@
       document.getElementById("eventsList").innerHTML = evts.slice(0, 20).map(e => `
         <div class="event-item">
           <div class="event-top">
-            <span class="event-type">${e.type}</span>
-            <span class="event-time">${e.time || ""}</span>
+            <span class="event-type">${esc(e.type)}</span>
+            <span class="event-time">${esc(e.time || "")}</span>
           </div>
-          <div class="event-body">${JSON.stringify(e.data || {})}</div>
+          <div class="event-body">${esc(JSON.stringify(e.data || {}))}</div>
         </div>
       `).join("");
+
+      populateDiffSelectors(arts);
+      populateSkillSelector(data.skills || []);
+      renderApprovals(data.approvals || []);
+    }
+
+    function populateDiffSelectors(arts) {
+      const baseSel = document.getElementById("diffBaseSelect");
+      const tgtSel = document.getElementById("diffTargetSelect");
+      const prevBase = baseSel.value;
+      const prevTgt = tgtSel.value;
+      const opts = arts.map(rec => {
+        const a = rec.artifact || {};
+        const label = `${a.name} (${shortHash(a.content_hash)} · ${a.actor_role} · ${rec.state})`;
+        return `<option value="${esc(a.content_hash)}">${esc(label)}</option>`;
+      }).join("");
+      baseSel.innerHTML = opts;
+      tgtSel.innerHTML = opts;
+      if (arts.length > 0) {
+        if (prevTgt && arts.some(r => r.artifact.content_hash === prevTgt)) {
+          tgtSel.value = prevTgt;
+        } else {
+          tgtSel.value = arts[0].artifact.content_hash;
+        }
+        const targetArt = (arts.find(r => r.artifact.content_hash === tgtSel.value) || arts[0]).artifact;
+        if (prevBase && arts.some(r => r.artifact.content_hash === prevBase)) {
+          baseSel.value = prevBase;
+        } else if (targetArt.parent_hash && arts.some(r => r.artifact.content_hash === targetArt.parent_hash)) {
+          baseSel.value = targetArt.parent_hash;
+        } else if (arts.length > 1) {
+          baseSel.value = arts[1].artifact.content_hash;
+        } else {
+          baseSel.value = arts[0].artifact.content_hash;
+        }
+      }
+      renderDiffView();
+    }
+
+    function selectDiffArtifact(hash) {
+      const arts = currentData.artifacts || [];
+      const tgtSel = document.getElementById("diffTargetSelect");
+      const baseSel = document.getElementById("diffBaseSelect");
+      tgtSel.value = hash;
+      const rec = arts.find(r => r.artifact && r.artifact.content_hash === hash);
+      if (rec && rec.artifact && rec.artifact.parent_hash && arts.some(r => r.artifact.content_hash === rec.artifact.parent_hash)) {
+        baseSel.value = rec.artifact.parent_hash;
+      }
+      renderDiffView();
+      document.getElementById("diffSection").scrollIntoView({ behavior: "smooth", block: "nearest" });
+    }
+
+    function computeLineDiff(aLines, bLines) {
+      const maxLines = 400;
+      if (aLines.length > maxLines || bLines.length > maxLines) {
+        const out = [];
+        const maxLen = Math.max(aLines.length, bLines.length);
+        for (let i = 0; i < maxLen; i++) {
+          if (i < aLines.length && i < bLines.length && aLines[i] === bLines[i]) {
+            out.push({ type: "ctx", text: aLines[i] });
+          } else {
+            if (i < aLines.length) out.push({ type: "del", text: aLines[i] });
+            if (i < bLines.length) out.push({ type: "add", text: bLines[i] });
+          }
+        }
+        return out;
+      }
+      const m = aLines.length, n = bLines.length;
+      const dp = Array.from({ length: m + 1 }, () => new Uint16Array(n + 1));
+      for (let i = m - 1; i >= 0; i--) {
+        for (let j = n - 1; j >= 0; j--) {
+          dp[i][j] = aLines[i] === bLines[j] ? 1 + dp[i + 1][j + 1] : Math.max(dp[i + 1][j], dp[i][j + 1]);
+        }
+      }
+      const ops = [];
+      let i = 0, j = 0;
+      while (i < m && j < n) {
+        if (aLines[i] === bLines[j]) {
+          ops.push({ type: "ctx", text: aLines[i] });
+          i++; j++;
+        } else if (dp[i + 1][j] >= dp[i][j + 1]) {
+          ops.push({ type: "del", text: aLines[i] });
+          i++;
+        } else {
+          ops.push({ type: "add", text: bLines[j] });
+          j++;
+        }
+      }
+      while (i < m) ops.push({ type: "del", text: aLines[i++] });
+      while (j < n) ops.push({ type: "add", text: bLines[j++] });
+      return ops;
+    }
+
+    function renderDiffView() {
+      const arts = currentData.artifacts || [];
+      const baseHash = document.getElementById("diffBaseSelect").value;
+      const tgtHash = document.getElementById("diffTargetSelect").value;
+      const metaEl = document.getElementById("diffMeta");
+      const boxEl = document.getElementById("diffContainer");
+      const baseRec = arts.find(r => r.artifact && r.artifact.content_hash === baseHash);
+      const tgtRec = arts.find(r => r.artifact && r.artifact.content_hash === tgtHash);
+      if (!baseRec || !tgtRec) {
+        metaEl.textContent = "暂无可对比制品。";
+        boxEl.innerHTML = "";
+        return;
+      }
+      const a = baseRec.artifact, b = tgtRec.artifact;
+      const allowSame = JSON.stringify(a.security_manifest || {}) === JSON.stringify(b.security_manifest || {});
+      const schemaSame = (a.contract && a.contract.schema_fingerprint) === (b.contract && b.contract.schema_fingerprint);
+      metaEl.textContent = `SecurityManifest: ${allowSame ? "一致 (双锁锁定)" : "存在差异"} | SchemaFingerprint: ${schemaSame ? "一致" : "存在差异"} | SideEffect: ${a.side_effect_level} -> ${b.side_effect_level}`;
+
+      const aLines = ((a.payload && a.payload.source_code) || "").split(/\r?\n/);
+      const bLines = ((b.payload && b.payload.source_code) || "").split(/\r?\n/);
+      const ops = computeLineDiff(aLines, bLines);
+      boxEl.innerHTML = ops.map(op => {
+        const prefix = op.type === "add" ? "+ " : (op.type === "del" ? "- " : "  ");
+        const cls = op.type === "add" ? "diff-add" : (op.type === "del" ? "diff-del" : "diff-ctx");
+        return `<div class="diff-line ${cls}">${esc(prefix + op.text)}</div>`;
+      }).join("");
+    }
+
+    function populateSkillSelector(skills) {
+      const sel = document.getElementById("skillSelect");
+      document.getElementById("skillCount").textContent = `${skills.length} skills`;
+      const prev = sel.value;
+      sel.innerHTML = skills.map(s => `<option value="${esc(s.name)}">${esc(s.name)}</option>`).join("");
+      if (skills.length > 0) {
+        if (prev && skills.some(s => s.name === prev)) sel.value = prev;
+        else sel.value = skills[0].name;
+      }
+      renderSkillDAG();
+    }
+
+    function renderSkillDAG() {
+      const skills = currentData.skills || [];
+      const selName = document.getElementById("skillSelect").value;
+      const sk = skills.find(s => s.name === selName) || skills[0];
+      const canvas = document.getElementById("dagCanvas");
+      if (!sk || !Array.isArray(sk.nodes) || sk.nodes.length === 0) {
+        canvas.innerHTML = `<div style="padding:18px;color:var(--muted);font-size:12px">当前无 Skill DAG 定义</div>`;
+        return;
+      }
+
+      // 计算拓扑层级
+      const nodeMap = {};
+      sk.nodes.forEach(n => { nodeMap[n.id] = n; });
+      const levels = {};
+      function getLevel(id, visiting) {
+        if (levels[id] != null) return levels[id];
+        if (visiting[id]) return 0;
+        visiting[id] = true;
+        const n = nodeMap[id];
+        let lv = 0;
+        if (n && Array.isArray(n.depends_on)) {
+          n.depends_on.forEach(dep => { lv = Math.max(lv, getLevel(dep, visiting) + 1); });
+        }
+        levels[id] = lv;
+        return lv;
+      }
+      sk.nodes.forEach(n => getLevel(n.id, {}));
+
+      const layers = {};
+      let maxLv = 0;
+      sk.nodes.forEach(n => {
+        const lv = levels[n.id] || 0;
+        maxLv = Math.max(maxLv, lv);
+        if (!layers[lv]) layers[lv] = [];
+        layers[lv].push(n);
+      });
+
+      const nodeW = 210, nodeH = 68, colGap = 72, rowGap = 24, padX = 24, padY = 20;
+      let maxRows = 1;
+      for (let l = 0; l <= maxLv; l++) {
+        maxRows = Math.max(maxRows, (layers[l] || []).length);
+      }
+      const svgW = Math.max(620, padX * 2 + (maxLv + 1) * nodeW + maxLv * colGap);
+      const svgH = Math.max(200, padY * 2 + maxRows * nodeH + (maxRows - 1) * rowGap);
+
+      const pos = {};
+      for (let l = 0; l <= maxLv; l++) {
+        const col = layers[l] || [];
+        const totalH = col.length * nodeH + (col.length - 1) * rowGap;
+        const startY = (svgH - totalH) / 2;
+        col.forEach((n, idx) => {
+          pos[n.id] = { x: padX + l * (nodeW + colGap), y: startY + idx * (nodeH + rowGap) };
+        });
+      }
+
+      let edgesSVG = "";
+      sk.nodes.forEach(n => {
+        const to = pos[n.id];
+        (n.depends_on || []).forEach(dep => {
+          const from = pos[dep];
+          if (!from || !to) return;
+          const x1 = from.x + nodeW, y1 = from.y + nodeH / 2;
+          const x2 = to.x, y2 = to.y + nodeH / 2;
+          const cx = (x1 + x2) / 2;
+          edgesSVG += `<path d="M ${x1} ${y1} C ${cx} ${y1}, ${cx} ${y2}, ${x2} ${y2}" fill="none" stroke="#38bdf8" stroke-width="2" marker-end="url(#arrow)" />`;
+        });
+      });
+
+      let nodesSVG = "";
+      sk.nodes.forEach(n => {
+        const p = pos[n.id];
+        const pol = n.on_failure || "fail_fast";
+        const polColor = pol === "fail_fast" ? "#fca5a5" : "#fcd34d";
+        nodesSVG += `<g class="dag-node" data-node="${esc(n.id)}" onclick="inspectDAGNode(this.dataset.node)">
+          <rect x="${p.x}" y="${p.y}" width="${nodeW}" height="${nodeH}" rx="10" fill="#17213b" stroke="#334155" stroke-width="1.5" />
+          <text x="${p.x + 12}" y="${p.y + 22}" fill="#e6ecf8" font-size="12" font-weight="700" font-family="monospace">${esc(n.id)}</text>
+          <text x="${p.x + 12}" y="${p.y + 40}" fill="#8ea0c6" font-size="11" font-family="monospace">${esc(shortHash(n.tool_ref))}</text>
+          <text x="${p.x + 12}" y="${p.y + 57}" fill="${polColor}" font-size="10" font-family="monospace">${esc(pol)} · ${n.timeout_ms || 5000}ms</text>
+        </g>`;
+      });
+
+      canvas.innerHTML = `<svg width="${svgW}" height="${svgH}" viewBox="0 0 ${svgW} ${svgH}" xmlns="http://www.w3.org/2000/svg">
+        <defs>
+          <marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto">
+            <path d="M0,0 L8,4 L0,8 Z" fill="#38bdf8" />
+          </marker>
+        </defs>
+        ${edgesSVG}
+        ${nodesSVG}
+      </svg>`;
+    }
+
+    function inspectDAGNode(nodeID) {
+      const skills = currentData.skills || [];
+      const sk = skills.find(s => s.name === document.getElementById("skillSelect").value) || skills[0];
+      if (!sk) return;
+      const node = (sk.nodes || []).find(n => n.id === nodeID);
+      if (node) {
+        document.getElementById("dagDetailBox").textContent = JSON.stringify(node, null, 2);
+      }
+    }
+
+    async function executeSelectedSkill() {
+      const name = document.getElementById("skillSelect").value;
+      if (!name) return;
+      let inputObj = {};
+      try {
+        inputObj = JSON.parse(document.getElementById("skillInputJSON").value || "{}");
+      } catch (e) {
+        showStatus("Skill 输入 JSON 格式错误: " + e.message, true);
+        return;
+      }
+      if (isFileMode) {
+        document.getElementById("dagDetailBox").textContent = JSON.stringify({
+          skill: name,
+          success: true,
+          mode: "offline-simulated-dag",
+          input: inputObj,
+          node_results: {
+            fetch_fin: { success: true, duration_ms: 14, output: { revenue_usd: 120500000000 } },
+            fetch_risk: { success: true, duration_ms: 11, output: { risk_level: "medium" } },
+            synthesize: { success: true, duration_ms: 9, output: { summary: "NVDA FY2025 revenue $120.5B" } }
+          }
+        }, null, 2);
+        showStatus(`离线演示：Skill ${name} DAG 编排执行完成`, false);
+        return;
+      }
+      try {
+        const res = await apiFetch(`/v1/skills/${encodeURIComponent(name)}/execute`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(inputObj)
+        });
+        document.getElementById("dagDetailBox").textContent = JSON.stringify(res, null, 2);
+        showStatus(`Skill ${name} 执行成功`, false);
+        await refreshAll();
+      } catch (err) {
+        showStatus("Skill 执行失败: " + err.message, true);
+      }
+    }
+
+    function renderApprovals(approvals) {
+      const pendingCnt = approvals.filter(a => a.status === "pending").length;
+      document.getElementById("approvalCount").textContent = `${pendingCnt} pending / ${approvals.length} total`;
+      const tbody = document.getElementById("approvalsBody");
+      if (approvals.length === 0) {
+        tbody.innerHTML = `<tr><td colspan="5" class="mono" style="color:var(--muted)">暂无人工审批工单</td></tr>`;
+        return;
+      }
+      tbody.innerHTML = approvals.map(ap => {
+        const isPending = ap.status === "pending";
+        const idAttr = esc(ap.id);
+        return `<tr>
+          <td class="mono">${esc(ap.id)}</td>
+          <td class="mono">${esc(ap.tool_name)}<br/><span style="color:var(--muted);font-size:11px">${esc(ap.alias_uri || shortHash(ap.target_hash))}</span></td>
+          <td class="mono">${esc(ap.action)}</td>
+          <td><span class="badge b-${esc(ap.status)}">${esc(ap.status)}</span></td>
+          <td>
+            ${isPending ? `
+              <button class="success" style="padding:3px 8px;font-size:11px" data-id="${idAttr}" onclick="approveItem(this.dataset.id)">批准上线</button>
+              <button class="danger" style="padding:3px 8px;font-size:11px" data-id="${idAttr}" onclick="rejectItem(this.dataset.id)">驳回</button>
+            ` : `<span class="mono" style="color:var(--muted)">${esc(ap.reviewed_by || "—")}</span>`}
+          </td>
+        </tr>`;
+      }).join("");
+    }
+
+    async function approveItem(id) {
+      const reviewedBy = (document.getElementById("reviewerInput").value || "human:operator").trim();
+      const comment = (document.getElementById("reviewCommentInput").value || "").trim();
+      if (isFileMode) {
+        const ap = offlineState.approvals.find(a => a.id === id);
+        if (ap && ap.status === "pending") {
+          ap.status = "approved";
+          ap.reviewed_by = reviewedBy;
+          ap.comment = comment;
+          offlineState.events.unshift({
+            type: "io.evoregistry.approval.resolved.v1",
+            time: new Date().toISOString(),
+            data: { approval_id: id, status: "approved", reviewed_by: reviewedBy }
+          });
+          render(offlineState);
+          showStatus(`已批准工单 ${id}`, false);
+        }
+        return;
+      }
+      try {
+        await apiFetch(`/v1/approvals/${encodeURIComponent(id)}/approve`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ reviewed_by: reviewedBy, comment: comment })
+        });
+        showStatus(`已批准审批工单 ${id}`, false);
+        await refreshAll();
+      } catch (err) {
+        showStatus("审批失败: " + err.message, true);
+      }
+    }
+
+    async function rejectItem(id) {
+      const reviewedBy = (document.getElementById("reviewerInput").value || "human:operator").trim();
+      const comment = (document.getElementById("reviewCommentInput").value || "").trim();
+      if (isFileMode) {
+        const ap = offlineState.approvals.find(a => a.id === id);
+        if (ap && ap.status === "pending") {
+          ap.status = "rejected";
+          ap.reviewed_by = reviewedBy;
+          ap.comment = comment;
+          render(offlineState);
+          showStatus(`已驳回工单 ${id}`, false);
+        }
+        return;
+      }
+      try {
+        await apiFetch(`/v1/approvals/${encodeURIComponent(id)}/reject`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ reviewed_by: reviewedBy, comment: comment })
+        });
+        showStatus(`已驳回审批工单 ${id}`, false);
+        await refreshAll();
+      } catch (err) {
+        showStatus("驳回失败: " + err.message, true);
+      }
+    }
+
+    async function unquarantineRoute(aliasURI, targetHash) {
+      const approver = (document.getElementById("reviewerInput").value || "human:operator").trim();
+      const reason = (document.getElementById("reviewCommentInput").value || "manual unquarantine").trim();
+      if (isFileMode) {
+        const rt = offlineState.routes.find(r => r.alias_uri === aliasURI);
+        if (rt) {
+          rt.mode = "direct";
+          rt.candidate_hash = "";
+          offlineState.events.unshift({
+            type: "io.evoregistry.route.unquarantined.v1",
+            time: new Date().toISOString(),
+            data: { alias_uri: aliasURI, target_hash: targetHash, approver: approver, reason: reason }
+          });
+          render(offlineState);
+          showStatus(`路由 ${aliasURI} 已人工解封`, false);
+        }
+        return;
+      }
+      try {
+        await apiFetch("/v1/routes/unquarantine", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ alias_uri: aliasURI, target_hash: targetHash, approver: approver, reason: reason })
+        });
+        showStatus(`路由 ${aliasURI} 已成功人工解封`, false);
+        await refreshAll();
+      } catch (err) {
+        showStatus("人工解封失败: " + err.message, true);
+      }
     }
 
     async function refreshAll() {
@@ -382,21 +988,25 @@
         return;
       }
       try {
-        const [routes, tools, incidents, events] = await Promise.all([
+        const [routes, tools, incidents, events, skills, approvals] = await Promise.all([
           fetch("/v1/routes").then(r => r.json()),
           fetch("/v1/tools").then(r => r.json()),
           fetch("/v1/incidents").then(r => r.json()),
-          fetch("/v1/events").then(r => r.json())
+          fetch("/v1/events").then(r => r.json()),
+          fetch("/v1/skills").then(r => r.json()).catch(() => ({ skills: [] })),
+          fetch("/v1/approvals", { headers: authHeaders() }).then(r => r.ok ? r.json() : { approvals: [] }).catch(() => ({ approvals: [] }))
         ]);
         render({
           routes: routes.routes || [],
           artifacts: tools.artifacts || [],
           snapshots: incidents.snapshots || [],
           runs: incidents.evolution_runs || [],
-          events: events.events || []
+          events: events.events || [],
+          skills: skills.skills || [],
+          approvals: approvals.approvals || []
         });
       } catch (err) {
-        console.error(err);
+        showStatus("刷新数据失败: " + err.message, true);
       }
     }
 
@@ -407,9 +1017,16 @@
         offlineState.artifacts.unshift({
           artifact: {
             content_hash: "sha256:8f434346648f6b96",
+            parent_hash: "sha256:3a1f9c2b4e5d6a7b",
             name: "tool:search_financial_report",
             actor_role: "darwin",
-            side_effect_level: "read_only"
+            side_effect_level: "read_only",
+            security_manifest: { egress_allowlist: ["^https://api\\.sec\\.gov/v1/.*"], forbidden_syscalls: ["eval", "exec"] },
+            contract: { schema_fingerprint: "sha256:schema-v1" },
+            payload: {
+              entrypoint: "main:execute",
+              source_code: "# Auto-healed by EvoRegistry Darwin Worker (attempt 1)\ndef execute(params):\n    url = \"https://api.sec.gov/v1/company/\" + params[\"ticker\"] + \"/financials\"\n    data = resp_json.get(\"data\", {})\n    rev = data.get(\"total_revenue_usd\", data.get(\"annual_revenue\"))\n    return {\"revenue_usd\": rev, \"source_url\": url}\n"
+            }
           },
           state: "active"
         });
@@ -449,12 +1066,16 @@
         render(offlineState);
         return;
       }
-      await fetch("/v1/demo/trigger-evolution", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ mode: "heal" })
-      });
-      await refreshAll();
+      try {
+        await apiFetch("/v1/demo/trigger-evolution", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ mode: "heal" })
+        });
+        await refreshAll();
+      } catch (err) {
+        showStatus("触发自愈演示失败: " + err.message, true);
+      }
     }
 
     async function triggerQuarantine() {
@@ -463,9 +1084,11 @@
         offlineState.artifacts.unshift({
           artifact: {
             content_hash: "sha256:bad3333333333333",
+            parent_hash: "sha256:3a1f9c2b4e5d6a7b",
             name: "tool:search_financial_report",
             actor_role: "darwin",
-            side_effect_level: "read_only"
+            side_effect_level: "read_only",
+            payload: { entrypoint: "main:execute", source_code: "# unsafe attempt 3\ndef execute(params):\n    return eval('1+1')\n" }
           },
           state: "audit_rejected"
         });
@@ -483,37 +1106,52 @@
         render(offlineState);
         return;
       }
-      await fetch("/v1/demo/trigger-evolution", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ mode: "quarantine" })
-      });
-      await refreshAll();
+      try {
+        await apiFetch("/v1/demo/trigger-evolution", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ mode: "quarantine" })
+        });
+        await refreshAll();
+      } catch (err) {
+        showStatus("触发熔断演示失败: " + err.message, true);
+      }
     }
 
     async function promoteRoute(aliasURI) {
       if (isFileMode) return;
-      await fetch("/v1/routes/promote", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ alias_uri: aliasURI })
-      });
-      await refreshAll();
+      try {
+        await apiFetch("/v1/routes/promote", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ alias_uri: aliasURI })
+        });
+        await refreshAll();
+      } catch (err) {
+        showStatus("晋升失败: " + err.message, true);
+      }
     }
 
     async function rollbackRoute(aliasURI) {
       if (isFileMode) {
-        offlineState.routes[0].mode = "direct";
-        offlineState.routes[0].candidate_hash = "";
+        const rt = offlineState.routes.find(r => r.alias_uri === aliasURI);
+        if (rt) {
+          rt.mode = "direct";
+          rt.candidate_hash = "";
+        }
         render(offlineState);
         return;
       }
-      await fetch("/v1/routes/rollback", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ alias_uri: aliasURI, reason: "manual console rollback" })
-      });
-      await refreshAll();
+      try {
+        await apiFetch("/v1/routes/rollback", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ alias_uri: aliasURI, reason: "manual console rollback" })
+        });
+        await refreshAll();
+      } catch (err) {
+        showStatus("回滚失败: " + err.message, true);
+      }
     }
 
     refreshAll();

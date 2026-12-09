@@ -1427,3 +1427,31 @@ func TestPersistentVCRAndHumanApprovalUnquarantineWorkflow(t *testing.T) {
 		t.Fatalf("expected 400 on malformed JSON approve body, got %d", badAprW.Code)
 	}
 }
+
+func TestEmbeddedConsoleZeroExternalDepsAndSyntax(t *testing.T) {
+	html := string(console.IndexHTML)
+	if strings.Contains(html, "<script src=") || strings.Contains(html, "<link href=\"http") || strings.Contains(html, "https://cdn") {
+		t.Fatal("console index.html must remain 100% zero-external-link")
+	}
+	for _, marker := range []string{"diffSection", "computeLineDiff", "dagSection", "renderSkillDAG", "approvalSection", "unquarantineRoute", "approveItem"} {
+		if !strings.Contains(html, marker) {
+			t.Fatalf("console index.html missing expected P3-05 feature marker %q", marker)
+		}
+	}
+
+	start := strings.Index(html, "<script>")
+	end := strings.LastIndex(html, "</script>")
+	if start < 0 || end <= start {
+		t.Fatal("missing inline <script> block in console index.html")
+	}
+	js := html[start+len("<script>") : end]
+	if nodeBin, err := exec.LookPath("node"); err == nil {
+		tmpJS := filepath.Join(t.TempDir(), "console_check.js")
+		if err := os.WriteFile(tmpJS, []byte(js), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if out, err := exec.Command(nodeBin, "--check", tmpJS).CombinedOutput(); err != nil {
+			t.Fatalf("console JS syntax check failed: %v\n%s", err, string(out))
+		}
+	}
+}

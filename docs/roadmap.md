@@ -1,7 +1,7 @@
 # EvoRegistry（智体工具舱）项目演进路线图与实时任务进度总表 (Roadmap)
 
 **文档定位**：项目全局演进路线图与单一权威任务进度账本（Single Source of Truth）  
-**最后更新时间**：2026-12-06  
+**最后更新时间**：2026-12-09  
 **关联核心文档**：
 - 原始产品规格（v3.1）：[evoregistry_v0.0.1_prd.md](file:///D:/vscode/AI/Evoregistry/docs/evoregistry_v0.0.1_prd.md)
 - v4.0 架构重构与技术栈决策：[architecture_v4_redesign.md](file:///D:/vscode/AI/Evoregistry/docs/architecture_v4_redesign.md)
@@ -32,7 +32,7 @@ flowchart LR
     P0["Phase 0: 架构重构与骨架基线<br/>v0.0.1-skeleton (✅ 100%)"]
     P1["Phase 1: MVP 生产就绪硬化<br/>v0.1.0-mvp (✅ 100%)"]
     P2["Phase 2: 持久化与容器隔离<br/>v0.2.0 (✅ 100%)"]
-    P3["Phase 3: 分布式云原生自治<br/>v0.3.0 (🚧 进行中)"]
+    P3["Phase 3: 分布式云原生自治<br/>v0.3.0 (✅ 100%)"]
     P4["Phase 4: 企业生态与 GA<br/>v1.0.0 (⏳ 待启动)"]
 
     P0 --> P1 --> P2 --> P3 --> P4
@@ -40,7 +40,7 @@ flowchart LR
     style P0 fill:#14532d,stroke:#22c55e,color:#dcfce7
     style P1 fill:#14532d,stroke:#22c55e,color:#dcfce7
     style P2 fill:#14532d,stroke:#22c55e,color:#dcfce7
-    style P3 fill:#1e293b,stroke:#64748b,color:#cbd5e1
+    style P3 fill:#14532d,stroke:#22c55e,color:#dcfce7
     style P4 fill:#1e293b,stroke:#64748b,color:#cbd5e1
 ```
 
@@ -49,7 +49,7 @@ flowchart LR
 | **Phase 0** | `v0.0.1-skeleton` | PRD 诊断、v4.0 四平面重构、技术栈 ADR 与零依赖可编译测试全链路骨架 | **100% (10/10)** | `✅ 已完成` | `go vet` / `go test` 全绿，端到端自愈与 3 次熔断闭环通过 |
 | **Phase 1** | `v0.1.0-mvp` | MVP 核心工程硬化（真实子进程执行、透明 Egress 代理、真实 LLM HTTP 适配、压测基线） | **100% (12/12)** | `✅ 已完成` | 单二进制 `--dev` 接入真实 Python 工具与 LLM 跑通完整自愈，路由 `P99 < 1ms` |
 | **Phase 2** | `v0.2.0` | 关系型持久化（SQLite/PG）、Tier 1 容器沙盒、完整 Skill DAG 并行编排、MCP SSE 推送 | **100% (6/6)** | `✅ 已完成` | 支持重启强持久、Docker 容器隔离回放与多节点 DAG 调度 |
-| **Phase 3** | `v0.3.0` | NATS/Webhook 分布式事件总线、六服务独立拆分布署、分布式演化互斥锁与预算治理 | **80% (4/5)** | `🚧 进行中` | 多副本高可用集群压测通过，防并发造物风暴与成本封顶生效 |
+| **Phase 3** | `v0.3.0` | NATS/Webhook 分布式事件总线、六服务独立拆分布署、分布式演化互斥锁与预算治理 | **100% (5/5)** | `✅ 已完成` | 多副本高可用集群压测通过，防并发造物风暴与成本封顶生效 |
 | **Phase 4** | `v1.0.0` | Tier 2 Firecracker/Wasmtime 微虚拟机、BYO 企业 Webhook 双向验签、多租户 RBAC 与 Helm GA | **0% (0/5)** | `⏳ 待启动` | 满足 `99.99%` 路由 SLA、`MTTR-Rollback < 500ms` 与安全红蓝渗透审计 |
 
 ---
@@ -102,13 +102,13 @@ flowchart LR
 
 ---
 
-### Phase 3：分布式云原生拆分与高阶自治治理 (`v0.3.0`) — `🚧 进行中 (4/5)`
+### Phase 3：分布式云原生拆分与高阶自治治理 (`v0.3.0`) — `✅ 已完成 (5/5)`
 
 - [x] **P3-01** `✅ 已完成 (2026-12-09)`：纯 Go MIT 自研实现 PostgreSQL v3 线协议驱动（SCRAM-SHA-256/MD5/TLS/扩展查询）、NATS Core/JetStream 线协议总线与 HTTP Webhook 总线（HMAC 验签/SSRF 防护/幂等去重）、`SQLStore` 跨副本 Outbox 原子租约与 `Router` 多副本实时同步 → [driver.go](file:///D:/vscode/AI/Evoregistry/internal/store/pgwire/driver.go)、[nats_bus.go](file:///D:/vscode/AI/Evoregistry/internal/events/nats_bus.go)、[webhook_bus.go](file:///D:/vscode/AI/Evoregistry/internal/events/webhook_bus.go)、[sql_store.go](file:///D:/vscode/AI/Evoregistry/internal/store/sql_store.go)
 - [x] **P3-02** `✅ 已完成 (2026-12-09)`：打通 `core` / `runtime` / `gateway` / `sandbox` / `telemetry` / `worker` 六个微服务子命令的完整远程 HTTP/Webhook RPC 通信与 [docker-compose.yml](file:///D:/vscode/AI/Evoregistry/deployments/docker-compose.yml) / [Dockerfile](file:///D:/vscode/AI/Evoregistry/Dockerfile) 生产级联调 → [services.go](file:///D:/vscode/AI/Evoregistry/internal/cluster/services.go)、[remote_store.go](file:///D:/vscode/AI/Evoregistry/internal/cluster/remote_store.go)、[cluster_test.go](file:///D:/vscode/AI/Evoregistry/internal/cluster/cluster_test.go)
 - [x] **P3-03** `✅ 已完成 (2026-12-09)`：升级 Darwin 演化互斥锁为分布式锁（`PostgresAdvisoryLocker` 与纯 Go MIT RESP2 `RedisRedlock`），实现固定分钟分桶 + `Reserve`/`Settle` 全局 Token 与成本预算守卫及 `policy.Engine` 滑动窗口限流/去重 → [locker.go](file:///D:/vscode/AI/Evoregistry/internal/darwin/locker.go)、[redis_redlock.go](file:///D:/vscode/AI/Evoregistry/internal/darwin/redis_redlock.go)、[budget.go](file:///D:/vscode/AI/Evoregistry/internal/darwin/budget.go)、[engine.go](file:///D:/vscode/AI/Evoregistry/internal/policy/engine.go)
 - [x] **P3-04** `✅ 已完成 (2026-12-09)`：实现跨重启持久化与头/URL 凭据脱敏的 VCR 录制回放库（沙盒写操作未命中 Fail-Closed）、`non_idempotent` 写工具人工审批门禁与 `quarantined_open` 人工解封工作流（含鉴权、防跨工具替换与全存储后端覆盖） → [proxy.go](file:///D:/vscode/AI/Evoregistry/internal/egress/proxy.go)、[runner.go](file:///D:/vscode/AI/Evoregistry/internal/sandbox/runner.go)、[router.go](file:///D:/vscode/AI/Evoregistry/internal/alias/router.go)、[bootstrap.go](file:///D:/vscode/AI/Evoregistry/internal/app/bootstrap.go)
-- [-] **P3-05** `🚧 进行中`：控制台升级支持制品代码 Diff 对比视图、Skill DAG 拓扑可视化与人工审批按钮
+- [x] **P3-05** `✅ 已完成 (2026-12-09)`：控制台升级支持制品代码行级 Diff 对比视图（前后缀剥离 LCS + 行号 + `SecurityManifest` 规范化对比）、纯 SVG Skill DAG 拓扑可视化（环/悬空依赖告警、节点执行与详情检视）及人工审批/熔断解封操作台（防重复提交、目标哈希选择、`401/403` 鉴权提示与 `file://` 离线双模对齐） → [index.html](file:///D:/vscode/AI/Evoregistry/web/console/index.html)、[bootstrap_test.go](file:///D:/vscode/AI/Evoregistry/internal/app/bootstrap_test.go)
 
 ---
 
@@ -145,3 +145,4 @@ flowchart LR
 | `2026-12-09` | `P3-02` | 打通 `core` / `runtime` / `gateway` / `sandbox` / `telemetry` / `worker` 六微服务真实 HTTP/Webhook RPC 通信（`RemoteStore`/`RemoteEventBus`/`RemoteExecutor`/`RemoteTelemetryRecorder`）、默认 Fail-Closed 内部鉴权、5xx 传输错误快照隔离、多阶段零依赖 `Dockerfile` 与 `docker-compose.yml` 编排，通过六服务全链路自愈与 3 次熔断集成测试及独立子 agent 审查与 14 项修复 | `✅ 已完成` |
 | `2026-12-09` | `P3-03` | 实现 `PostgresAdvisoryLocker`（SHA-256 折叠锁 ID、取消上下文安全解锁）与纯 Go MIT RESP2 多节点 `RedisRedlock`（并发多数派抢占、失败自动回滚）、1440 分钟分桶 + `Reserve`/`Settle` 消解 TOCTOU 的 `BudgetGuard`、OpenAI/Anthropic 用量采集及 `policy.Engine` 告警限流去重，通过独立子 agent 审查与全部 11 项修复 | `✅ 已完成` |
 | `2026-12-09` | `P3-04` | 实现跨重启持久化 VCR 库（URL Query 与敏感头脱敏落盘、写操作未命中 Fail-Closed）、`non_idempotent` 写工具确定性审批门禁、熔断路由 `Unquarantine` 人工解封（含防跨工具替换、鉴权兜底、先落盘后切换回滚保护与集群 `SandboxService` VCR Egress 注入），通过独立子 agent 审查与全部 15 项修复 | `✅ 已完成` |
+| `2026-12-09` | `P3-05` | 升级零外链单文件控制台（纯原生前后缀优化 LCS 行级 Diff 与行号、纯 SVG Skill DAG 拓扑与环/缺失依赖告警、人工审批队列与可选目标哈希熔断解封、Admin Token 鉴权错误提示、防重复提交与离线双模同步），并通过独立子 agent 审查与全部 13 项修复，Phase 3 100% 收口 | `✅ 已完成` |

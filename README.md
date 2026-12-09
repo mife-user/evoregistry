@@ -25,7 +25,8 @@
 - [x] **Phase 0 (`v0.0.1-skeleton`)**：PRD 深度评估、v4.0 四平面架构重构、Go 单二进制骨架、全量单测与端到端自愈/3 次熔断闭环验证 —— **`✅ 已完成 (100%)`**
 - [x] **Phase 1 (`v0.1.0-mvp`)**：MVP 生产硬化（跨平台 Python/Node 受限子进程执行器、HTTP/HTTPS CONNECT 透明 Egress 代理、OpenAI/Anthropic HTTP LLMProvider、隔离态 Python AST 审计、WAL/Outbox 重放与 SLO 压测） —— **`✅ 已完成 (100%)`**
 - [x] **Phase 2 (`v0.2.0`)**：100% 纯 Go MIT 零依赖实现 6+1 关系型 DDL/`SQLStore`/崩溃安全 `EmbeddedStore` 与 YAML 1.2 解析器（`P2-01` ✅）、Transactional Outbox 后台补偿与死信队列（`P2-02` ✅）、纯 Go 严格 JSON Schema Draft 2020-12 校验器及三平面集成（`P2-03` ✅）、Tier 1 Docker/Podman `ContainerDriver`（`P2-04` ✅）、Skill DAG 并发编排与 JSONPath 引擎（`P2-05` ✅）、MCP Streamable HTTP / SSE 长连接推送（`P2-06` ✅） —— **`✅ 已完成 (100%, 6/6)`**
-- [ ] **Phase 3 ~ 4 (`v0.3.0 ~ v1.0.0`)**：NATS 分布式云原生拆分布署、Firecracker MicroVM 与企业级 GA —— **`⏳ 待启动`**
+- [x] **Phase 3 (`v0.3.0`)**：100% 纯 Go MIT 零依赖实现 PG v3 线协议与 NATS/Webhook 分布式事件总线（`P3-01` ✅）、六微服务 HTTP/Webhook RPC 拆分布署与 Docker Compose 编排（`P3-02` ✅）、Postgres Advisory Lock / RESP2 Redis Redlock 分布式演化互斥锁与 `BudgetGuard`（`P3-03` ✅）、跨重启脱敏 VCR 库与 `non_idempotent` 审批/人工解封工作流（`P3-04` ✅）、零外链单文件控制台 Diff/DAG/人工审批升级（`P3-05` ✅） —— **`✅ 已完成 (100%, 5/5)`**
+- [ ] **Phase 4 (`v1.0.0`)**：Tier 2 Firecracker/Wasmtime MicroVM、企业 BYO Webhook 双向验签、多租户 RBAC 与 Helm GA —— **`⏳ 待启动`**
 
 ---
 

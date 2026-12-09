@@ -8,9 +8,11 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/evoregistry/evoregistry/internal/alias"
 	"github.com/evoregistry/evoregistry/internal/config"
 	"github.com/evoregistry/evoregistry/internal/darwin"
 	"github.com/evoregistry/evoregistry/internal/mcp"
@@ -308,4 +310,80 @@ func TestSixServiceClusterThreeStrikeQuarantine(t *testing.T) {
 		time.Sleep(25 * time.Millisecond)
 	}
 	t.Fatalf("expected 3-strike quarantine in 6-service cluster, routes=%+v runs=%+v", c.core.Store.ListRoutes(), c.core.Store.ListEvolutionRuns())
+}
+
+func TestClusterFailClosedTrailingJSONAndRemoteStoreErrorIsolation(t *testing.T) {
+	// 1. InternalToken 为空且 AllowInsecureNoAuth=false 时，内部端点与无签名事件入站必须 401 Fail-Closed
+	coreSvc, err := NewCoreService(CoreServiceConfig{
+		Config: config.DefaultDevConfig(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer coreSvc.Close(context.Background())
+
+	req := httptest.NewRequest(http.MethodGet, "/v1/internal/store/artifacts", nil)
+	rec := httptest.NewRecorder()
+	coreSvc.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 fail-closed without internal token, got %d", rec.Code)
+	}
+
+	evReq := httptest.NewRequest(http.MethodPost, "/v1/events/ingest", strings.NewReader(`{"id":"1","type":"t"}`))
+	evRec := httptest.NewRecorder()
+	coreSvc.Handler().ServeHTTP(evRec, evReq)
+	if evRec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 fail-closed on /v1/events/ingest without secrets, got %d", evRec.Code)
+	}
+
+	// 2. 尾部多余 JSON 必须被 400 拒绝
+	rtSvc, err := NewRuntimeService(RuntimeServiceConfig{
+		ExecutorMode:  "mock",
+		InternalToken: "tok-1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rtSvc.Close(context.Background())
+	badBodyReq := httptest.NewRequest(http.MethodPost, "/v1/execute", strings.NewReader(`{"artifact":{"name":"a"}}{"extra":1}`))
+	badBodyReq.Header.Set("Authorization", "Bearer tok-1")
+	badBodyRec := httptest.NewRecorder()
+	rtSvc.Handler().ServeHTTP(badBodyRec, badBodyReq)
+	if badBodyRec.Code != http.StatusBadRequest || !strings.Contains(badBodyRec.Body.String(), "trailing") {
+		t.Fatalf("expected 400 trailing JSON rejection, got %d %s", badBodyRec.Code, badBodyRec.Body.String())
+	}
+
+	// 3. RemoteStore 遇到 503 时，Router.SyncFromStore 必须保留既有健康路由快照，不清空全量路由
+	mesh := newMeshTransport()
+	var failRoutes atomic.Bool
+	mesh.register("core.err", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if failRoutes.Load() {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "core restarting"})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"routes": []v1.AliasRoute{
+				{
+					AliasURI:    "tool:demo@stable",
+					ToolName:    "tool:demo",
+					PrimaryHash: "sha256:v1",
+					Mode:        string(model.RouteModeDirect),
+				},
+			},
+		})
+	}))
+
+	rs := NewRemoteStore("http://core.err", "tok", &http.Client{Timeout: 2 * time.Second, Transport: mesh})
+	router := alias.NewRouter(rs, nil)
+	dec, err := router.Resolve("tool:demo@stable")
+	if err != nil || dec.TargetHash != "sha256:v1" {
+		t.Fatalf("expected initial route resolved, got dec=%+v err=%v", dec, err)
+	}
+
+	failRoutes.Store(true)
+	router.SyncFromStore()
+	decAfter, err := router.Resolve("tool:demo@stable")
+	if err != nil || decAfter.TargetHash != "sha256:v1" {
+		t.Fatalf("expected router to keep healthy snapshot when RemoteStore returns 503, got dec=%+v err=%v", decAfter, err)
+	}
 }

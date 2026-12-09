@@ -65,9 +65,13 @@ func (c httpCaller) doJSON(ctx context.Context, method, path string, reqBody any
 	}
 	defer resp.Body.Close()
 
-	rawResp, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
+	const maxRespBytes = 16 << 20
+	rawResp, err := io.ReadAll(io.LimitReader(resp.Body, maxRespBytes+1))
 	if err != nil {
 		return resp.StatusCode, "", err
+	}
+	if len(rawResp) > maxRespBytes {
+		return resp.StatusCode, "", fmt.Errorf("response body exceeds %d bytes limit", maxRespBytes)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		var errPayload struct {
@@ -107,6 +111,9 @@ func (s *RemoteStore) PutArtifact(rec store.ArtifactRecord, outbox *cloudevents.
 }
 
 func (s *RemoteStore) GetArtifact(contentHash string) (store.ArtifactRecord, bool) {
+	if strings.TrimSpace(contentHash) == "" {
+		return store.ArtifactRecord{}, false
+	}
 	var rec store.ArtifactRecord
 	status, _, err := s.caller.doJSON(context.Background(), http.MethodGet, "/v1/internal/store/artifacts/"+url.PathEscape(contentHash), nil, &rec)
 	if err != nil || status == http.StatusNotFound {
@@ -126,6 +133,9 @@ func (s *RemoteStore) ListArtifacts() []store.ArtifactRecord {
 }
 
 func (s *RemoteStore) UpdateArtifactState(contentHash string, to model.ArtifactState, att *v1.Attestation, outbox *cloudevents.Event) (store.ArtifactRecord, error) {
+	if strings.TrimSpace(contentHash) == "" {
+		return store.ArtifactRecord{}, errors.New("content_hash is required")
+	}
 	var rec store.ArtifactRecord
 	status, msg, err := s.caller.doJSON(context.Background(), http.MethodPost, "/v1/internal/store/artifacts/"+url.PathEscape(contentHash)+"/state", updateArtifactStateReq{
 		To:     to,
@@ -142,6 +152,9 @@ func (s *RemoteStore) UpdateArtifactState(contentHash string, to model.ArtifactS
 }
 
 func (s *RemoteStore) ListAttestations(contentHash string) []v1.Attestation {
+	if strings.TrimSpace(contentHash) == "" {
+		return nil
+	}
 	var resp struct {
 		Attestations []v1.Attestation `json:"attestations"`
 	}
@@ -157,22 +170,46 @@ func (s *RemoteStore) PutRoute(route v1.AliasRoute) error {
 }
 
 func (s *RemoteStore) GetRoute(aliasURI string) (v1.AliasRoute, bool) {
-	var rt v1.AliasRoute
-	status, _, err := s.caller.doJSON(context.Background(), http.MethodGet, "/v1/internal/store/routes/by-uri?uri="+url.QueryEscape(aliasURI), nil, &rt)
-	if err != nil || status == http.StatusNotFound {
+	rt, ok, err := s.GetRouteErr(aliasURI)
+	if err != nil || !ok {
 		return v1.AliasRoute{}, false
 	}
 	return rt, true
 }
 
+// GetRouteErr 区分 404 未找到与传输/服务端错误，避免 Router 回退陈旧快照覆盖最新路由。
+func (s *RemoteStore) GetRouteErr(aliasURI string) (v1.AliasRoute, bool, error) {
+	if strings.TrimSpace(aliasURI) == "" {
+		return v1.AliasRoute{}, false, nil
+	}
+	var rt v1.AliasRoute
+	status, _, err := s.caller.doJSON(context.Background(), http.MethodGet, "/v1/internal/store/routes/by-uri?uri="+url.QueryEscape(aliasURI), nil, &rt)
+	if status == http.StatusNotFound {
+		return v1.AliasRoute{}, false, nil
+	}
+	if err != nil {
+		return v1.AliasRoute{}, false, err
+	}
+	return rt, true, nil
+}
+
 func (s *RemoteStore) ListRoutes() []v1.AliasRoute {
+	routes, err := s.ListRoutesErr()
+	if err != nil {
+		return nil
+	}
+	return routes
+}
+
+// ListRoutesErr 区分空路由与传输/服务端错误，避免 Core 短暂不可达清空 Router 快照。
+func (s *RemoteStore) ListRoutesErr() ([]v1.AliasRoute, error) {
 	var resp struct {
 		Routes []v1.AliasRoute `json:"routes"`
 	}
 	if _, _, err := s.caller.doJSON(context.Background(), http.MethodGet, "/v1/internal/store/routes", nil, &resp); err != nil {
-		return nil
+		return nil, err
 	}
-	return resp.Routes
+	return resp.Routes, nil
 }
 
 func (s *RemoteStore) PutSnapshot(snap v1.ForensicSnapshot) error {
@@ -181,6 +218,9 @@ func (s *RemoteStore) PutSnapshot(snap v1.ForensicSnapshot) error {
 }
 
 func (s *RemoteStore) GetSnapshot(incidentID string) (v1.ForensicSnapshot, bool) {
+	if strings.TrimSpace(incidentID) == "" {
+		return v1.ForensicSnapshot{}, false
+	}
 	var snap v1.ForensicSnapshot
 	status, _, err := s.caller.doJSON(context.Background(), http.MethodGet, "/v1/internal/store/snapshots/"+url.PathEscape(incidentID), nil, &snap)
 	if err != nil || status == http.StatusNotFound {
@@ -190,6 +230,9 @@ func (s *RemoteStore) GetSnapshot(incidentID string) (v1.ForensicSnapshot, bool)
 }
 
 func (s *RemoteStore) LatestSnapshotForHash(failedHash string) (v1.ForensicSnapshot, bool) {
+	if strings.TrimSpace(failedHash) == "" {
+		return v1.ForensicSnapshot{}, false
+	}
 	var snap v1.ForensicSnapshot
 	status, _, err := s.caller.doJSON(context.Background(), http.MethodGet, "/v1/internal/store/snapshots/latest?hash="+url.QueryEscape(failedHash), nil, &snap)
 	if err != nil || status == http.StatusNotFound {
@@ -214,6 +257,9 @@ func (s *RemoteStore) PutEvolutionRun(run v1.EvolutionRun) error {
 }
 
 func (s *RemoteStore) GetEvolutionRun(runID string) (v1.EvolutionRun, bool) {
+	if strings.TrimSpace(runID) == "" {
+		return v1.EvolutionRun{}, false
+	}
 	var run v1.EvolutionRun
 	status, _, err := s.caller.doJSON(context.Background(), http.MethodGet, "/v1/internal/store/evolution-runs/"+url.PathEscape(runID), nil, &run)
 	if err != nil || status == http.StatusNotFound {
@@ -238,6 +284,9 @@ func (s *RemoteStore) PutSkill(skill v1.SkillSpec) error {
 }
 
 func (s *RemoteStore) GetSkill(name string) (v1.SkillSpec, bool) {
+	if strings.TrimSpace(name) == "" {
+		return v1.SkillSpec{}, false
+	}
 	var sk v1.SkillSpec
 	status, _, err := s.caller.doJSON(context.Background(), http.MethodGet, "/v1/internal/store/skills/"+url.PathEscape(name), nil, &sk)
 	if err != nil || status == http.StatusNotFound {
@@ -267,6 +316,9 @@ func (s *RemoteStore) ListOutbox() []store.OutboxRecord {
 }
 
 func (s *RemoteStore) GetOutbox(eventID string) (store.OutboxRecord, bool) {
+	if strings.TrimSpace(eventID) == "" {
+		return store.OutboxRecord{}, false
+	}
 	var rec store.OutboxRecord
 	status, _, err := s.caller.doJSON(context.Background(), http.MethodGet, "/v1/internal/store/outbox/"+url.PathEscape(eventID), nil, &rec)
 	if err != nil || status == http.StatusNotFound {

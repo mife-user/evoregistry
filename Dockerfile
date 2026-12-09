@@ -12,7 +12,8 @@ COPY configs ./configs
 RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/evoregistry ./cmd/evoregistry
 
 FROM alpine:3.21
-RUN apk add --no-cache ca-certificates python3 nodejs && adduser -D -u 10001 evoregistry
+RUN apk add --no-cache ca-certificates python3 nodejs && adduser -D -u 10001 evoregistry \
+    && mkdir -p /data/embedded && chown -R evoregistry:evoregistry /data
 WORKDIR /app
 COPY --from=builder /out/evoregistry /usr/local/bin/evoregistry
 COPY configs /app/configs

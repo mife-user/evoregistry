@@ -45,6 +45,7 @@ type WebhookConfig struct {
 	SigningSecret        string
 	DisableLocalDispatch bool
 	BlockPrivateIPs      bool
+	BlockLinkLocal       bool
 	MaxKeep              int
 	DedupWindow          time.Duration
 	HTTPClient           *http.Client
@@ -84,7 +85,7 @@ func NewWebhookBus(cfg WebhookConfig) (*WebhookBus, error) {
 	client := cfg.HTTPClient
 	if client == nil {
 		tr := http.DefaultTransport.(*http.Transport).Clone()
-		if cfg.BlockPrivateIPs {
+		if cfg.BlockPrivateIPs || cfg.BlockLinkLocal {
 			dialer := &net.Dialer{Timeout: defaultWebhookExpiry}
 			tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
 				host, port, err := net.SplitHostPort(addr)
@@ -96,8 +97,11 @@ func NewWebhookBus(cfg WebhookConfig) (*WebhookBus, error) {
 					return nil, err
 				}
 				for _, ip := range ips {
-					if isBlockedWebhookIP(ip.IP) {
+					if cfg.BlockPrivateIPs && isBlockedWebhookIP(ip.IP) {
 						return nil, fmt.Errorf("ssrf guard blocked private/link-local ip %s", ip.IP.String())
+					}
+					if cfg.BlockLinkLocal && (ip.IP.IsLinkLocalUnicast() || ip.IP.IsLinkLocalMulticast() || ip.IP.IsUnspecified()) {
+						return nil, fmt.Errorf("ssrf guard blocked link-local ip %s", ip.IP.String())
 					}
 				}
 				if len(ips) == 0 {

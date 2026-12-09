@@ -63,10 +63,14 @@ type subscribeWebhookReq struct {
 	EventTypes []string `json:"event_types,omitempty"`
 }
 
-func authorizeBearer(w http.ResponseWriter, r *http.Request, expectedToken string) bool {
+func authorizeBearer(w http.ResponseWriter, r *http.Request, expectedToken string, allowInsecure bool) bool {
 	expected := strings.TrimSpace(expectedToken)
 	if expected == "" {
-		return true
+		if allowInsecure {
+			return true
+		}
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "internal token is not configured (fail-closed)"})
+		return false
 	}
 	auth := strings.TrimSpace(r.Header.Get("Authorization"))
 	const prefix = "Bearer "

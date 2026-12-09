@@ -106,6 +106,16 @@ func NewWorker(provider LLMProvider, st store.Store, led *ledger.Service, rt *al
 	}
 }
 
+// SetMaxAttempts 配置有界自愈最大尝试次数（<=0 时保持默认）。
+func (w *Worker) SetMaxAttempts(n int) {
+	if n <= 0 {
+		return
+	}
+	w.mu.Lock()
+	w.maxAttempts = n
+	w.mu.Unlock()
+}
+
 func (w *Worker) RegisterSubscriptions(bus events.EventBus) {
 	bus.Subscribe(cloudevents.EventTelemetrySLABreached, w.HandleSLABreached)
 	bus.Subscribe(cloudevents.EventArtifactAuditRejected, w.HandleAttemptFailure)

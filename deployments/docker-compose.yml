@@ -20,10 +20,12 @@ services:
       - "--telemetry-url"
       - "http://telemetry:8080"
     ports:
-      - "8080:8080" # Control API & MCP Gateway
+      - "127.0.0.1:8080:8080" # Control API & MCP Gateway
+    volumes:
+      - core_data:/data
     environment:
-      - EVOREGISTRY_INTERNAL_TOKEN=${EVOREGISTRY_INTERNAL_TOKEN:-dev-internal-token}
-      - EVOREGISTRY_WEBHOOK_SECRET=${EVOREGISTRY_WEBHOOK_SECRET:-dev-webhook-secret}
+      - EVOREGISTRY_INTERNAL_TOKEN=${EVOREGISTRY_INTERNAL_TOKEN:?EVOREGISTRY_INTERNAL_TOKEN must be set}
+      - EVOREGISTRY_WEBHOOK_SECRET=${EVOREGISTRY_WEBHOOK_SECRET:?EVOREGISTRY_WEBHOOK_SECRET must be set}
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/v1/health"]
       interval: 10s
@@ -45,7 +47,7 @@ services:
       - "--egress-addr"
       - "0.0.0.0:18081"
     environment:
-      - EVOREGISTRY_INTERNAL_TOKEN=${EVOREGISTRY_INTERNAL_TOKEN:-dev-internal-token}
+      - EVOREGISTRY_INTERNAL_TOKEN=${EVOREGISTRY_INTERNAL_TOKEN:?EVOREGISTRY_INTERNAL_TOKEN must be set}
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/v1/health"]
       interval: 10s
@@ -70,8 +72,8 @@ services:
       - "--advertise-url"
       - "http://gateway:8080/v1/events/ingest"
     environment:
-      - EVOREGISTRY_INTERNAL_TOKEN=${EVOREGISTRY_INTERNAL_TOKEN:-dev-internal-token}
-      - EVOREGISTRY_WEBHOOK_SECRET=${EVOREGISTRY_WEBHOOK_SECRET:-dev-webhook-secret}
+      - EVOREGISTRY_INTERNAL_TOKEN=${EVOREGISTRY_INTERNAL_TOKEN:?EVOREGISTRY_INTERNAL_TOKEN must be set}
+      - EVOREGISTRY_WEBHOOK_SECRET=${EVOREGISTRY_WEBHOOK_SECRET:?EVOREGISTRY_WEBHOOK_SECRET must be set}
     restart: unless-stopped
 
   sandbox-runner:
@@ -93,8 +95,8 @@ services:
       - "--advertise-url"
       - "http://sandbox-runner:8080/v1/events/ingest"
     environment:
-      - EVOREGISTRY_INTERNAL_TOKEN=${EVOREGISTRY_INTERNAL_TOKEN:-dev-internal-token}
-      - EVOREGISTRY_WEBHOOK_SECRET=${EVOREGISTRY_WEBHOOK_SECRET:-dev-webhook-secret}
+      - EVOREGISTRY_INTERNAL_TOKEN=${EVOREGISTRY_INTERNAL_TOKEN:?EVOREGISTRY_INTERNAL_TOKEN must be set}
+      - EVOREGISTRY_WEBHOOK_SECRET=${EVOREGISTRY_WEBHOOK_SECRET:?EVOREGISTRY_WEBHOOK_SECRET must be set}
     restart: unless-stopped
 
   telemetry:
@@ -115,8 +117,8 @@ services:
       - "http://telemetry:8080/v1/events/ingest"
       - "--redact-pii=true"
     environment:
-      - EVOREGISTRY_INTERNAL_TOKEN=${EVOREGISTRY_INTERNAL_TOKEN:-dev-internal-token}
-      - EVOREGISTRY_WEBHOOK_SECRET=${EVOREGISTRY_WEBHOOK_SECRET:-dev-webhook-secret}
+      - EVOREGISTRY_INTERNAL_TOKEN=${EVOREGISTRY_INTERNAL_TOKEN:?EVOREGISTRY_INTERNAL_TOKEN must be set}
+      - EVOREGISTRY_WEBHOOK_SECRET=${EVOREGISTRY_WEBHOOK_SECRET:?EVOREGISTRY_WEBHOOK_SECRET must be set}
     restart: unless-stopped
 
   darwin-worker:
@@ -140,7 +142,10 @@ services:
       - "--llm-provider"
       - "${EVOREGISTRY_LLM_PROVIDER:-deterministic_local}"
     environment:
-      - EVOREGISTRY_INTERNAL_TOKEN=${EVOREGISTRY_INTERNAL_TOKEN:-dev-internal-token}
-      - EVOREGISTRY_WEBHOOK_SECRET=${EVOREGISTRY_WEBHOOK_SECRET:-dev-webhook-secret}
+      - EVOREGISTRY_INTERNAL_TOKEN=${EVOREGISTRY_INTERNAL_TOKEN:?EVOREGISTRY_INTERNAL_TOKEN must be set}
+      - EVOREGISTRY_WEBHOOK_SECRET=${EVOREGISTRY_WEBHOOK_SECRET:?EVOREGISTRY_WEBHOOK_SECRET must be set}
       - EVOREGISTRY_LLM_API_KEY=${EVOREGISTRY_LLM_API_KEY:-}
     restart: unless-stopped
+
+volumes:
+  core_data:

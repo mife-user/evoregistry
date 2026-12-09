@@ -284,11 +284,17 @@ func runSplitComponent(component string, args []string) {
 	runtimeURL := fs.String("runtime-url", "", "Core 委托远程 Runtime 服务地址（如 http://runtime-pool:8080）")
 	telemetryURL := fs.String("telemetry-url", "", "Core 上报远程 Telemetry 服务地址（如 http://telemetry:8080）")
 	internalToken := fs.String("internal-token", os.Getenv("EVOREGISTRY_INTERNAL_TOKEN"), "集群微服务间内部 RPC Bearer Token")
+	allowInsecure := fs.Bool("allow-insecure-no-auth", false, "仅限本地调试：允许内部 RPC 与入站 Webhook 在未配置令牌时运行")
 	driver := fs.String("driver", "", "Sandbox 驱动模式（mock | subprocess | container）")
 	maxAttempts := fs.Int("max-attempts", 3, "Darwin Worker 最大有界自愈尝试次数")
 	redactPII := fs.Bool("redact-pii", true, "Telemetry 是否开启 PII/凭证递归脱敏")
 	seedDemo := fs.Bool("seed-demo", true, "Core 空库启动时是否写入示例财务查询工具")
 	_ = fs.Parse(args)
+
+	if strings.TrimSpace(*internalToken) == "" && !*allowInsecure {
+		slog.Error("微服务模式默认 Fail-Closed：必须设置 --internal-token / EVOREGISTRY_INTERNAL_TOKEN（本地调试可传 --allow-insecure-no-auth）", "component", component)
+		os.Exit(1)
+	}
 
 	cfg, _, err := resolveConfigFromFlags(fs, rf)
 	if err != nil {
@@ -317,34 +323,37 @@ func runSplitComponent(component string, args []string) {
 	}
 
 	compCfg := cluster.ComponentServiceConfig{
-		TargetCore:    *targetCore,
-		AdvertiseURL:  *advertiseURL,
-		InternalToken: *internalToken,
-		WebhookSecret: cfg.EventBusWebhookSecret,
-		NodeID:        cfg.NodeID,
-		Bus:           sharedBus,
+		TargetCore:          *targetCore,
+		AdvertiseURL:        *advertiseURL,
+		InternalToken:       *internalToken,
+		WebhookSecret:       cfg.EventBusWebhookSecret,
+		AllowInsecureNoAuth: *allowInsecure,
+		NodeID:              cfg.NodeID,
+		Bus:                 sharedBus,
 	}
 
 	var svc splitService
 	switch component {
 	case "core":
 		svc, err = cluster.NewCoreService(cluster.CoreServiceConfig{
-			Config:        cfg,
-			InternalToken: *internalToken,
-			WebhookSecret: cfg.EventBusWebhookSecret,
-			RuntimeURL:    *runtimeURL,
-			TelemetryURL:  *telemetryURL,
-			SeedDemo:      *seedDemo,
-			Bus:           sharedBus,
+			Config:              cfg,
+			InternalToken:       *internalToken,
+			WebhookSecret:       cfg.EventBusWebhookSecret,
+			AllowInsecureNoAuth: *allowInsecure,
+			RuntimeURL:          *runtimeURL,
+			TelemetryURL:        *telemetryURL,
+			SeedDemo:            *seedDemo,
+			Bus:                 sharedBus,
 		})
 	case "runtime":
 		svc, err = cluster.NewRuntimeService(cluster.RuntimeServiceConfig{
-			ExecutorMode:     cfg.ExecutorMode,
-			ContainerEngine:  cfg.ContainerEngine,
-			ContainerNetwork: cfg.ContainerNetwork,
-			ProxyHost:        cfg.ContainerProxyHost,
-			EgressProxyAddr:  cfg.EgressProxyAddr,
-			InternalToken:    *internalToken,
+			ExecutorMode:        cfg.ExecutorMode,
+			ContainerEngine:     cfg.ContainerEngine,
+			ContainerNetwork:    cfg.ContainerNetwork,
+			ProxyHost:           cfg.ContainerProxyHost,
+			EgressProxyAddr:     cfg.EgressProxyAddr,
+			InternalToken:       *internalToken,
+			AllowInsecureNoAuth: *allowInsecure,
 		})
 	case "gateway":
 		svc, err = cluster.NewGatewayService(compCfg)
@@ -359,18 +368,18 @@ func runSplitComponent(component string, args []string) {
 		})
 	case "telemetry":
 		telCfg := cfg.Telemetry
-		_ = *redactPII
+		telCfg.DisablePIIRedaction = !*redactPII
 		svc, err = cluster.NewTelemetryService(cluster.TelemetryServiceConfig{
 			ComponentServiceConfig: compCfg,
 			TelemetryConfig:        telCfg,
 		})
 	case "worker":
-		_ = *maxAttempts
 		svc, err = cluster.NewWorkerService(cluster.WorkerServiceConfig{
 			ComponentServiceConfig: compCfg,
 			LLMProvider:            cfg.LLMProvider,
 			LLMModel:               cfg.LLMModel,
 			LLMBaseURL:             cfg.LLMBaseURL,
+			MaxAttempts:            *maxAttempts,
 		})
 	}
 	if err != nil {
@@ -394,6 +403,12 @@ func runSplitComponent(component string, args []string) {
 		slog.Info("EvoRegistry 微服务已启动", "component", component, "addr", *addr, "target_core", *targetCore)
 		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			slog.Error("微服务 HTTP 异常退出", "component", component, "error", err)
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			_ = svc.Close(shutdownCtx)
+			if closer, ok := sharedBus.(interface{ Close() error }); ok && sharedBus != nil {
+				_ = closer.Close()
+			}
+			cancel()
 			os.Exit(1)
 		}
 	}()

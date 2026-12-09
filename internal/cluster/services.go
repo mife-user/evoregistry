@@ -29,15 +29,16 @@ import (
 
 // CoreServiceConfig 配置独立的控制面 Core 微服务。
 type CoreServiceConfig struct {
-	Config        config.Config
-	InternalToken string
-	WebhookSecret string
-	RuntimeURL    string
-	TelemetryURL  string
-	SeedDemo      bool
-	Store         store.Store
-	Bus           events.EventBus
-	HTTPClient    *http.Client
+	Config              config.Config
+	InternalToken       string
+	WebhookSecret       string
+	AllowInsecureNoAuth bool
+	RuntimeURL          string
+	TelemetryURL        string
+	SeedDemo            bool
+	Store               store.Store
+	Bus                 events.EventBus
+	HTTPClient          *http.Client
 }
 
 // CoreService 承载控制面账本、路由、Outbox、MCP 网关与内部 RPC 服务端。
@@ -80,16 +81,19 @@ func NewCoreService(cfg CoreServiceConfig) (*CoreService, error) {
 		}
 	}
 
+	secret := strings.TrimSpace(cfg.WebhookSecret)
+	if secret == "" {
+		secret = strings.TrimSpace(cfg.Config.EventBusWebhookSecret)
+	}
+	cfg.WebhookSecret = secret
+
 	bus := cfg.Bus
 	if bus == nil {
-		secret := cfg.WebhookSecret
-		if secret == "" {
-			secret = cfg.Config.EventBusWebhookSecret
-		}
 		bus, err = events.NewWebhookBus(events.WebhookConfig{
-			NodeID:        "core-" + cfg.Config.NodeID,
-			SigningSecret: secret,
-			HTTPClient:    cfg.HTTPClient,
+			NodeID:         "core-" + cfg.Config.NodeID,
+			SigningSecret:  secret,
+			BlockLinkLocal: true,
+			HTTPClient:     cfg.HTTPClient,
 		})
 		if err != nil {
 			if closer, ok := st.(io.Closer); ok && cfg.Store == nil {
@@ -253,7 +257,7 @@ func (s *CoreService) Handler() http.Handler {
 
 	if wb, ok := s.Bus.(*events.WebhookBus); ok {
 		mux.HandleFunc("POST /v1/events/ingest", func(w http.ResponseWriter, r *http.Request) {
-			if s.cfg.WebhookSecret == "" && !authorizeBearer(w, r, s.cfg.InternalToken) {
+			if s.cfg.WebhookSecret == "" && !authorizeBearer(w, r, s.cfg.InternalToken, s.cfg.AllowInsecureNoAuth) {
 				return
 			}
 			wb.ServeHTTP(w, r)
@@ -262,7 +266,7 @@ func (s *CoreService) Handler() http.Handler {
 
 	// 内部控制面 Store RPC
 	mux.HandleFunc("POST /v1/internal/store/artifacts", func(w http.ResponseWriter, r *http.Request) {
-		if !authorizeBearer(w, r, s.cfg.InternalToken) {
+		if !authorizeBearer(w, r, s.cfg.InternalToken, s.cfg.AllowInsecureNoAuth) {
 			return
 		}
 		var req putArtifactReq
@@ -276,13 +280,13 @@ func (s *CoreService) Handler() http.Handler {
 		writeJSON(w, http.StatusCreated, map[string]any{"status": "ok"})
 	})
 	mux.HandleFunc("GET /v1/internal/store/artifacts", func(w http.ResponseWriter, r *http.Request) {
-		if !authorizeBearer(w, r, s.cfg.InternalToken) {
+		if !authorizeBearer(w, r, s.cfg.InternalToken, s.cfg.AllowInsecureNoAuth) {
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"artifacts": s.Store.ListArtifacts()})
 	})
 	mux.HandleFunc("GET /v1/internal/store/artifacts/{hash}", func(w http.ResponseWriter, r *http.Request) {
-		if !authorizeBearer(w, r, s.cfg.InternalToken) {
+		if !authorizeBearer(w, r, s.cfg.InternalToken, s.cfg.AllowInsecureNoAuth) {
 			return
 		}
 		rec, ok := s.Store.GetArtifact(r.PathValue("hash"))
@@ -293,7 +297,7 @@ func (s *CoreService) Handler() http.Handler {
 		writeJSON(w, http.StatusOK, rec)
 	})
 	mux.HandleFunc("POST /v1/internal/store/artifacts/{hash}/state", func(w http.ResponseWriter, r *http.Request) {
-		if !authorizeBearer(w, r, s.cfg.InternalToken) {
+		if !authorizeBearer(w, r, s.cfg.InternalToken, s.cfg.AllowInsecureNoAuth) {
 			return
 		}
 		var req updateArtifactStateReq
@@ -312,14 +316,14 @@ func (s *CoreService) Handler() http.Handler {
 		writeJSON(w, http.StatusOK, rec)
 	})
 	mux.HandleFunc("GET /v1/internal/store/artifacts/{hash}/attestations", func(w http.ResponseWriter, r *http.Request) {
-		if !authorizeBearer(w, r, s.cfg.InternalToken) {
+		if !authorizeBearer(w, r, s.cfg.InternalToken, s.cfg.AllowInsecureNoAuth) {
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"attestations": s.Store.ListAttestations(r.PathValue("hash"))})
 	})
 
 	mux.HandleFunc("PUT /v1/internal/store/routes", func(w http.ResponseWriter, r *http.Request) {
-		if !authorizeBearer(w, r, s.cfg.InternalToken) {
+		if !authorizeBearer(w, r, s.cfg.InternalToken, s.cfg.AllowInsecureNoAuth) {
 			return
 		}
 		var rt v1.AliasRoute
@@ -334,13 +338,13 @@ func (s *CoreService) Handler() http.Handler {
 		writeJSON(w, http.StatusOK, map[string]any{"status": "ok"})
 	})
 	mux.HandleFunc("GET /v1/internal/store/routes", func(w http.ResponseWriter, r *http.Request) {
-		if !authorizeBearer(w, r, s.cfg.InternalToken) {
+		if !authorizeBearer(w, r, s.cfg.InternalToken, s.cfg.AllowInsecureNoAuth) {
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"routes": s.Store.ListRoutes()})
 	})
 	mux.HandleFunc("GET /v1/internal/store/routes/by-uri", func(w http.ResponseWriter, r *http.Request) {
-		if !authorizeBearer(w, r, s.cfg.InternalToken) {
+		if !authorizeBearer(w, r, s.cfg.InternalToken, s.cfg.AllowInsecureNoAuth) {
 			return
 		}
 		rt, ok := s.Store.GetRoute(r.URL.Query().Get("uri"))
@@ -352,7 +356,7 @@ func (s *CoreService) Handler() http.Handler {
 	})
 
 	mux.HandleFunc("POST /v1/internal/store/snapshots", func(w http.ResponseWriter, r *http.Request) {
-		if !authorizeBearer(w, r, s.cfg.InternalToken) {
+		if !authorizeBearer(w, r, s.cfg.InternalToken, s.cfg.AllowInsecureNoAuth) {
 			return
 		}
 		var snap v1.ForensicSnapshot
@@ -366,13 +370,13 @@ func (s *CoreService) Handler() http.Handler {
 		writeJSON(w, http.StatusCreated, map[string]any{"status": "ok"})
 	})
 	mux.HandleFunc("GET /v1/internal/store/snapshots", func(w http.ResponseWriter, r *http.Request) {
-		if !authorizeBearer(w, r, s.cfg.InternalToken) {
+		if !authorizeBearer(w, r, s.cfg.InternalToken, s.cfg.AllowInsecureNoAuth) {
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"snapshots": s.Store.ListSnapshots()})
 	})
 	mux.HandleFunc("GET /v1/internal/store/snapshots/latest", func(w http.ResponseWriter, r *http.Request) {
-		if !authorizeBearer(w, r, s.cfg.InternalToken) {
+		if !authorizeBearer(w, r, s.cfg.InternalToken, s.cfg.AllowInsecureNoAuth) {
 			return
 		}
 		snap, ok := s.Store.LatestSnapshotForHash(r.URL.Query().Get("hash"))
@@ -383,7 +387,7 @@ func (s *CoreService) Handler() http.Handler {
 		writeJSON(w, http.StatusOK, snap)
 	})
 	mux.HandleFunc("GET /v1/internal/store/snapshots/{id}", func(w http.ResponseWriter, r *http.Request) {
-		if !authorizeBearer(w, r, s.cfg.InternalToken) {
+		if !authorizeBearer(w, r, s.cfg.InternalToken, s.cfg.AllowInsecureNoAuth) {
 			return
 		}
 		snap, ok := s.Store.GetSnapshot(r.PathValue("id"))
@@ -395,7 +399,7 @@ func (s *CoreService) Handler() http.Handler {
 	})
 
 	mux.HandleFunc("PUT /v1/internal/store/evolution-runs", func(w http.ResponseWriter, r *http.Request) {
-		if !authorizeBearer(w, r, s.cfg.InternalToken) {
+		if !authorizeBearer(w, r, s.cfg.InternalToken, s.cfg.AllowInsecureNoAuth) {
 			return
 		}
 		var run v1.EvolutionRun
@@ -409,13 +413,13 @@ func (s *CoreService) Handler() http.Handler {
 		writeJSON(w, http.StatusOK, map[string]any{"status": "ok"})
 	})
 	mux.HandleFunc("GET /v1/internal/store/evolution-runs", func(w http.ResponseWriter, r *http.Request) {
-		if !authorizeBearer(w, r, s.cfg.InternalToken) {
+		if !authorizeBearer(w, r, s.cfg.InternalToken, s.cfg.AllowInsecureNoAuth) {
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"evolution_runs": s.Store.ListEvolutionRuns()})
 	})
 	mux.HandleFunc("GET /v1/internal/store/evolution-runs/{id}", func(w http.ResponseWriter, r *http.Request) {
-		if !authorizeBearer(w, r, s.cfg.InternalToken) {
+		if !authorizeBearer(w, r, s.cfg.InternalToken, s.cfg.AllowInsecureNoAuth) {
 			return
 		}
 		run, ok := s.Store.GetEvolutionRun(r.PathValue("id"))
@@ -427,7 +431,7 @@ func (s *CoreService) Handler() http.Handler {
 	})
 
 	mux.HandleFunc("PUT /v1/internal/store/skills", func(w http.ResponseWriter, r *http.Request) {
-		if !authorizeBearer(w, r, s.cfg.InternalToken) {
+		if !authorizeBearer(w, r, s.cfg.InternalToken, s.cfg.AllowInsecureNoAuth) {
 			return
 		}
 		var sk v1.SkillSpec
@@ -441,13 +445,13 @@ func (s *CoreService) Handler() http.Handler {
 		writeJSON(w, http.StatusOK, map[string]any{"status": "ok"})
 	})
 	mux.HandleFunc("GET /v1/internal/store/skills", func(w http.ResponseWriter, r *http.Request) {
-		if !authorizeBearer(w, r, s.cfg.InternalToken) {
+		if !authorizeBearer(w, r, s.cfg.InternalToken, s.cfg.AllowInsecureNoAuth) {
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"skills": s.Store.ListSkills()})
 	})
 	mux.HandleFunc("GET /v1/internal/store/skills/{name}", func(w http.ResponseWriter, r *http.Request) {
-		if !authorizeBearer(w, r, s.cfg.InternalToken) {
+		if !authorizeBearer(w, r, s.cfg.InternalToken, s.cfg.AllowInsecureNoAuth) {
 			return
 		}
 		sk, ok := s.Store.GetSkill(r.PathValue("name"))
@@ -459,25 +463,28 @@ func (s *CoreService) Handler() http.Handler {
 	})
 
 	mux.HandleFunc("GET /v1/internal/store/outbox", func(w http.ResponseWriter, r *http.Request) {
-		if !authorizeBearer(w, r, s.cfg.InternalToken) {
+		if !authorizeBearer(w, r, s.cfg.InternalToken, s.cfg.AllowInsecureNoAuth) {
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"records": s.Store.ListOutbox()})
 	})
 	mux.HandleFunc("GET /v1/internal/store/outbox/pending", func(w http.ResponseWriter, r *http.Request) {
-		if !authorizeBearer(w, r, s.cfg.InternalToken) {
+		if !authorizeBearer(w, r, s.cfg.InternalToken, s.cfg.AllowInsecureNoAuth) {
 			return
 		}
 		now := time.Now().UTC()
-		if raw := r.URL.Query().Get("now"); raw != "" {
-			if parsed, err := time.Parse(time.RFC3339Nano, raw); err == nil {
-				now = parsed.UTC()
+		if raw := strings.TrimSpace(r.URL.Query().Get("now")); raw != "" {
+			parsed, err := time.Parse(time.RFC3339Nano, raw)
+			if err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid now timestamp (RFC3339Nano expected)"})
+				return
 			}
+			now = parsed.UTC()
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"records": s.Store.ListPendingOutbox(now)})
 	})
 	mux.HandleFunc("GET /v1/internal/store/outbox/{id}", func(w http.ResponseWriter, r *http.Request) {
-		if !authorizeBearer(w, r, s.cfg.InternalToken) {
+		if !authorizeBearer(w, r, s.cfg.InternalToken, s.cfg.AllowInsecureNoAuth) {
 			return
 		}
 		rec, ok := s.Store.GetOutbox(r.PathValue("id"))
@@ -488,7 +495,7 @@ func (s *CoreService) Handler() http.Handler {
 		writeJSON(w, http.StatusOK, rec)
 	})
 	mux.HandleFunc("POST /v1/internal/store/outbox/{id}/claim", func(w http.ResponseWriter, r *http.Request) {
-		if !authorizeBearer(w, r, s.cfg.InternalToken) {
+		if !authorizeBearer(w, r, s.cfg.InternalToken, s.cfg.AllowInsecureNoAuth) {
 			return
 		}
 		var req outboxClaimReq
@@ -499,14 +506,14 @@ func (s *CoreService) Handler() http.Handler {
 		writeJSON(w, http.StatusOK, map[string]any{"claimed": claimed})
 	})
 	mux.HandleFunc("POST /v1/internal/store/outbox/{id}/release", func(w http.ResponseWriter, r *http.Request) {
-		if !authorizeBearer(w, r, s.cfg.InternalToken) {
+		if !authorizeBearer(w, r, s.cfg.InternalToken, s.cfg.AllowInsecureNoAuth) {
 			return
 		}
 		s.Store.ReleaseOutboxClaim(r.PathValue("id"))
 		writeJSON(w, http.StatusOK, map[string]any{"status": "ok"})
 	})
 	mux.HandleFunc("POST /v1/internal/store/outbox/{id}/dispatched", func(w http.ResponseWriter, r *http.Request) {
-		if !authorizeBearer(w, r, s.cfg.InternalToken) {
+		if !authorizeBearer(w, r, s.cfg.InternalToken, s.cfg.AllowInsecureNoAuth) {
 			return
 		}
 		if err := s.Store.MarkOutboxDispatched(r.PathValue("id")); err != nil {
@@ -516,7 +523,7 @@ func (s *CoreService) Handler() http.Handler {
 		writeJSON(w, http.StatusOK, map[string]any{"status": "ok"})
 	})
 	mux.HandleFunc("POST /v1/internal/store/outbox/{id}/fail", func(w http.ResponseWriter, r *http.Request) {
-		if !authorizeBearer(w, r, s.cfg.InternalToken) {
+		if !authorizeBearer(w, r, s.cfg.InternalToken, s.cfg.AllowInsecureNoAuth) {
 			return
 		}
 		var req outboxFailureReq
@@ -531,7 +538,7 @@ func (s *CoreService) Handler() http.Handler {
 		writeJSON(w, http.StatusOK, rec)
 	})
 	mux.HandleFunc("POST /v1/internal/store/outbox/{id}/requeue", func(w http.ResponseWriter, r *http.Request) {
-		if !authorizeBearer(w, r, s.cfg.InternalToken) {
+		if !authorizeBearer(w, r, s.cfg.InternalToken, s.cfg.AllowInsecureNoAuth) {
 			return
 		}
 		rec, err := s.Store.RequeueDeadLetter(r.PathValue("id"))
@@ -544,7 +551,7 @@ func (s *CoreService) Handler() http.Handler {
 
 	// 内部事件总线发布与 Webhook 订阅注册
 	mux.HandleFunc("POST /v1/internal/events/publish", func(w http.ResponseWriter, r *http.Request) {
-		if !authorizeBearer(w, r, s.cfg.InternalToken) {
+		if !authorizeBearer(w, r, s.cfg.InternalToken, s.cfg.AllowInsecureNoAuth) {
 			return
 		}
 		var evt cloudevents.Event
@@ -563,7 +570,7 @@ func (s *CoreService) Handler() http.Handler {
 	})
 
 	mux.HandleFunc("POST /v1/internal/events/subscribe", func(w http.ResponseWriter, r *http.Request) {
-		if !authorizeBearer(w, r, s.cfg.InternalToken) {
+		if !authorizeBearer(w, r, s.cfg.InternalToken, s.cfg.AllowInsecureNoAuth) {
 			return
 		}
 		var req subscribeWebhookReq
@@ -576,10 +583,10 @@ func (s *CoreService) Handler() http.Handler {
 			return
 		}
 		if err := wb.AddEndpoint(events.WebhookEndpoint{
-			URL:        req.URL,
+			URL:        strings.TrimSpace(req.URL),
 			EventTypes: req.EventTypes,
 			Secret:     s.cfg.WebhookSecret,
-			Timeout:    15 * time.Second,
+			Timeout:    8 * time.Second,
 			MaxRetries: 2,
 		}); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
@@ -593,13 +600,14 @@ func (s *CoreService) Handler() http.Handler {
 
 // RuntimeServiceConfig 配置独立的数据面 Runtime 执行池微服务。
 type RuntimeServiceConfig struct {
-	ExecutorMode     string
-	ContainerEngine  string
-	ContainerNetwork string
-	ProxyHost        string
-	EgressProxyAddr  string
-	InternalToken    string
-	CustomExecutor   runtime.ToolExecutor // 可选注入自定义执行器（便于测试或扩展）
+	ExecutorMode        string
+	ContainerEngine     string
+	ContainerNetwork    string
+	ProxyHost           string
+	EgressProxyAddr     string
+	InternalToken       string
+	AllowInsecureNoAuth bool
+	CustomExecutor      runtime.ToolExecutor // 可选注入自定义执行器（便于测试或扩展）
 }
 
 // RuntimeService 承载工具沙盒/生产执行与透明 Egress 代理。
@@ -671,7 +679,7 @@ func (s *RuntimeService) Handler() http.Handler {
 		writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "component": "runtime"})
 	})
 	mux.HandleFunc("POST /v1/execute", func(w http.ResponseWriter, r *http.Request) {
-		if !authorizeBearer(w, r, s.cfg.InternalToken) {
+		if !authorizeBearer(w, r, s.cfg.InternalToken, s.cfg.AllowInsecureNoAuth) {
 			return
 		}
 		var req executeToolReq
@@ -712,13 +720,14 @@ func (h *proxyHook) Prepare(artifact v1.ToolArtifact, replayVCR bool) (*runtime.
 
 // ComponentServiceConfig 配置 Gateway / Sandbox / Telemetry / Worker 等远端微服务公共参数。
 type ComponentServiceConfig struct {
-	TargetCore    string
-	AdvertiseURL  string // 完整入站回调 URL（如 http://gateway:8080/v1/events/ingest）
-	InternalToken string
-	WebhookSecret string
-	NodeID        string
-	HTTPClient    *http.Client
-	Bus           events.EventBus // 可选直接注入 NATSBus 等
+	TargetCore          string
+	AdvertiseURL        string // 完整入站回调 URL（如 http://gateway:8080/v1/events/ingest）
+	InternalToken       string
+	WebhookSecret       string
+	AllowInsecureNoAuth bool
+	NodeID              string
+	HTTPClient          *http.Client
+	Bus                 events.EventBus // 可选直接注入 NATSBus 等
 }
 
 // GatewayService 运行独立的双锁安全审计网关微服务。
@@ -727,6 +736,7 @@ type GatewayService struct {
 	Store   *RemoteStore
 	Bus     events.EventBus
 	Gateway *gateway.SecurityGateway
+	stopReg func()
 }
 
 func NewGatewayService(cfg ComponentServiceConfig) (*GatewayService, error) {
@@ -738,20 +748,22 @@ func NewGatewayService(cfg ComponentServiceConfig) (*GatewayService, error) {
 	led := ledger.NewService(st, bus)
 	gw := gateway.NewSecurityGateway(st, led)
 	gw.RegisterSubscriptions(bus)
-	if rbus != nil && cfg.AdvertiseURL != "" {
-		if err := rbus.RegisterWithCore(context.Background(), []string{cloudevents.EventArtifactDraftCreated}); err != nil {
-			_ = rbus.Close()
-			return nil, err
-		}
+	stopReg, err := startWebhookSubscriptionLoop(rbus, cfg.AdvertiseURL, []string{cloudevents.EventArtifactDraftCreated}, true)
+	if err != nil {
+		_ = rbus.Close()
+		return nil, err
 	}
-	return &GatewayService{cfg: cfg, Store: st, Bus: bus, Gateway: gw}, nil
+	return &GatewayService{cfg: cfg, Store: st, Bus: bus, Gateway: gw, stopReg: stopReg}, nil
 }
 
 func (s *GatewayService) Handler() http.Handler {
-	return componentMux("gateway", s.Bus)
+	return componentMux("gateway", s.Bus, s.cfg)
 }
 
 func (s *GatewayService) Close(_ context.Context) error {
+	if s.stopReg != nil {
+		s.stopReg()
+	}
 	if s.cfg.Bus == nil {
 		if closer, ok := s.Bus.(io.Closer); ok {
 			return closer.Close()
@@ -774,6 +786,7 @@ type SandboxService struct {
 	Bus         events.EventBus
 	LocalRunner *runtime.LocalRunner
 	Runner      *sandbox.Runner
+	stopReg     func()
 }
 
 func NewSandboxService(cfg SandboxServiceConfig) (*SandboxService, error) {
@@ -803,22 +816,30 @@ func NewSandboxService(cfg SandboxServiceConfig) (*SandboxService, error) {
 	}
 	led := ledger.NewService(st, bus)
 	rt := alias.NewRouter(st, bus)
+	rt.RegisterSubscriptions(bus)
 	runner := sandbox.NewRunner(sbDriver, st, led, rt)
 	runner.RegisterSubscriptions(bus)
-	if rbus != nil && cfg.AdvertiseURL != "" {
-		if err := rbus.RegisterWithCore(context.Background(), []string{cloudevents.EventArtifactAuditPassed}); err != nil {
-			_ = rbus.Close()
-			return nil, err
-		}
+	stopReg, err := startWebhookSubscriptionLoop(rbus, cfg.AdvertiseURL, []string{
+		cloudevents.EventArtifactAuditPassed,
+		cloudevents.EventRouteBound,
+		cloudevents.EventRoutePromoted,
+		cloudevents.EventRouteRolledBack,
+	}, true)
+	if err != nil {
+		_ = rbus.Close()
+		return nil, err
 	}
-	return &SandboxService{cfg: cfg, Store: st, Bus: bus, LocalRunner: localRunner, Runner: runner}, nil
+	return &SandboxService{cfg: cfg, Store: st, Bus: bus, LocalRunner: localRunner, Runner: runner, stopReg: stopReg}, nil
 }
 
 func (s *SandboxService) Handler() http.Handler {
-	return componentMux("sandbox", s.Bus)
+	return componentMux("sandbox", s.Bus, s.cfg.ComponentServiceConfig)
 }
 
 func (s *SandboxService) Close(_ context.Context) error {
+	if s.stopReg != nil {
+		s.stopReg()
+	}
 	if s.cfg.Bus == nil {
 		if closer, ok := s.Bus.(io.Closer); ok {
 			return closer.Close()
@@ -839,6 +860,7 @@ type TelemetryService struct {
 	Store     *RemoteStore
 	Bus       events.EventBus
 	Collector *telemetry.Collector
+	stopReg   func()
 }
 
 func NewTelemetryService(cfg TelemetryServiceConfig) (*TelemetryService, error) {
@@ -850,24 +872,23 @@ func NewTelemetryService(cfg TelemetryServiceConfig) (*TelemetryService, error) 
 	led := ledger.NewService(st, bus)
 	rt := alias.NewRouter(st, bus)
 	rt.RegisterSubscriptions(bus)
-	if rbus != nil && cfg.AdvertiseURL != "" {
-		if err := rbus.RegisterWithCore(context.Background(), []string{
-			cloudevents.EventRouteBound,
-			cloudevents.EventRoutePromoted,
-			cloudevents.EventRouteRolledBack,
-		}); err != nil {
-			_ = rbus.Close()
-			return nil, err
-		}
+	stopReg, err := startWebhookSubscriptionLoop(rbus, cfg.AdvertiseURL, []string{
+		cloudevents.EventRouteBound,
+		cloudevents.EventRoutePromoted,
+		cloudevents.EventRouteRolledBack,
+	}, false)
+	if err != nil {
+		_ = rbus.Close()
+		return nil, err
 	}
 	col := telemetry.NewCollector(cfg.TelemetryConfig, st, led, rt, bus)
-	return &TelemetryService{cfg: cfg, Store: st, Bus: bus, Collector: col}, nil
+	return &TelemetryService{cfg: cfg, Store: st, Bus: bus, Collector: col, stopReg: stopReg}, nil
 }
 
 func (s *TelemetryService) Handler() http.Handler {
-	mux := componentMux("telemetry", s.Bus)
+	mux := componentMux("telemetry", s.Bus, s.cfg.ComponentServiceConfig)
 	mux.HandleFunc("POST /v1/telemetry/record", func(w http.ResponseWriter, r *http.Request) {
-		if !authorizeBearer(w, r, s.cfg.InternalToken) {
+		if !authorizeBearer(w, r, s.cfg.InternalToken, s.cfg.AllowInsecureNoAuth) {
 			return
 		}
 		var req recordTelemetryReq
@@ -881,6 +902,9 @@ func (s *TelemetryService) Handler() http.Handler {
 }
 
 func (s *TelemetryService) Close(_ context.Context) error {
+	if s.stopReg != nil {
+		s.stopReg()
+	}
 	if s.cfg.Bus == nil {
 		if closer, ok := s.Bus.(io.Closer); ok {
 			return closer.Close()
@@ -895,6 +919,7 @@ type WorkerServiceConfig struct {
 	LLMProvider string
 	LLMModel    string
 	LLMBaseURL  string
+	MaxAttempts int
 }
 
 // WorkerService 运行独立的 Darwin 有界自愈 Worker 微服务。
@@ -904,6 +929,7 @@ type WorkerService struct {
 	Bus      events.EventBus
 	Provider darwin.LLMProvider
 	Worker   *darwin.Worker
+	stopReg  func()
 }
 
 func NewWorkerService(cfg WorkerServiceConfig) (*WorkerService, error) {
@@ -929,33 +955,75 @@ func NewWorkerService(cfg WorkerServiceConfig) (*WorkerService, error) {
 	}
 	led := ledger.NewService(st, bus)
 	rt := alias.NewRouter(st, bus)
+	rt.RegisterSubscriptions(bus)
 	dw := darwin.NewWorker(prov, st, led, rt, bus)
+	dw.SetMaxAttempts(cfg.MaxAttempts)
 	dw.RegisterSubscriptions(bus)
-	if rbus != nil && cfg.AdvertiseURL != "" {
-		if err := rbus.RegisterWithCore(context.Background(), []string{
-			cloudevents.EventTelemetrySLABreached,
-			cloudevents.EventArtifactAuditRejected,
-			cloudevents.EventArtifactTestFailed,
-			cloudevents.EventRoutePromoted,
-		}); err != nil {
-			_ = rbus.Close()
-			return nil, err
-		}
+	stopReg, err := startWebhookSubscriptionLoop(rbus, cfg.AdvertiseURL, []string{
+		cloudevents.EventTelemetrySLABreached,
+		cloudevents.EventArtifactAuditRejected,
+		cloudevents.EventArtifactTestFailed,
+		cloudevents.EventRoutePromoted,
+		cloudevents.EventRouteBound,
+		cloudevents.EventRouteRolledBack,
+	}, true)
+	if err != nil {
+		_ = rbus.Close()
+		return nil, err
 	}
-	return &WorkerService{cfg: cfg, Store: st, Bus: bus, Provider: prov, Worker: dw}, nil
+	return &WorkerService{cfg: cfg, Store: st, Bus: bus, Provider: prov, Worker: dw, stopReg: stopReg}, nil
 }
 
 func (s *WorkerService) Handler() http.Handler {
-	return componentMux("worker", s.Bus)
+	return componentMux("worker", s.Bus, s.cfg.ComponentServiceConfig)
 }
 
 func (s *WorkerService) Close(_ context.Context) error {
+	if s.stopReg != nil {
+		s.stopReg()
+	}
 	if s.cfg.Bus == nil {
 		if closer, ok := s.Bus.(io.Closer); ok {
 			return closer.Close()
 		}
 	}
 	return nil
+}
+
+func startWebhookSubscriptionLoop(rbus *RemoteEventBus, advertiseURL string, eventTypes []string, requireAdvertise bool) (func(), error) {
+	if rbus == nil {
+		return nil, nil
+	}
+	if strings.TrimSpace(advertiseURL) == "" {
+		if requireAdvertise {
+			return nil, errors.New("advertise-url is required for webhook event subscription")
+		}
+		return nil, nil
+	}
+	if err := rbus.RegisterWithCore(context.Background(), eventTypes); err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(30 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				rCtx, rCancel := context.WithTimeout(ctx, 5*time.Second)
+				_ = rbus.RegisterWithCore(rCtx, eventTypes)
+				rCancel()
+			}
+		}
+	}()
+	return func() {
+		cancel()
+		<-done
+	}, nil
 }
 
 func initComponentBus(cfg ComponentServiceConfig, role string, _ []string) (events.EventBus, *RemoteEventBus, error) {
@@ -973,23 +1041,43 @@ func initComponentBus(cfg ComponentServiceConfig, role string, _ []string) (even
 	return rbus, rbus, nil
 }
 
-func componentMux(component string, bus events.EventBus) *http.ServeMux {
+func componentMux(component string, bus events.EventBus, cfg ComponentServiceConfig) *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /v1/health", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "component": component})
 	})
 	if rbus, ok := bus.(*RemoteEventBus); ok {
-		mux.Handle("POST /v1/events/ingest", rbus.InboundHandler())
+		mux.HandleFunc("POST /v1/events/ingest", func(w http.ResponseWriter, r *http.Request) {
+			if strings.TrimSpace(cfg.WebhookSecret) == "" && !authorizeBearer(w, r, cfg.InternalToken, cfg.AllowInsecureNoAuth) {
+				return
+			}
+			rbus.InboundHandler().ServeHTTP(w, r)
+		})
 	} else if wb, ok := bus.(*events.WebhookBus); ok {
-		mux.Handle("POST /v1/events/ingest", wb)
+		mux.HandleFunc("POST /v1/events/ingest", func(w http.ResponseWriter, r *http.Request) {
+			if strings.TrimSpace(cfg.WebhookSecret) == "" && !authorizeBearer(w, r, cfg.InternalToken, cfg.AllowInsecureNoAuth) {
+				return
+			}
+			wb.ServeHTTP(w, r)
+		})
 	}
 	return mux
 }
 
 func decodeInternalJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
 	r.Body = http.MaxBytesReader(w, r.Body, maxInternalBodyBytes)
-	if err := json.NewDecoder(r.Body).Decode(dst); err != nil {
+	dec := json.NewDecoder(r.Body)
+	if err := dec.Decode(dst); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"error": err.Error()})
+			return false
+		}
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return false
+	}
+	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "unexpected trailing JSON payload"})
 		return false
 	}
 	return true

@@ -40,12 +40,39 @@ func NewRouter(st store.Store, bus events.EventBus) *Router {
 	return r
 }
 
+type routeStoreWithErr interface {
+	ListRoutesErr() ([]v1.AliasRoute, error)
+	GetRouteErr(aliasURI string) (v1.AliasRoute, bool, error)
+}
+
+func (r *Router) getLatestRouteLocked(aliasURI string) (v1.AliasRoute, bool, error) {
+	if rs, ok := r.store.(routeStoreWithErr); ok {
+		return rs.GetRouteErr(aliasURI)
+	}
+	if rt, ok := r.store.GetRoute(aliasURI); ok {
+		return rt, true, nil
+	}
+	m := *r.snapshot.Load()
+	rt, ok := m[aliasURI]
+	return rt, ok, nil
+}
+
 // SyncFromStore 从持久化存储全量重建不可变路由快照并原子替换，用于启动加载与多副本事件同步。
 func (r *Router) SyncFromStore() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	initial := make(map[string]v1.AliasRoute)
-	for _, rt := range r.store.ListRoutes() {
+	var routes []v1.AliasRoute
+	if rs, ok := r.store.(routeStoreWithErr); ok {
+		var err error
+		routes, err = rs.ListRoutesErr()
+		if err != nil {
+			return // 远程存储暂时不可达时保留既有健康快照，防止全量路由清空
+		}
+	} else {
+		routes = r.store.ListRoutes()
+	}
+	initial := make(map[string]v1.AliasRoute, len(routes))
+	for _, rt := range routes {
 		initial[rt.AliasURI] = rt
 	}
 	r.snapshot.Store(&initial)
@@ -186,10 +213,10 @@ func (r *Router) StartCandidateRollout(ctx context.Context, aliasURI, candidateH
 	}
 	r.mu.Lock()
 
-	rt, ok := r.store.GetRoute(aliasURI)
-	if !ok {
-		m := *r.snapshot.Load()
-		rt, ok = m[aliasURI]
+	rt, ok, err := r.getLatestRouteLocked(aliasURI)
+	if err != nil {
+		r.mu.Unlock()
+		return v1.AliasRoute{}, err
 	}
 	if !ok {
 		r.mu.Unlock()
@@ -223,7 +250,7 @@ func (r *Router) StartCandidateRollout(ctx context.Context, aliasURI, candidateH
 		rt.CanaryWeight = 100
 	}
 
-	err := r.commitLocked(rt)
+	err = r.commitLocked(rt)
 	r.mu.Unlock()
 	if err != nil {
 		return v1.AliasRoute{}, err
@@ -250,10 +277,10 @@ func (r *Router) StartCandidateRollout(ctx context.Context, aliasURI, candidateH
 // PromoteCandidate 将观察达标的候选哈希原子晋升为 100% PrimaryHash，旧版本记录为 FallbackHash。
 func (r *Router) PromoteCandidate(ctx context.Context, aliasURI string) (v1.AliasRoute, error) {
 	r.mu.Lock()
-	rt, ok := r.store.GetRoute(aliasURI)
-	if !ok {
-		m := *r.snapshot.Load()
-		rt, ok = m[aliasURI]
+	rt, ok, err := r.getLatestRouteLocked(aliasURI)
+	if err != nil {
+		r.mu.Unlock()
+		return v1.AliasRoute{}, err
 	}
 	if !ok {
 		r.mu.Unlock()
@@ -269,7 +296,7 @@ func (r *Router) PromoteCandidate(ctx context.Context, aliasURI string) (v1.Alia
 	rt.CandidateHash = ""
 	rt.Mode = string(model.RouteModeDirect)
 	rt.CanaryWeight = 0
-	err := r.commitLocked(rt)
+	err = r.commitLocked(rt)
 	r.mu.Unlock()
 	if err != nil {
 		return v1.AliasRoute{}, err
@@ -294,10 +321,10 @@ func (r *Router) PromoteCandidate(ctx context.Context, aliasURI string) (v1.Alia
 // InstantRollback 毫秒级熔断回滚：若有候选版正在灰度则清零回切主版；若处于无回退版秒崩则熔断打开转人工。
 func (r *Router) InstantRollback(ctx context.Context, aliasURI, reason string) (v1.AliasRoute, error) {
 	r.mu.Lock()
-	rt, ok := r.store.GetRoute(aliasURI)
-	if !ok {
-		m := *r.snapshot.Load()
-		rt, ok = m[aliasURI]
+	rt, ok, err := r.getLatestRouteLocked(aliasURI)
+	if err != nil {
+		r.mu.Unlock()
+		return v1.AliasRoute{}, err
 	}
 	if !ok {
 		r.mu.Unlock()
@@ -329,7 +356,7 @@ func (r *Router) InstantRollback(ctx context.Context, aliasURI, reason string) (
 		}
 	}
 
-	err := r.commitLocked(rt)
+	err = r.commitLocked(rt)
 	r.mu.Unlock()
 	if err != nil {
 		return v1.AliasRoute{}, err

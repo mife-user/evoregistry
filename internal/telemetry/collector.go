@@ -26,6 +26,7 @@ type Config struct {
 	SLASuccessRate                float64
 	ProbationPromoteSuccesses     int
 	ProbationMaxConsecutiveErrors int
+	DisablePIIRedaction           bool
 }
 
 func DefaultConfig() Config {
@@ -112,15 +113,23 @@ func (c *Collector) RecordExecution(
 	var snap *v1.ForensicSnapshot
 	if !res.Success {
 		errSig := hash.ComputeErrorSignature(res.ErrorType, res.ErrorMessage)
+		inPayload := input
+		stack := res.StackTrace
+		ex := res.HTTPExchange
+		if !c.cfg.DisablePIIRedaction {
+			inPayload = c.redactor.RedactMap(input)
+			stack = c.redactor.RedactString(res.StackTrace)
+			ex = c.redactor.RedactHTTPExchange(res.HTTPExchange)
+		}
 		s := v1.ForensicSnapshot{
 			IncidentID:     newIncidentID(),
 			ToolName:       toolName,
 			FailedHash:     contentHash,
 			ErrorSignature: errSig,
-			InputPayload:   c.redactor.RedactMap(input),
+			InputPayload:   inPayload,
 			ErrorType:      res.ErrorType,
-			StackTrace:     c.redactor.RedactString(res.StackTrace),
-			HTTPExchange:   c.redactor.RedactHTTPExchange(res.HTTPExchange),
+			StackTrace:     stack,
+			HTTPExchange:   ex,
 			CapturedAt:     time.Now().UTC(),
 		}
 		_ = c.store.PutSnapshot(s)

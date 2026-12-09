@@ -49,7 +49,7 @@ flowchart LR
 | **Phase 0** | `v0.0.1-skeleton` | PRD 诊断、v4.0 四平面重构、技术栈 ADR 与零依赖可编译测试全链路骨架 | **100% (10/10)** | `✅ 已完成` | `go vet` / `go test` 全绿，端到端自愈与 3 次熔断闭环通过 |
 | **Phase 1** | `v0.1.0-mvp` | MVP 核心工程硬化（真实子进程执行、透明 Egress 代理、真实 LLM HTTP 适配、压测基线） | **100% (12/12)** | `✅ 已完成` | 单二进制 `--dev` 接入真实 Python 工具与 LLM 跑通完整自愈，路由 `P99 < 1ms` |
 | **Phase 2** | `v0.2.0` | 关系型持久化（SQLite/PG）、Tier 1 容器沙盒、完整 Skill DAG 并行编排、MCP SSE 推送 | **100% (6/6)** | `✅ 已完成` | 支持重启强持久、Docker 容器隔离回放与多节点 DAG 调度 |
-| **Phase 3** | `v0.3.0` | NATS/Webhook 分布式事件总线、六服务独立拆分布署、分布式演化互斥锁与预算治理 | **20% (1/5)** | `🚧 进行中` | 多副本高可用集群压测通过，防并发造物风暴与成本封顶生效 |
+| **Phase 3** | `v0.3.0` | NATS/Webhook 分布式事件总线、六服务独立拆分布署、分布式演化互斥锁与预算治理 | **40% (2/5)** | `🚧 进行中` | 多副本高可用集群压测通过，防并发造物风暴与成本封顶生效 |
 | **Phase 4** | `v1.0.0` | Tier 2 Firecracker/Wasmtime 微虚拟机、BYO 企业 Webhook 双向验签、多租户 RBAC 与 Helm GA | **0% (0/5)** | `⏳ 待启动` | 满足 `99.99%` 路由 SLA、`MTTR-Rollback < 500ms` 与安全红蓝渗透审计 |
 
 ---
@@ -102,11 +102,11 @@ flowchart LR
 
 ---
 
-### Phase 3：分布式云原生拆分与高阶自治治理 (`v0.3.0`) — `🚧 进行中 (1/5)`
+### Phase 3：分布式云原生拆分与高阶自治治理 (`v0.3.0`) — `🚧 进行中 (2/5)`
 
 - [x] **P3-01** `✅ 已完成 (2026-12-09)`：纯 Go MIT 自研实现 PostgreSQL v3 线协议驱动（SCRAM-SHA-256/MD5/TLS/扩展查询）、NATS Core/JetStream 线协议总线与 HTTP Webhook 总线（HMAC 验签/SSRF 防护/幂等去重）、`SQLStore` 跨副本 Outbox 原子租约与 `Router` 多副本实时同步 → [driver.go](file:///D:/vscode/AI/Evoregistry/internal/store/pgwire/driver.go)、[nats_bus.go](file:///D:/vscode/AI/Evoregistry/internal/events/nats_bus.go)、[webhook_bus.go](file:///D:/vscode/AI/Evoregistry/internal/events/webhook_bus.go)、[sql_store.go](file:///D:/vscode/AI/Evoregistry/internal/store/sql_store.go)
-- [-] **P3-02** `🚧 进行中`：打通 `core` / `runtime` / `gateway` / `sandbox` / `telemetry` / `worker` 六个微服务子命令的完整远程 RPC/HTTP 通信与 [docker-compose.yml](file:///D:/vscode/AI/Evoregistry/deployments/docker-compose.yml) 生产级联调
-- [ ] **P3-03** `⏳ 待启动`：将 Darwin 演化互斥锁升级为分布式锁（PostgreSQL Advisory Lock / Redis Redlock），补充全局 Token 预算配额与熔断告警限流
+- [x] **P3-02** `✅ 已完成 (2026-12-09)`：打通 `core` / `runtime` / `gateway` / `sandbox` / `telemetry` / `worker` 六个微服务子命令的完整远程 HTTP/Webhook RPC 通信与 [docker-compose.yml](file:///D:/vscode/AI/Evoregistry/deployments/docker-compose.yml) / [Dockerfile](file:///D:/vscode/AI/Evoregistry/Dockerfile) 生产级联调 → [services.go](file:///D:/vscode/AI/Evoregistry/internal/cluster/services.go)、[remote_store.go](file:///D:/vscode/AI/Evoregistry/internal/cluster/remote_store.go)、[cluster_test.go](file:///D:/vscode/AI/Evoregistry/internal/cluster/cluster_test.go)
+- [-] **P3-03** `🚧 进行中`：将 Darwin 演化互斥锁升级为分布式锁（PostgreSQL Advisory Lock / Redis Redlock），补充全局 Token 预算配额与熔断告警限流
 - [ ] **P3-04** `⏳ 待启动`：完善 `idempotent_write` / `non_idempotent` 写操作工具的持久化 VCR 录制回放库与人工审批解封工作流
 - [ ] **P3-05** `⏳ 待启动`：控制台升级支持制品代码 Diff 对比视图、Skill DAG 拓扑可视化与人工审批按钮
 
@@ -142,3 +142,4 @@ flowchart LR
 | `2026-12-06` | `P2-01` | 纯 Go 零外部依赖 MIT 自研实现 6+1 关系表 DDL & `SQLStore`（兼容 SQLite/PostgreSQL、真实 `python -I sqlite3` DDL 验收）、崩溃安全 `EmbeddedStore`（`Seq+Batch` CRC32 帧校验、fsync、尾残帧精确截断修复、深拷贝隔离、主外键唯一约束与原子压缩快照）与 YAML 1.2 子集解析器（含 `--config`/`--policy`/`--storage`/`mcp-stdio` 全量接线），并通过独立子 agent 审查与修复 | `✅ 已完成` |
 | `2026-12-06` | `P2-03` | 纯 Go 零外部依赖 MIT 自研实现严格 JSON Schema Draft 2020-12 校验器（支持布尔模式、`$defs`/`definitions` 与 RFC 6901 本地 `$ref`、步数预算防爆炸、`math/big.Rat` 精确 `multipleOf`、typed-nil 识别、全 9 类 `format`、有界并发编译缓存），并完成控制面入库预检、验证面沙盒输出断言与数据面 MCP (`-32602`/`-32603`) / `SkillEngine` 入参校验集成（零 SLA 误污染），通过独立子 agent 审查与修复，Phase 2 100% 收口 | `✅ 已完成` |
 | `2026-12-09` | `P3-01` | 纯 Go MIT 零依赖实现 PostgreSQL v3 线协议 `database/sql/driver`（支持 URI/libpq DSN、TLS `verify-ca`/`verify-full`、Cleartext/MD5/SCRAM-SHA-256、扩展查询预编码、ErrorResponse 流恢复与 Context 取消保护）、NATS Core/JetStream 线协议总线、HTTP Webhook 总线（HMAC-SHA256、SSRF/重定向防护、防回环与有界去重）、`SQLStore` 跨副本原子 Outbox 租约与 `Router` 多副本实时同步，并通过独立子 agent 审查与全部 13 项修复 | `✅ 已完成` |
+| `2026-12-09` | `P3-02` | 打通 `core` / `runtime` / `gateway` / `sandbox` / `telemetry` / `worker` 六微服务真实 HTTP/Webhook RPC 通信（`RemoteStore`/`RemoteEventBus`/`RemoteExecutor`/`RemoteTelemetryRecorder`）、默认 Fail-Closed 内部鉴权、5xx 传输错误快照隔离、多阶段零依赖 `Dockerfile` 与 `docker-compose.yml` 编排，通过六服务全链路自愈与 3 次熔断集成测试及独立子 agent 审查与 14 项修复 | `✅ 已完成` |

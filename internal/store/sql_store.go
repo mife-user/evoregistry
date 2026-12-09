@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"sort"
 	"strconv"
 	"strings"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"github.com/evoregistry/evoregistry/internal/model"
+	"github.com/evoregistry/evoregistry/internal/store/pgwire"
 	v1 "github.com/evoregistry/evoregistry/pkg/api/v1"
 	"github.com/evoregistry/evoregistry/pkg/cloudevents"
 )
@@ -36,6 +38,36 @@ func NewSQLStore(db *sql.DB, dialect SQLDialect) *SQLStore {
 		dialect: dialect,
 		leases:  make(map[string]time.Time),
 	}
+}
+
+// OpenPostgres 使用纯 Go MIT pgwire 驱动连接 PostgreSQL 并初始化 6+1 关系表结构。
+func OpenPostgres(ctx context.Context, dsn string) (*SQLStore, error) {
+	return OpenPostgresWithDialer(ctx, dsn, nil)
+}
+
+// OpenPostgresWithDialer 允许注入自定义 DialContext 打开 PostgreSQL 后端。
+func OpenPostgresWithDialer(ctx context.Context, dsn string, dialFn func(ctx context.Context, network, addr string) (net.Conn, error)) (*SQLStore, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	db, err := pgwire.OpenDBWithDialer(dsn, dialFn)
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(16)
+	db.SetMaxIdleConns(4)
+	db.SetConnMaxLifetime(30 * time.Minute)
+
+	if err := db.PingContext(ctx); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("ping postgres: %w", err)
+	}
+	st := NewSQLStore(db, DialectPostgres)
+	if err := st.InitSchema(ctx); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	return st, nil
 }
 
 // Close 关闭底层数据库连接池（实现 io.Closer）。
@@ -256,8 +288,12 @@ func (s *SQLStore) UpdateArtifactState(contentHash string, to model.ArtifactStat
 	}
 	defer tx.Rollback()
 
+	query := `SELECT artifact_json, state FROM artifacts WHERE content_hash = ?`
+	if s.dialect == DialectPostgres {
+		query += ` FOR UPDATE`
+	}
 	var artJSON, stateStr string
-	err = tx.QueryRowContext(ctx, s.rebind(`SELECT artifact_json, state FROM artifacts WHERE content_hash = ?`), contentHash).
+	err = tx.QueryRowContext(ctx, s.rebind(query), contentHash).
 		Scan(&artJSON, &stateStr)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ArtifactRecord{}, fmt.Errorf("artifact %s not found", contentHash)
@@ -698,8 +734,9 @@ func (s *SQLStore) GetOutbox(eventID string) (OutboxRecord, bool) {
 }
 
 func (s *SQLStore) ListPendingOutbox(now time.Time) []OutboxRecord {
-	rows, err := s.db.Query(s.rebind(`SELECT payload_json, status, retry_count, last_error, next_attempt_at, created_at, updated_at, dispatched_at FROM outbox_events WHERE status = ? AND (next_attempt_at IS NULL OR next_attempt_at <= ?) ORDER BY created_at ASC, event_id ASC`),
-		OutboxStatusPending, now.UTC())
+	nowUTC := now.UTC()
+	rows, err := s.db.Query(s.rebind(`SELECT payload_json, status, retry_count, last_error, next_attempt_at, created_at, updated_at, dispatched_at FROM outbox_events WHERE status = ? AND (next_attempt_at IS NULL OR next_attempt_at <= ?) AND (claimed_until IS NULL OR claimed_until <= ?) ORDER BY created_at ASC, event_id ASC`),
+		OutboxStatusPending, nowUTC, nowUTC)
 	if err != nil {
 		return nil
 	}
@@ -743,17 +780,33 @@ func (s *SQLStore) TryClaimOutbox(eventID string, ttl time.Duration) bool {
 		ttl = 10 * time.Second
 	}
 	now := time.Now().UTC()
+	until := now.Add(ttl)
+
 	s.leaseMu.Lock()
-	defer s.leaseMu.Unlock()
-	for id, until := range s.leases {
-		if !until.After(now) {
+	for id, exp := range s.leases {
+		if !exp.After(now) {
 			delete(s.leases, id)
 		}
 	}
-	if until, ok := s.leases[eventID]; ok && until.After(now) {
+	if exp, ok := s.leases[eventID]; ok && exp.After(now) {
+		s.leaseMu.Unlock()
 		return false
 	}
-	s.leases[eventID] = now.Add(ttl)
+	s.leaseMu.Unlock()
+
+	res, err := s.db.Exec(s.rebind(`UPDATE outbox_events SET claimed_until = ?, updated_at = ? WHERE event_id = ? AND status = ? AND (claimed_until IS NULL OR claimed_until <= ?)`),
+		until, now, eventID, OutboxStatusPending, now)
+	if err != nil {
+		return false
+	}
+	aff, err := res.RowsAffected()
+	if err != nil || aff <= 0 {
+		return false
+	}
+
+	s.leaseMu.Lock()
+	s.leases[eventID] = until
+	s.leaseMu.Unlock()
 	return true
 }
 
@@ -761,6 +814,7 @@ func (s *SQLStore) ReleaseOutboxClaim(eventID string) {
 	if eventID == "" {
 		return
 	}
+	_, _ = s.db.Exec(s.rebind(`UPDATE outbox_events SET claimed_until = NULL WHERE event_id = ?`), eventID)
 	s.leaseMu.Lock()
 	delete(s.leases, eventID)
 	s.leaseMu.Unlock()
@@ -789,7 +843,7 @@ func (s *SQLStore) MarkOutboxDispatched(eventID string) error {
 		return fmt.Errorf("outbox event %s is %s; requeue before marking dispatched", eventID, status)
 	}
 	now := time.Now().UTC()
-	if _, err := tx.ExecContext(ctx, s.rebind(`UPDATE outbox_events SET status = ?, last_error = '', next_attempt_at = NULL, updated_at = ?, dispatched_at = ? WHERE event_id = ?`),
+	if _, err := tx.ExecContext(ctx, s.rebind(`UPDATE outbox_events SET status = ?, last_error = '', next_attempt_at = NULL, claimed_until = NULL, updated_at = ?, dispatched_at = ? WHERE event_id = ?`),
 		OutboxStatusDispatched, now, now, eventID); err != nil {
 		return err
 	}
@@ -828,7 +882,7 @@ func (s *SQLStore) RecordOutboxFailure(eventID, lastErr string, nextAttempt time
 		t := nextAttempt.UTC()
 		rec.NextAttemptAt = &t
 	}
-	if _, err := tx.ExecContext(ctx, s.rebind(`UPDATE outbox_events SET status = ?, retry_count = ?, last_error = ?, next_attempt_at = ?, updated_at = ? WHERE event_id = ?`),
+	if _, err := tx.ExecContext(ctx, s.rebind(`UPDATE outbox_events SET status = ?, retry_count = ?, last_error = ?, next_attempt_at = ?, claimed_until = NULL, updated_at = ? WHERE event_id = ?`),
 		rec.Status, rec.RetryCount, rec.LastError, rec.NextAttemptAt, now, eventID); err != nil {
 		return OutboxRecord{}, err
 	}
@@ -863,7 +917,7 @@ func (s *SQLStore) RequeueDeadLetter(eventID string) (OutboxRecord, error) {
 	rec.LastError = ""
 	rec.NextAttemptAt = nil
 	rec.UpdatedAt = now
-	if _, err := tx.ExecContext(ctx, s.rebind(`UPDATE outbox_events SET status = ?, retry_count = 0, last_error = '', next_attempt_at = NULL, updated_at = ? WHERE event_id = ?`),
+	if _, err := tx.ExecContext(ctx, s.rebind(`UPDATE outbox_events SET status = ?, retry_count = 0, last_error = '', next_attempt_at = NULL, claimed_until = NULL, updated_at = ? WHERE event_id = ?`),
 		OutboxStatusPending, now, eventID); err != nil {
 		return OutboxRecord{}, err
 	}

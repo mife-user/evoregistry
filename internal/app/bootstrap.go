@@ -33,7 +33,7 @@ import (
 )
 
 const (
-	Version                    = "0.1.0-mvp (arch-v4.0)"
+	Version                    = "0.3.0-dev (arch-v4.0)"
 	defaultSkillMaxConcurrency = 16
 )
 
@@ -89,34 +89,88 @@ func (h *proxyEgressHook) Prepare(artifact v1.ToolArtifact, replayVCR bool) (*ru
 
 // NewAllInOne 组装完整的本地多组件闭环实例，并预置一条示例财务查询工具基线。
 func NewAllInOne(cfg config.Config) (*Application, error) {
+	return NewAllInOneWithDeps(cfg, nil, nil)
+}
+
+// NewAllInOneWithDeps 允许调用方或测试注入共享 Store 与 EventBus（用于多副本 HA 控制面联调）。
+func NewAllInOneWithDeps(cfg config.Config, customStore store.Store, customBus events.EventBus) (*Application, error) {
 	storageDrv := strings.ToLower(strings.TrimSpace(cfg.StorageDriver))
 	if storageDrv == "" {
 		storageDrv = "memory_wal"
 	}
 	cfg.StorageDriver = storageDrv
 
-	var st store.Store
+	st := customStore
 	var err error
-	switch storageDrv {
-	case "memory_wal":
-		st, err = store.NewMemoryWALStore(cfg.WALPath)
-	case "embedded":
-		dataDir := strings.TrimSpace(cfg.DataDir)
-		if dataDir == "" {
-			dataDir = "./data/embedded"
+	if st == nil {
+		switch storageDrv {
+		case "memory_wal":
+			st, err = store.NewMemoryWALStore(cfg.WALPath)
+		case "embedded":
+			dataDir := strings.TrimSpace(cfg.DataDir)
+			if dataDir == "" {
+				dataDir = "./data/embedded"
+			}
+			st, err = store.NewEmbeddedStore(store.EmbeddedConfig{
+				DataDir:        dataDir,
+				AutoCompactOps: cfg.EmbeddedAutoCompactOps,
+				DisableFsync:   cfg.EmbeddedDisableFsync,
+			})
+		case "postgres", "postgresql":
+			if strings.TrimSpace(cfg.StorageDSN) == "" {
+				return nil, fmt.Errorf("storage_driver=postgres requires storage_dsn")
+			}
+			st, err = store.OpenPostgres(context.Background(), cfg.StorageDSN)
+		default:
+			return nil, fmt.Errorf("unsupported storage_driver %q (expected memory_wal, embedded, or postgres)", cfg.StorageDriver)
 		}
-		st, err = store.NewEmbeddedStore(store.EmbeddedConfig{
-			DataDir:        dataDir,
-			AutoCompactOps: cfg.EmbeddedAutoCompactOps,
-			DisableFsync:   cfg.EmbeddedDisableFsync,
-		})
-	default:
-		return nil, fmt.Errorf("unsupported storage_driver %q (expected memory_wal or embedded)", cfg.StorageDriver)
+		if err != nil {
+			return nil, err
+		}
 	}
-	if err != nil {
-		return nil, err
+
+	bus := customBus
+	if bus == nil {
+		ebDrv := strings.ToLower(strings.TrimSpace(cfg.EventBusDriver))
+		if ebDrv == "" {
+			ebDrv = "memory"
+		}
+		cfg.EventBusDriver = ebDrv
+		switch ebDrv {
+		case "memory":
+			bus = events.NewMemoryBus(200)
+		case "nats", "nats_jetstream":
+			bus, err = events.NewNATSBus(events.NATSConfig{
+				URL:           cfg.EventBusURL,
+				Stream:        cfg.EventBusStream,
+				SubjectPrefix: cfg.EventBusSubjectPrefix,
+				QueueGroup:    cfg.EventBusQueueGroup,
+				UseJetStream:  ebDrv == "nats_jetstream",
+				EnsureStream:  ebDrv == "nats_jetstream",
+			})
+		case "webhook":
+			eps := make([]events.WebhookEndpoint, 0, len(cfg.EventBusWebhookURLs))
+			for _, u := range cfg.EventBusWebhookURLs {
+				eps = append(eps, events.WebhookEndpoint{
+					URL:    u,
+					Secret: cfg.EventBusWebhookSecret,
+				})
+			}
+			bus, err = events.NewWebhookBus(events.WebhookConfig{
+				NodeID:        cfg.NodeID,
+				Endpoints:     eps,
+				SigningSecret: cfg.EventBusWebhookSecret,
+			})
+		default:
+			err = fmt.Errorf("unsupported event_bus driver %q", cfg.EventBusDriver)
+		}
+		if err != nil {
+			if closer, ok := st.(io.Closer); ok && customStore == nil {
+				_ = closer.Close()
+			}
+			return nil, err
+		}
 	}
-	bus := events.NewMemoryBus(200)
 	led := ledger.NewServiceWithConfig(st, bus, cfg.Outbox)
 	rt := alias.NewRouter(st, bus)
 	mockRunner := runtime.NewLocalRunner()
@@ -300,6 +354,7 @@ func NewAllInOne(cfg config.Config) (*Application, error) {
 	}), defaultSkillMaxConcurrency)
 
 	// 挂载事件闭环订阅关系
+	rt.RegisterSubscriptions(bus)
 	gw.RegisterSubscriptions(bus)
 	sb.RegisterSubscriptions(bus)
 	dw.RegisterSubscriptions(bus)
@@ -385,6 +440,11 @@ func (a *Application) Close(ctx context.Context) error {
 			case <-ctx.Done():
 				errs = append(errs, ctx.Err())
 			}
+		}
+	}
+	if closer, ok := a.Bus.(io.Closer); ok {
+		if err := closer.Close(); err != nil {
+			errs = append(errs, err)
 		}
 	}
 	if closer, ok := a.Store.(io.Closer); ok {
@@ -665,6 +725,10 @@ func (a *Application) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/events", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"events": a.Bus.RecentEvents(50)})
 	})
+
+	if wb, ok := a.Bus.(*events.WebhookBus); ok {
+		mux.Handle("POST /v1/events/ingest", wb)
+	}
 
 	mux.HandleFunc("GET /v1/outbox", func(w http.ResponseWriter, r *http.Request) {
 		var stats ledger.OutboxRelayStats

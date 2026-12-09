@@ -36,12 +36,33 @@ type Router struct {
 
 func NewRouter(st store.Store, bus events.EventBus) *Router {
 	r := &Router{store: st, bus: bus}
+	r.SyncFromStore()
+	return r
+}
+
+// SyncFromStore 从持久化存储全量重建不可变路由快照并原子替换，用于启动加载与多副本事件同步。
+func (r *Router) SyncFromStore() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	initial := make(map[string]v1.AliasRoute)
-	for _, rt := range st.ListRoutes() {
+	for _, rt := range r.store.ListRoutes() {
 		initial[rt.AliasURI] = rt
 	}
 	r.snapshot.Store(&initial)
-	return r
+}
+
+// RegisterSubscriptions 订阅跨副本路由变更事件，触发只读快照同步而不重复发布事件。
+func (r *Router) RegisterSubscriptions(bus events.EventBus) {
+	if bus == nil {
+		return
+	}
+	syncHandler := func(_ context.Context, _ cloudevents.Event) error {
+		r.SyncFromStore()
+		return nil
+	}
+	bus.Subscribe(cloudevents.EventRouteBound, syncHandler)
+	bus.Subscribe(cloudevents.EventRoutePromoted, syncHandler)
+	bus.Subscribe(cloudevents.EventRouteRolledBack, syncHandler)
 }
 
 func (r *Router) commitLocked(route v1.AliasRoute) error {

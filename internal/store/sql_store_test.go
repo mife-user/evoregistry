@@ -62,6 +62,7 @@ type stubOutboxRow struct {
 	retryCount   int
 	lastError    string
 	nextAttempt  *time.Time
+	claimedUntil *time.Time
 	createdAt    time.Time
 	updatedAt    time.Time
 	dispatchedAt *time.Time
@@ -108,7 +109,7 @@ func (c *stubConn) ExecContext(_ context.Context, query string, args []driver.Na
 
 	q := strings.TrimSpace(query)
 	switch {
-	case strings.HasPrefix(q, "CREATE TABLE"), strings.HasPrefix(q, "CREATE INDEX"):
+	case strings.HasPrefix(q, "CREATE TABLE"), strings.HasPrefix(q, "CREATE INDEX"), strings.HasPrefix(q, "ALTER TABLE"):
 		return driver.RowsAffected(0), nil
 	case strings.HasPrefix(q, "INSERT INTO artifacts"):
 		h := args[0].Value.(string)
@@ -154,12 +155,35 @@ func (c *stubConn) ExecContext(_ context.Context, query string, args []driver.Na
 			updatedAt:   args[5].Value.(time.Time),
 		}
 		return driver.RowsAffected(1), nil
-	case strings.HasPrefix(q, "UPDATE outbox_events SET status = ?, last_error = '', next_attempt_at = NULL, updated_at = ?, dispatched_at = ?"):
+	case strings.HasPrefix(q, "UPDATE outbox_events SET claimed_until = NULL"):
+		id := args[0].Value.(string)
+		if row, ok := c.state.outbox[id]; ok {
+			row.claimedUntil = nil
+			c.state.outbox[id] = row
+			return driver.RowsAffected(1), nil
+		}
+		return driver.RowsAffected(0), nil
+	case strings.HasPrefix(q, "UPDATE outbox_events SET claimed_until ="):
+		until := args[0].Value.(time.Time)
+		upd := args[1].Value.(time.Time)
+		id := args[2].Value.(string)
+		wantStatus := args[3].Value.(string)
+		now := args[4].Value.(time.Time)
+		row, ok := c.state.outbox[id]
+		if !ok || row.status != wantStatus || (row.claimedUntil != nil && row.claimedUntil.After(now)) {
+			return driver.RowsAffected(0), nil
+		}
+		row.claimedUntil = &until
+		row.updatedAt = upd
+		c.state.outbox[id] = row
+		return driver.RowsAffected(1), nil
+	case strings.HasPrefix(q, "UPDATE outbox_events SET status = ?, last_error = '', next_attempt_at = NULL"):
 		id := args[3].Value.(string)
 		row := c.state.outbox[id]
 		row.status = args[0].Value.(string)
 		row.lastError = ""
 		row.nextAttempt = nil
+		row.claimedUntil = nil
 		row.updatedAt = args[1].Value.(time.Time)
 		dt := args[2].Value.(time.Time)
 		row.dispatchedAt = &dt
@@ -172,10 +196,11 @@ func (c *stubConn) ExecContext(_ context.Context, query string, args []driver.Na
 		row.retryCount = 0
 		row.lastError = ""
 		row.nextAttempt = nil
+		row.claimedUntil = nil
 		row.updatedAt = args[1].Value.(time.Time)
 		c.state.outbox[id] = row
 		return driver.RowsAffected(1), nil
-	case strings.HasPrefix(q, "UPDATE outbox_events SET status = ?, retry_count = ?, last_error = ?, next_attempt_at = ?, updated_at = ?"):
+	case strings.HasPrefix(q, "UPDATE outbox_events SET status = ?, retry_count = ?, last_error = ?, next_attempt_at = ?"):
 		id := args[5].Value.(string)
 		row := c.state.outbox[id]
 		row.status = args[0].Value.(string)
@@ -187,6 +212,7 @@ func (c *stubConn) ExecContext(_ context.Context, query string, args []driver.Na
 		} else {
 			row.nextAttempt = nil
 		}
+		row.claimedUntil = nil
 		row.updatedAt = args[4].Value.(time.Time)
 		c.state.outbox[id] = row
 		return driver.RowsAffected(1), nil
@@ -373,8 +399,16 @@ func (c *stubConn) QueryContext(_ context.Context, query string, args []driver.N
 	case strings.HasPrefix(q, "SELECT payload_json, status, retry_count, last_error, next_attempt_at, created_at, updated_at, dispatched_at FROM outbox_events"):
 		var rows [][]driver.Value
 		for _, r := range c.state.outbox {
-			if strings.Contains(q, "WHERE status =") && r.status != OutboxStatusPending {
-				continue
+			if strings.Contains(q, "WHERE status =") {
+				if r.status != OutboxStatusPending {
+					continue
+				}
+				if len(args) >= 3 {
+					nowArg := args[2].Value.(time.Time)
+					if r.claimedUntil != nil && r.claimedUntil.After(nowArg) {
+						continue
+					}
+				}
 			}
 			var nextV, dispV driver.Value
 			if r.nextAttempt != nil {
@@ -574,5 +608,51 @@ func TestSQLStoreSchemaPlaceholdersAndTransactions(t *testing.T) {
 	}
 	if err := st.Close(); err != nil {
 		t.Fatalf("SQLStore.Close failed: %v", err)
+	}
+}
+
+func TestSQLStoreCrossReplicaOutboxLease(t *testing.T) {
+	sharedState := &stubDBState{
+		artifacts: make(map[string]stubArtifactRow),
+		routes:    make(map[string]v1.AliasRoute),
+		snapshots: make(map[string]stubSnapshotRow),
+		runs:      make(map[string]stubRunRow),
+		outbox:    make(map[string]stubOutboxRow),
+		skills:    make(map[string]v1.SkillSpec),
+	}
+	replicaA := NewSQLStore(sql.OpenDB(&stubConnector{state: sharedState}), DialectPostgres)
+	replicaB := NewSQLStore(sql.OpenDB(&stubConnector{state: sharedState}), DialectPostgres)
+	defer replicaA.Close()
+	defer replicaB.Close()
+
+	evt := cloudevents.NewEvent(cloudevents.EventArtifactDraftCreated, "test", "h1", nil)
+	art := v1.ToolArtifact{
+		Name:            "tool:ha",
+		ContentHash:     "sha256:ha1",
+		ActorRole:       v1.ActorHuman,
+		CreatedBy:       "human:alice",
+		SideEffectLevel: v1.SideEffectReadOnly,
+	}
+	if err := replicaA.PutArtifact(ArtifactRecord{Artifact: art, State: model.ArtifactDraft}, &evt); err != nil {
+		t.Fatalf("PutArtifact: %v", err)
+	}
+
+	if !replicaA.TryClaimOutbox(evt.ID, 60*time.Millisecond) {
+		t.Fatal("replicaA should claim pending outbox event")
+	}
+	if replicaB.TryClaimOutbox(evt.ID, 60*time.Millisecond) {
+		t.Fatal("replicaB must not double-claim active outbox lease")
+	}
+	if pending := replicaB.ListPendingOutbox(time.Now().UTC()); len(pending) != 0 {
+		t.Fatalf("replicaB should not see claimed event, got %d", len(pending))
+	}
+
+	time.Sleep(80 * time.Millisecond)
+	if !replicaB.TryClaimOutbox(evt.ID, 2*time.Second) {
+		t.Fatal("replicaB should take over expired outbox lease")
+	}
+	replicaB.ReleaseOutboxClaim(evt.ID)
+	if !replicaA.TryClaimOutbox(evt.ID, 2*time.Second) {
+		t.Fatal("replicaA should claim after release")
 	}
 }

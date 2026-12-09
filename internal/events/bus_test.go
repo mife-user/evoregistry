@@ -1,0 +1,454 @@
+package events
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/evoregistry/evoregistry/pkg/cloudevents"
+)
+
+type pipeListener struct {
+	addr   net.Addr
+	conns  chan net.Conn
+	closed chan struct{}
+	once   sync.Once
+}
+
+func newPipeListener(addrStr string) *pipeListener {
+	tcpAddr, _ := net.ResolveTCPAddr("tcp", addrStr)
+	if tcpAddr == nil {
+		tcpAddr = &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 4222}
+	}
+	return &pipeListener{
+		addr:   tcpAddr,
+		conns:  make(chan net.Conn, 64),
+		closed: make(chan struct{}),
+	}
+}
+
+func (l *pipeListener) DialContext(ctx context.Context, _, _ string) (net.Conn, error) {
+	c1, c2 := net.Pipe()
+	select {
+	case <-ctx.Done():
+		_ = c1.Close()
+		_ = c2.Close()
+		return nil, ctx.Err()
+	case <-l.closed:
+		_ = c1.Close()
+		_ = c2.Close()
+		return nil, net.ErrClosed
+	case l.conns <- c2:
+		return c1, nil
+	}
+}
+
+func (l *pipeListener) Accept() (net.Conn, error) {
+	select {
+	case <-l.closed:
+		return nil, net.ErrClosed
+	case c := <-l.conns:
+		return c, nil
+	}
+}
+
+func (l *pipeListener) Close() error {
+	l.once.Do(func() { close(l.closed) })
+	return nil
+}
+
+func (l *pipeListener) Addr() net.Addr { return l.addr }
+
+type mockNATSClient struct {
+	nc   net.Conn
+	bw   *bufio.Writer
+	subs map[string]string // sid -> subject
+}
+
+type mockNATSServer struct {
+	ln           *pipeListener
+	requireToken string
+	jetStream    bool
+	failPubAck   atomic.Bool
+	mu           sync.Mutex
+	clients      []*mockNATSClient
+	streams      []string
+	wg           sync.WaitGroup
+}
+
+func startMockNATSServer(t *testing.T, token string, jetStream bool) *mockNATSServer {
+	t.Helper()
+	ln := newPipeListener("127.0.0.1:4222")
+	s := &mockNATSServer{
+		ln:           ln,
+		requireToken: token,
+		jetStream:    jetStream,
+	}
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		for {
+			nc, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			s.wg.Add(1)
+			go func(c net.Conn) {
+				defer s.wg.Done()
+				s.serveClient(c)
+			}(nc)
+		}
+	}()
+	return s
+}
+
+func (s *mockNATSServer) close() {
+	_ = s.ln.Close()
+	s.mu.Lock()
+	for _, c := range s.clients {
+		_ = c.nc.Close()
+	}
+	s.mu.Unlock()
+	s.wg.Wait()
+}
+
+func (s *mockNATSServer) dropAllClients() {
+	s.mu.Lock()
+	for _, c := range s.clients {
+		_ = c.nc.Close()
+	}
+	s.clients = nil
+	s.mu.Unlock()
+}
+
+func (s *mockNATSServer) serveClient(nc net.Conn) {
+	defer nc.Close()
+	br := bufio.NewReader(nc)
+	bw := bufio.NewWriter(nc)
+
+	_, _ = bw.WriteString(`INFO {"server_id":"mock-nats","version":"2.10.0","headers":true,"max_payload":8388608}` + "\r\n")
+	_ = bw.Flush()
+
+	mc := &mockNATSClient{nc: nc, bw: bw, subs: make(map[string]string)}
+	s.mu.Lock()
+	s.clients = append(s.clients, mc)
+	s.mu.Unlock()
+
+	for {
+		line, err := br.ReadString('\n')
+		if err != nil {
+			return
+		}
+		trimmed := strings.TrimRight(line, "\r\n")
+		switch {
+		case strings.HasPrefix(trimmed, "CONNECT "):
+			var opts map[string]any
+			_ = json.Unmarshal([]byte(strings.TrimPrefix(trimmed, "CONNECT ")), &opts)
+			if s.requireToken != "" {
+				tok, _ := opts["auth_token"].(string)
+				if tok != s.requireToken {
+					_, _ = bw.WriteString("-ERR 'Authorization Violation'\r\n")
+					_ = bw.Flush()
+					return
+				}
+			}
+		case trimmed == "PING":
+			_, _ = bw.WriteString("PONG\r\n")
+			_ = bw.Flush()
+		case strings.HasPrefix(trimmed, "SUB "):
+			fields := strings.Fields(trimmed)
+			if len(fields) >= 3 {
+				subj := fields[1]
+				sid := fields[len(fields)-1]
+				s.mu.Lock()
+				mc.subs[sid] = subj
+				s.mu.Unlock()
+			}
+		case strings.HasPrefix(trimmed, "UNSUB "):
+			fields := strings.Fields(trimmed)
+			if len(fields) >= 2 {
+				s.mu.Lock()
+				delete(mc.subs, fields[1])
+				s.mu.Unlock()
+			}
+		case strings.HasPrefix(trimmed, "PUB "), strings.HasPrefix(trimmed, "HPUB "):
+			isHPUB := strings.HasPrefix(trimmed, "HPUB ")
+			fields := strings.Fields(trimmed)
+			subj := fields[1]
+			var replyTo string
+			var hdrLen, totalLen int
+			if isHPUB {
+				if len(fields) == 5 {
+					replyTo = fields[2]
+					hdrLen, _ = strconv.Atoi(fields[3])
+					totalLen, _ = strconv.Atoi(fields[4])
+				} else {
+					hdrLen, _ = strconv.Atoi(fields[2])
+					totalLen, _ = strconv.Atoi(fields[3])
+				}
+			} else {
+				if len(fields) == 4 {
+					replyTo = fields[2]
+					totalLen, _ = strconv.Atoi(fields[3])
+				} else {
+					totalLen, _ = strconv.Atoi(fields[2])
+				}
+			}
+			buf := make([]byte, totalLen+2)
+			if _, err := io.ReadFull(br, buf); err != nil {
+				return
+			}
+			raw := buf[:totalLen]
+			payload := raw[hdrLen:]
+
+			if strings.HasPrefix(subj, "$JS.API.STREAM.CREATE.") && replyTo != "" {
+				streamName := strings.TrimPrefix(subj, "$JS.API.STREAM.CREATE.")
+				s.mu.Lock()
+				s.streams = append(s.streams, streamName)
+				s.mu.Unlock()
+				ack := `{"config":{"name":"` + streamName + `"}}`
+				s.deliver(replyTo, []byte(ack))
+				continue
+			}
+
+			if s.jetStream && replyTo != "" {
+				if s.failPubAck.Load() {
+					s.deliver(replyTo, []byte(`{"error":{"code":500,"description":"stream storage full"}}`))
+					continue
+				}
+				s.deliver(replyTo, []byte(`{"stream":"EVOREGISTRY_EVENTS","seq":1}`))
+			}
+			s.deliver(subj, payload)
+		}
+	}
+}
+
+func (s *mockNATSServer) deliver(subj string, payload []byte) {
+	s.mu.Lock()
+	clients := append([]*mockNATSClient(nil), s.clients...)
+	s.mu.Unlock()
+
+	for _, c := range clients {
+		s.mu.Lock()
+		var matchedSIDs []string
+		for sid, pattern := range c.subs {
+			if natsSubjectMatch(pattern, subj) {
+				matchedSIDs = append(matchedSIDs, sid)
+			}
+		}
+		s.mu.Unlock()
+		for _, sid := range matchedSIDs {
+			_, _ = fmt.Fprintf(c.bw, "MSG %s %s %d\r\n", subj, sid, len(payload))
+			_, _ = c.bw.Write(payload)
+			_, _ = c.bw.WriteString("\r\n")
+			_ = c.bw.Flush()
+		}
+	}
+}
+
+func natsSubjectMatch(pattern, subj string) bool {
+	if pattern == subj {
+		return true
+	}
+	if strings.HasSuffix(pattern, ".>") {
+		prefix := strings.TrimSuffix(pattern, ">")
+		return strings.HasPrefix(subj, prefix)
+	}
+	return false
+}
+
+func TestNATSBusCoreJetStreamAndReconnect(t *testing.T) {
+	srv := startMockNATSServer(t, "secret-tok", true)
+	defer srv.close()
+
+	bus, err := NewNATSBus(NATSConfig{
+		URL:            "nats://secret-tok@127.0.0.1:4222",
+		Stream:         "EVOREGISTRY_EVENTS",
+		UseJetStream:   true,
+		EnsureStream:   true,
+		ReconnectWait:  30 * time.Millisecond,
+		PublishTimeout: 2 * time.Second,
+		DialContext:    srv.ln.DialContext,
+	})
+	if err != nil {
+		t.Fatalf("NewNATSBus: %v", err)
+	}
+	defer bus.Close()
+
+	srv.mu.Lock()
+	hasStream := len(srv.streams) == 1 && srv.streams[0] == "EVOREGISTRY_EVENTS"
+	srv.mu.Unlock()
+	if !hasStream {
+		t.Fatal("expected EnsureStream to create EVOREGISTRY_EVENTS")
+	}
+
+	gotCh := make(chan cloudevents.Event, 4)
+	bus.Subscribe(cloudevents.EventRoutePromoted, func(_ context.Context, evt cloudevents.Event) error {
+		gotCh <- evt
+		return nil
+	})
+
+	evt1 := cloudevents.NewEvent(cloudevents.EventRoutePromoted, "core", "tool:a@stable", map[string]any{"ok": true})
+	if err := bus.Publish(context.Background(), evt1); err != nil {
+		t.Fatalf("Publish evt1: %v", err)
+	}
+
+	select {
+	case got := <-gotCh:
+		if got.ID != evt1.ID {
+			t.Fatalf("expected event id %s, got %s", evt1.ID, got.ID)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timeout waiting for NATS event")
+	}
+
+	// JetStream PubAck 拒绝应返回错误以便 Outbox 重试
+	srv.failPubAck.Store(true)
+	if err := bus.Publish(context.Background(), cloudevents.NewEvent(cloudevents.EventRoutePromoted, "core", "s", nil)); err == nil || !strings.Contains(err.Error(), "stream storage full") {
+		t.Fatalf("expected JetStream PubAck error, got %v", err)
+	}
+	srv.failPubAck.Store(false)
+
+	// 注入检查：非法 event type 不允许换行符
+	if err := bus.Publish(context.Background(), cloudevents.Event{ID: "x", Type: "bad\r\nsub"}); err == nil {
+		t.Fatal("expected error for CRLF in event type")
+	}
+
+	// 模拟连接断开并重连自动恢复 SUB 订阅
+	srv.dropAllClients()
+	deadline := time.Now().Add(2 * time.Second)
+	var pubErr error
+	for time.Now().Before(deadline) {
+		evt2 := cloudevents.NewEvent(cloudevents.EventRoutePromoted, "core", "tool:b@stable", nil)
+		pubErr = bus.Publish(context.Background(), evt2)
+		if pubErr == nil {
+			select {
+			case got := <-gotCh:
+				if got.ID == evt2.ID {
+					return
+				}
+			case <-time.After(500 * time.Millisecond):
+			}
+		}
+		time.Sleep(40 * time.Millisecond)
+	}
+	t.Fatalf("expected NATS reconnect and resubscribe to succeed, last err=%v", pubErr)
+}
+
+func TestWebhookBusBroadcastHMACDedupAndRetry(t *testing.T) {
+	// 使用内存 http.RoundTripper 绑定 Handler，在零真实 socket 连接的沙盒环境测试完整 HTTP Webhook 协议栈
+	routes := make(map[string]http.Handler)
+	var mu sync.RWMutex
+	client := &http.Client{
+		Timeout: 2 * time.Second,
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			mu.RLock()
+			h := routes[req.URL.Host]
+			mu.RUnlock()
+			if h == nil {
+				return nil, fmt.Errorf("unknown host %s", req.URL.Host)
+			}
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			return rec.Result(), nil
+		}),
+	}
+
+	busA, err := NewWebhookBus(WebhookConfig{
+		NodeID:        "replica-a",
+		SigningSecret: "cluster-hmac-secret",
+		HTTPClient:    client,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer busA.Close()
+
+	busB, err := NewWebhookBus(WebhookConfig{
+		NodeID:        "replica-b",
+		SigningSecret: "cluster-hmac-secret",
+		HTTPClient:    client,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer busB.Close()
+
+	mu.Lock()
+	routes["replica-a.local"] = busA
+	routes["replica-b.local"] = busB
+	mu.Unlock()
+
+	if err := busA.AddEndpoint(WebhookEndpoint{URL: "http://replica-b.local/v1/events/ingest", MaxRetries: 2}); err != nil {
+		t.Fatal(err)
+	}
+
+	var failFirst atomic.Bool
+	failFirst.Store(true)
+	var receivedCount atomic.Int32
+	busB.Subscribe(cloudevents.EventRoutePromoted, func(_ context.Context, evt cloudevents.Event) error {
+		if failFirst.Swap(false) {
+			return errors.New("transient handler failure")
+		}
+		receivedCount.Add(1)
+		return nil
+	})
+
+	evt := cloudevents.NewEvent(cloudevents.EventRoutePromoted, "replica-a", "tool:fin@stable", map[string]any{"v": 2})
+	if err := busA.Publish(context.Background(), evt); err != nil {
+		t.Fatalf("WebhookBus Publish with retry failed: %v", err)
+	}
+	if receivedCount.Load() != 1 {
+		t.Fatalf("expected busB to receive event once after retry, got %d", receivedCount.Load())
+	}
+
+	// 验证未签名 / 伪造签名请求被拒绝
+	badReq := httptest.NewRequest(http.MethodPost, "http://replica-b.local/v1/events/ingest", strings.NewReader(`{"id":"x","type":"t"}`))
+	rec := httptest.NewRecorder()
+	busB.ServeHTTP(rec, badReq)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for missing signature, got %d", rec.Code)
+	}
+
+	// 验证重复事件幂等去重
+	body, _ := json.Marshal(evt)
+	dupReq := httptest.NewRequest(http.MethodPost, "http://replica-b.local/v1/events/ingest", strings.NewReader(string(body)))
+	dupReq.Header.Set("X-EvoRegistry-Origin", "replica-a")
+	dupReq.Header.Set("X-EvoRegistry-Signature-256", "sha256="+computeHMACSHA256Hex("cluster-hmac-secret", body))
+	dupRec := httptest.NewRecorder()
+	busB.ServeHTTP(dupRec, dupReq)
+	if dupRec.Code != http.StatusOK || !strings.Contains(dupRec.Body.String(), "duplicate") {
+		t.Fatalf("expected duplicate ack, got %d %s", dupRec.Code, dupRec.Body.String())
+	}
+	if receivedCount.Load() != 1 {
+		t.Fatalf("duplicate event must not re-invoke handler, count=%d", receivedCount.Load())
+	}
+
+	// 验证同源 Origin 防回环
+	selfReq := httptest.NewRequest(http.MethodPost, "http://replica-a.local/v1/events/ingest", strings.NewReader(string(body)))
+	selfReq.Header.Set("X-EvoRegistry-Origin", "replica-a")
+	selfReq.Header.Set("X-EvoRegistry-Signature-256", "sha256="+computeHMACSHA256Hex("cluster-hmac-secret", body))
+	selfRec := httptest.NewRecorder()
+	busA.ServeHTTP(selfRec, selfReq)
+	if selfRec.Code != http.StatusOK || !strings.Contains(selfRec.Body.String(), "ignored_self_origin") {
+		t.Fatalf("expected ignored_self_origin, got %d %s", selfRec.Code, selfRec.Body.String())
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}

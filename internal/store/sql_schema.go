@@ -14,7 +14,7 @@ func SchemaStatements(dialect SQLDialect) []string {
 	if dialect == DialectPostgres {
 		tsType = "TIMESTAMPTZ"
 	}
-	return []string{
+	stmts := []string{
 		`CREATE TABLE IF NOT EXISTS artifacts (
     content_hash        TEXT PRIMARY KEY,
     tool_name           TEXT NOT NULL,
@@ -87,6 +87,7 @@ func SchemaStatements(dialect SQLDialect) []string {
     retry_count         INTEGER NOT NULL DEFAULT 0,
     last_error          TEXT,
     next_attempt_at     ` + tsType + `,
+    claimed_until       ` + tsType + `,
     created_at          ` + tsType + ` NOT NULL,
     updated_at          ` + tsType + ` NOT NULL,
     dispatched_at       ` + tsType + `
@@ -99,4 +100,8 @@ func SchemaStatements(dialect SQLDialect) []string {
     updated_at          ` + tsType + ` NOT NULL
 )`,
 	}
+	if dialect == DialectPostgres {
+		stmts = append(stmts, `ALTER TABLE outbox_events ADD COLUMN IF NOT EXISTS claimed_until TIMESTAMPTZ`)
+	}
+	return stmts
 }

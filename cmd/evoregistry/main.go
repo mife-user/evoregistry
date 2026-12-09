@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -43,9 +44,16 @@ func main() {
 type runtimeFlagSet struct {
 	configPath         *string
 	policyPath         *string
+	nodeID             *string
 	storageDriver      *string
+	storageDSN         *string
 	walPath            *string
 	dataDir            *string
+	eventBusDriver     *string
+	natsURL            *string
+	natsStream         *string
+	webhookEndpoints   *string
+	webhookSecret      *string
 	adminToken         *string
 	executorMode       *string
 	containerEngine    *string
@@ -61,9 +69,16 @@ func registerRuntimeFlags(fs *flag.FlagSet) *runtimeFlagSet {
 	return &runtimeFlagSet{
 		configPath:         fs.String("config", "", "可选 YAML 配置文件路径（如 configs/config.dev.yaml）"),
 		policyPath:         fs.String("policy", "", "可选 BYO 策略路由 YAML 文件路径（如 configs/registry-policy.example.yaml）"),
-		storageDriver:      fs.String("storage", "memory_wal", "持久化存储引擎：memory_wal | embedded"),
+		nodeID:             fs.String("node-id", "", "可选节点唯一标识（多副本部署防事件回环）"),
+		storageDriver:      fs.String("storage", "memory_wal", "持久化存储引擎：memory_wal | embedded | postgres"),
+		storageDSN:         fs.String("dsn", "", "PostgreSQL 连接 DSN（storage=postgres 时必填）"),
 		walPath:            fs.String("wal", "", "可选本地 JSONL WAL 持久化路径（留空则纯内存运行）"),
 		dataDir:            fs.String("data-dir", "", "embedded 存储引擎数据目录（默认 ./data/embedded）"),
+		eventBusDriver:     fs.String("event-bus", "memory", "事件总线驱动：memory | nats | nats_jetstream | webhook"),
+		natsURL:            fs.String("nats-url", "", "NATS 服务地址（如 nats://127.0.0.1:4222）"),
+		natsStream:         fs.String("nats-stream", "EVOREGISTRY_EVENTS", "NATS JetStream 流名称"),
+		webhookEndpoints:   fs.String("webhook-endpoints", "", "逗号分隔的远端 Webhook 事件接收端点 URL"),
+		webhookSecret:      fs.String("webhook-secret", "", "Webhook 事件总线 HMAC-SHA256 签名密钥"),
 		adminToken:         fs.String("admin-token", "", "可选控制面写接口 Bearer 鉴权令牌"),
 		executorMode:       fs.String("executor", "mock", "工具执行驱动模式：mock（演示模拟）、subprocess（Tier 0 子进程）或 container（Tier 1 容器沙盒）"),
 		containerEngine:    fs.String("container-engine", "auto", "Tier 1 容器引擎：auto | docker | podman"),
@@ -96,14 +111,40 @@ func resolveConfigFromFlags(fs *flag.FlagSet, rf *runtimeFlagSet) (config.Config
 	setFlags := make(map[string]bool)
 	fs.Visit(func(f *flag.Flag) { setFlags[f.Name] = true })
 
+	if setFlags["node-id"] {
+		cfg.NodeID = *rf.nodeID
+	}
 	if setFlags["storage"] {
 		cfg.StorageDriver = *rf.storageDriver
+	}
+	if setFlags["dsn"] {
+		cfg.StorageDSN = *rf.storageDSN
 	}
 	if setFlags["wal"] {
 		cfg.WALPath = *rf.walPath
 	}
 	if setFlags["data-dir"] {
 		cfg.DataDir = *rf.dataDir
+	}
+	if setFlags["event-bus"] {
+		cfg.EventBusDriver = *rf.eventBusDriver
+	}
+	if setFlags["nats-url"] {
+		cfg.EventBusURL = *rf.natsURL
+	}
+	if setFlags["nats-stream"] {
+		cfg.EventBusStream = *rf.natsStream
+	}
+	if setFlags["webhook-endpoints"] {
+		cfg.EventBusWebhookURLs = nil
+		for _, part := range strings.Split(*rf.webhookEndpoints, ",") {
+			if p := strings.TrimSpace(part); p != "" {
+				cfg.EventBusWebhookURLs = append(cfg.EventBusWebhookURLs, p)
+			}
+		}
+	}
+	if setFlags["webhook-secret"] {
+		cfg.EventBusWebhookSecret = *rf.webhookSecret
 	}
 	if setFlags["admin-token"] {
 		cfg.AdminToken = *rf.adminToken

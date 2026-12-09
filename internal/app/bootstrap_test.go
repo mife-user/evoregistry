@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/evoregistry/evoregistry/internal/config"
+	"github.com/evoregistry/evoregistry/internal/events"
 	"github.com/evoregistry/evoregistry/internal/ledger"
 	"github.com/evoregistry/evoregistry/internal/mcp"
 	"github.com/evoregistry/evoregistry/internal/model"
@@ -1125,5 +1126,122 @@ func TestSchemaPrecheckOnSubmitAndSkillEngineInputValidation(t *testing.T) {
 	}
 	if snaps := application.Store.ListSnapshots(); len(snaps) != 0 {
 		t.Fatalf("expected no forensic snapshots created on InputSchemaViolation, got %+v", snaps)
+	}
+}
+
+type testRoundTripper func(*http.Request) (*http.Response, error)
+
+func (f testRoundTripper) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+// TestMultiReplicaHARouteSyncWithWebhookBus 验证双副本共享 Store + WebhookBus 互连时的跨副本路由原子同步。
+func TestMultiReplicaHARouteSyncWithWebhookBus(t *testing.T) {
+	sharedStore, err := store.NewMemoryWALStore("")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.RWMutex
+	handlers := make(map[string]http.Handler)
+	client := &http.Client{
+		Timeout: 2 * time.Second,
+		Transport: testRoundTripper(func(req *http.Request) (*http.Response, error) {
+			mu.RLock()
+			h := handlers[req.URL.Host]
+			mu.RUnlock()
+			if h == nil {
+				return nil, http.ErrServerClosed
+			}
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			return rec.Result(), nil
+		}),
+	}
+
+	busA, err := events.NewWebhookBus(events.WebhookConfig{
+		NodeID:        "ha-replica-a",
+		SigningSecret: "ha-secret",
+		HTTPClient:    client,
+		Endpoints: []events.WebhookEndpoint{
+			{URL: "http://replica-b.internal/v1/events/ingest"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	busB, err := events.NewWebhookBus(events.WebhookConfig{
+		NodeID:        "ha-replica-b",
+		SigningSecret: "ha-secret",
+		HTTPClient:    client,
+		Endpoints: []events.WebhookEndpoint{
+			{URL: "http://replica-a.internal/v1/events/ingest"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	appA, err := NewAllInOneWithDeps(config.DefaultDevConfig(), sharedStore, busA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer appA.Close(context.Background())
+
+	appB, err := NewAllInOneWithDeps(config.DefaultDevConfig(), sharedStore, busB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer appB.Close(context.Background())
+
+	mu.Lock()
+	handlers["replica-a.internal"] = appA.Handler()
+	handlers["replica-b.internal"] = appB.Handler()
+	mu.Unlock()
+
+	// 在 Replica A 注册新工具并绑定新别名
+	newArt := v1.ToolArtifact{
+		Name:            "tool:ha_sync_tool",
+		Description:     "HA sync verification tool",
+		CreatedBy:       "human:alice",
+		ActorRole:       v1.ActorHuman,
+		SideEffectLevel: v1.SideEffectReadOnly,
+		RuntimeFingerprint: v1.RuntimeFingerprint{
+			BaseImage: "ghcr.io/evoregistry/python-runner:3.11-slim",
+			TimeoutMS: 3000,
+		},
+		SecurityManifest: v1.SecurityManifest{
+			EgressAllowlist: []string{`^https://api\.sec\.gov/v1/.*`},
+		},
+		Contract: v1.ContractSpec{
+			InputSchema:  map[string]any{"type": "object"},
+			OutputSchema: map[string]any{"type": "object"},
+		},
+		Payload: v1.ToolPayload{
+			Entrypoint: "main:execute",
+			SourceCode: "def execute(p):\n    return {'ok': True}\n",
+		},
+	}
+	rec, err := appA.Ledger.SubmitArtifact(context.Background(), newArt, "")
+	if err != nil {
+		t.Fatalf("appA SubmitArtifact failed: %v", err)
+	}
+	if _, err := appA.Router.BindDirect("tool:ha_sync_tool@stable", newArt.Name, rec.Artifact.ContentHash, v1.SideEffectReadOnly); err != nil {
+		t.Fatalf("appA BindDirect failed: %v", err)
+	}
+
+	// Replica B 未直接写入路由，应通过 Webhook 事件自动同步快照
+	dec, err := appB.Router.Resolve("tool:ha_sync_tool@stable")
+	if err != nil || dec.TargetHash != rec.Artifact.ContentHash {
+		t.Fatalf("expected appB router synced to %s, got dec=%+v err=%v", rec.Artifact.ContentHash, dec, err)
+	}
+
+	// 验证 configs/config.prod.yaml 解析完整正确
+	prodCfg, err := config.LoadConfigFile(filepath.Join("..", "..", "configs", "config.prod.yaml"))
+	if err != nil {
+		t.Fatalf("LoadConfigFile config.prod.yaml failed: %v", err)
+	}
+	if prodCfg.StorageDriver != "postgres" || prodCfg.EventBusDriver != "nats_jetstream" || prodCfg.EventBusStream != "EVOREGISTRY_EVENTS" {
+		t.Fatalf("unexpected config.prod.yaml parsed fields: %+v", prodCfg)
 	}
 }

@@ -33,9 +33,15 @@ func LoadConfigFile(path string) (Config, error) {
 	if m, ok := asString(root["mode"]); ok && m != "" {
 		cfg.Mode = m
 	}
+	if nid, ok := asString(root["node_id"]); ok && nid != "" {
+		cfg.NodeID = nid
+	}
 	if srv, ok := asMap(root["server"]); ok {
 		if addr, ok := asString(srv["addr"]); ok && addr != "" {
 			cfg.ListenAddr = addr
+		}
+		if nid, ok := asString(srv["node_id"]); ok && nid != "" && cfg.NodeID == "" {
+			cfg.NodeID = nid
 		}
 		if b, ok := asBool(srv["enable_console"]); ok {
 			cfg.EnableConsole = b
@@ -70,6 +76,42 @@ func LoadConfigFile(path string) (Config, error) {
 		}
 		if pollMS, ok := asInt(st["outbox_poll_interval_ms"]); ok && pollMS > 0 {
 			cfg.Outbox.PollInterval = time.Duration(pollMS) * time.Millisecond
+		}
+	}
+	if eb, ok := asMap(root["event_bus"]); ok {
+		if drv, ok := asString(eb["driver"]); ok && drv != "" {
+			cfg.EventBusDriver = drv
+		}
+		if u, ok := asString(eb["url"]); ok {
+			cfg.EventBusURL = u
+		}
+		if s, ok := asString(eb["stream"]); ok && s != "" {
+			cfg.EventBusStream = s
+		}
+		if p, ok := asString(eb["subject_prefix"]); ok {
+			cfg.EventBusSubjectPrefix = p
+		}
+		if qg, ok := asString(eb["queue_group"]); ok {
+			cfg.EventBusQueueGroup = qg
+		}
+		if sec, ok := asString(eb["webhook_secret"]); ok {
+			cfg.EventBusWebhookSecret = sec
+		}
+		if rawEps, exists := eb["webhook_endpoints"]; exists {
+			switch tv := rawEps.(type) {
+			case []any:
+				for _, item := range tv {
+					if s, ok := asString(item); ok && strings.TrimSpace(s) != "" {
+						cfg.EventBusWebhookURLs = append(cfg.EventBusWebhookURLs, strings.TrimSpace(s))
+					}
+				}
+			case string:
+				for _, part := range strings.Split(tv, ",") {
+					if p := strings.TrimSpace(part); p != "" {
+						cfg.EventBusWebhookURLs = append(cfg.EventBusWebhookURLs, p)
+					}
+				}
+			}
 		}
 	}
 	if ep, ok := asMap(root["egress_proxy"]); ok {

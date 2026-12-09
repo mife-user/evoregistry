@@ -32,7 +32,7 @@ flowchart LR
     P0["Phase 0: 架构重构与骨架基线<br/>v0.0.1-skeleton (✅ 100%)"]
     P1["Phase 1: MVP 生产就绪硬化<br/>v0.1.0-mvp (✅ 100%)"]
     P2["Phase 2: 持久化与容器隔离<br/>v0.2.0 (✅ 100%)"]
-    P3["Phase 3: 分布式云原生自治<br/>v0.3.0 (⏳ 待启动)"]
+    P3["Phase 3: 分布式云原生自治<br/>v0.3.0 (🚧 进行中)"]
     P4["Phase 4: 企业生态与 GA<br/>v1.0.0 (⏳ 待启动)"]
 
     P0 --> P1 --> P2 --> P3 --> P4
@@ -49,7 +49,7 @@ flowchart LR
 | **Phase 0** | `v0.0.1-skeleton` | PRD 诊断、v4.0 四平面重构、技术栈 ADR 与零依赖可编译测试全链路骨架 | **100% (10/10)** | `✅ 已完成` | `go vet` / `go test` 全绿，端到端自愈与 3 次熔断闭环通过 |
 | **Phase 1** | `v0.1.0-mvp` | MVP 核心工程硬化（真实子进程执行、透明 Egress 代理、真实 LLM HTTP 适配、压测基线） | **100% (12/12)** | `✅ 已完成` | 单二进制 `--dev` 接入真实 Python 工具与 LLM 跑通完整自愈，路由 `P99 < 1ms` |
 | **Phase 2** | `v0.2.0` | 关系型持久化（SQLite/PG）、Tier 1 容器沙盒、完整 Skill DAG 并行编排、MCP SSE 推送 | **100% (6/6)** | `✅ 已完成` | 支持重启强持久、Docker 容器隔离回放与多节点 DAG 调度 |
-| **Phase 3** | `v0.3.0` | NATS/Webhook 分布式事件总线、六服务独立拆分布署、分布式演化互斥锁与预算治理 | **0% (0/5)** | `⏳ 待启动` | 多副本高可用集群压测通过，防并发造物风暴与成本封顶生效 |
+| **Phase 3** | `v0.3.0` | NATS/Webhook 分布式事件总线、六服务独立拆分布署、分布式演化互斥锁与预算治理 | **0% (0/5)** | `🚧 进行中` | 多副本高可用集群压测通过，防并发造物风暴与成本封顶生效 |
 | **Phase 4** | `v1.0.0` | Tier 2 Firecracker/Wasmtime 微虚拟机、BYO 企业 Webhook 双向验签、多租户 RBAC 与 Helm GA | **0% (0/5)** | `⏳ 待启动` | 满足 `99.99%` 路由 SLA、`MTTR-Rollback < 500ms` 与安全红蓝渗透审计 |
 
 ---
@@ -102,9 +102,9 @@ flowchart LR
 
 ---
 
-### Phase 3：分布式云原生拆分与高阶自治治理 (`v0.3.0`) — `⏳ 待启动 (0/5)`
+### Phase 3：分布式云原生拆分与高阶自治治理 (`v0.3.0`) — `🚧 进行中 (0/5)`
 
-- [ ] **P3-01** `⏳ 待启动`：提供纯 Go MIT 兼容的 PostgreSQL 线协议与分布式事件总线（NATS/HTTP Webhook）适配器，支持多副本高可用控制面与可靠事件流（仅允许纯 MIT 含传递依赖，或自研实现）
+- [-] **P3-01** `🚧 进行中`：提供纯 Go MIT 兼容的 PostgreSQL 线协议与分布式事件总线（NATS/HTTP Webhook）适配器，支持多副本高可用控制面与可靠事件流（仅允许纯 MIT 含传递依赖，或自研实现）
 - [ ] **P3-02** `⏳ 待启动`：打通 `core` / `runtime` / `gateway` / `sandbox` / `telemetry` / `worker` 六个微服务子命令的完整远程 RPC/HTTP 通信与 [docker-compose.yml](file:///D:/vscode/AI/Evoregistry/deployments/docker-compose.yml) 生产级联调
 - [ ] **P3-03** `⏳ 待启动`：将 Darwin 演化互斥锁升级为分布式锁（PostgreSQL Advisory Lock / Redis Redlock），补充全局 Token 预算配额与熔断告警限流
 - [ ] **P3-04** `⏳ 待启动`：完善 `idempotent_write` / `non_idempotent` 写操作工具的持久化 VCR 录制回放库与人工审批解封工作流

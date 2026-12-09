@@ -9,13 +9,21 @@ import (
 // Config 定义单二进制多模式启动参数。
 type Config struct {
 	Mode                   string
+	NodeID                 string
 	ListenAddr             string
-	StorageDriver          string // "memory_wal" | "embedded"
+	StorageDriver          string // "memory_wal" | "embedded" | "postgres"
 	StorageDSN             string
 	WALPath                string
 	DataDir                string
 	EmbeddedAutoCompactOps int
 	EmbeddedDisableFsync   bool
+	EventBusDriver         string // "memory" | "nats" | "nats_jetstream" | "webhook"
+	EventBusURL            string
+	EventBusStream         string
+	EventBusSubjectPrefix  string
+	EventBusQueueGroup     string
+	EventBusWebhookURLs    []string
+	EventBusWebhookSecret  string
 	EnableConsole          bool
 	ExecutorMode       string // "mock" | "subprocess" | "container"
 	ContainerEngine    string // "auto" | "docker" | "podman"
@@ -39,6 +47,8 @@ func DefaultDevConfig() Config {
 		ListenAddr:        "127.0.0.1:8080",
 		StorageDriver:     "memory_wal",
 		WALPath:           "",
+		EventBusDriver:    "memory",
+		EventBusStream:    "EVOREGISTRY_EVENTS",
 		EnableConsole:     true,
 		ExecutorMode:      "mock",
 		ContainerEngine:   "auto",

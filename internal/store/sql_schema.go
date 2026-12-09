@@ -99,6 +99,23 @@ func SchemaStatements(dialect SQLDialect) []string {
     spec_json           TEXT NOT NULL,
     updated_at          ` + tsType + ` NOT NULL
 )`,
+		`CREATE TABLE IF NOT EXISTS vcr_cassettes (
+    cassette_key        TEXT PRIMARY KEY,
+    tool_name           TEXT NOT NULL DEFAULT '',
+    content_hash        TEXT NOT NULL DEFAULT '',
+    cassette_json       TEXT NOT NULL,
+    recorded_at         ` + tsType + ` NOT NULL
+)`,
+		`CREATE TABLE IF NOT EXISTS approvals (
+    id                  TEXT PRIMARY KEY,
+    tool_name           TEXT NOT NULL,
+    alias_uri           TEXT NOT NULL,
+    target_hash         TEXT NOT NULL,
+    action              TEXT NOT NULL,
+    status              TEXT NOT NULL,
+    approval_json       TEXT NOT NULL,
+    created_at          ` + tsType + ` NOT NULL
+)`,
 	}
 	if dialect == DialectPostgres {
 		stmts = append(stmts, `ALTER TABLE outbox_events ADD COLUMN IF NOT EXISTS claimed_until TIMESTAMPTZ`)

@@ -33,6 +33,8 @@ type MemoryWALStore struct {
 	snapshots    map[string]v1.ForensicSnapshot
 	runs         map[string]v1.EvolutionRun
 	skills       map[string]v1.SkillSpec
+	vcr          map[string]v1.VCRCassette
+	approvals    map[string]v1.ApprovalRequest
 	outbox       map[string]OutboxRecord
 	outboxLeases map[string]time.Time // 纯内存租约：防止即时发送与后台补偿并发双发，重启后自动失效以便补偿
 }
@@ -47,6 +49,8 @@ func NewMemoryWALStore(walPath string) (*MemoryWALStore, error) {
 		snapshots:    make(map[string]v1.ForensicSnapshot),
 		runs:         make(map[string]v1.EvolutionRun),
 		skills:       make(map[string]v1.SkillSpec),
+		vcr:          make(map[string]v1.VCRCassette),
+		approvals:    make(map[string]v1.ApprovalRequest),
 		outbox:       make(map[string]OutboxRecord),
 		outboxLeases: make(map[string]time.Time),
 	}
@@ -154,6 +158,21 @@ func (s *MemoryWALStore) replayWAL() error {
 			var sk v1.SkillSpec
 			if json.Unmarshal(e.Data, &sk) == nil && sk.Name != "" {
 				s.skills[sk.Name] = cloneSkillSpec(sk)
+			}
+		case "vcr_put":
+			var vc v1.VCRCassette
+			if json.Unmarshal(e.Data, &vc) == nil && vc.Key != "" {
+				s.vcr[vc.Key] = cloneVCRCassette(vc)
+			}
+		case "vcr_delete":
+			var key string
+			if json.Unmarshal(e.Data, &key) == nil && key != "" {
+				delete(s.vcr, key)
+			}
+		case "approval":
+			var ap v1.ApprovalRequest
+			if json.Unmarshal(e.Data, &ap) == nil && ap.ID != "" {
+				s.approvals[ap.ID] = cloneApprovalRequest(ap)
 			}
 		case "outbox":
 			var ob OutboxRecord
@@ -597,5 +616,98 @@ func (s *MemoryWALStore) RequeueDeadLetter(eventID string) (OutboxRecord, error)
 	}
 	s.outbox[eventID] = rec
 	return cloneOutboxRecord(rec), nil
+}
+
+func (s *MemoryWALStore) PutVCRCassette(c v1.VCRCassette) error {
+	if c.Key == "" {
+		return errors.New("vcr cassette key is required")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cp := cloneVCRCassette(c)
+	if cp.RecordedAt.IsZero() {
+		cp.RecordedAt = time.Now().UTC()
+	}
+	if err := s.appendWAL("vcr_put", cp); err != nil {
+		return err
+	}
+	s.vcr[cp.Key] = cp
+	return nil
+}
+
+func (s *MemoryWALStore) GetVCRCassette(key string) (v1.VCRCassette, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	c, ok := s.vcr[key]
+	if !ok {
+		return v1.VCRCassette{}, false
+	}
+	return cloneVCRCassette(c), true
+}
+
+func (s *MemoryWALStore) ListVCRCassettes() []v1.VCRCassette {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]v1.VCRCassette, 0, len(s.vcr))
+	for _, c := range s.vcr {
+		out = append(out, cloneVCRCassette(c))
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].Key < out[j].Key
+	})
+	return out
+}
+
+func (s *MemoryWALStore) DeleteVCRCassette(key string) error {
+	if key == "" {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.appendWAL("vcr_delete", key); err != nil {
+		return err
+	}
+	delete(s.vcr, key)
+	return nil
+}
+
+func (s *MemoryWALStore) PutApproval(req v1.ApprovalRequest) error {
+	if req.ID == "" {
+		return errors.New("approval id is required")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cp := cloneApprovalRequest(req)
+	if cp.CreatedAt.IsZero() {
+		cp.CreatedAt = time.Now().UTC()
+	}
+	if err := s.appendWAL("approval", cp); err != nil {
+		return err
+	}
+	s.approvals[cp.ID] = cp
+	return nil
+}
+
+func (s *MemoryWALStore) GetApproval(id string) (v1.ApprovalRequest, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	ap, ok := s.approvals[id]
+	if !ok {
+		return v1.ApprovalRequest{}, false
+	}
+	return cloneApprovalRequest(ap), true
+}
+
+func (s *MemoryWALStore) ListApprovals() []v1.ApprovalRequest {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]v1.ApprovalRequest, 0, len(s.approvals))
+	for _, ap := range s.approvals {
+		out = append(out, cloneApprovalRequest(ap))
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].CreatedAt.After(out[j].CreatedAt)
+	})
+	return out
 }
 

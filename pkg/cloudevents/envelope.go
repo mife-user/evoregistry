@@ -20,7 +20,10 @@ const (
 	EventRouteBound            = "io.evoregistry.route.bound.v1"
 	EventRoutePromoted         = "io.evoregistry.route.promoted.v1"
 	EventRouteRolledBack       = "io.evoregistry.route.rolled_back.v1"
+	EventRouteUnquarantined    = "io.evoregistry.route.unquarantined.v1"
 	EventEvolutionQuarantined  = "io.evoregistry.evolution.quarantined.v1"
+	EventApprovalRequested     = "io.evoregistry.approval.requested.v1"
+	EventApprovalResolved      = "io.evoregistry.approval.resolved.v1"
 )
 
 // Event 遵循 CloudEvents v1.0 JSON 信封规范。

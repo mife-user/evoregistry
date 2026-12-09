@@ -550,6 +550,79 @@ func (s *CoreService) Handler() http.Handler {
 	})
 
 	// 内部事件总线发布与 Webhook 订阅注册
+	mux.HandleFunc("PUT /v1/internal/store/vcr", func(w http.ResponseWriter, r *http.Request) {
+		if !authorizeBearer(w, r, s.cfg.InternalToken, s.cfg.AllowInsecureNoAuth) {
+			return
+		}
+		var c v1.VCRCassette
+		if !decodeInternalJSON(w, r, &c) {
+			return
+		}
+		if err := s.Store.PutVCRCassette(c); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"status": "ok"})
+	})
+	mux.HandleFunc("GET /v1/internal/store/vcr", func(w http.ResponseWriter, r *http.Request) {
+		if !authorizeBearer(w, r, s.cfg.InternalToken, s.cfg.AllowInsecureNoAuth) {
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"cassettes": s.Store.ListVCRCassettes()})
+	})
+	mux.HandleFunc("GET /v1/internal/store/vcr/by-key", func(w http.ResponseWriter, r *http.Request) {
+		if !authorizeBearer(w, r, s.cfg.InternalToken, s.cfg.AllowInsecureNoAuth) {
+			return
+		}
+		c, ok := s.Store.GetVCRCassette(r.URL.Query().Get("key"))
+		if !ok {
+			writeJSON(w, http.StatusNotFound, map[string]any{"error": "vcr cassette not found"})
+			return
+		}
+		writeJSON(w, http.StatusOK, c)
+	})
+	mux.HandleFunc("DELETE /v1/internal/store/vcr/by-key", func(w http.ResponseWriter, r *http.Request) {
+		if !authorizeBearer(w, r, s.cfg.InternalToken, s.cfg.AllowInsecureNoAuth) {
+			return
+		}
+		if err := s.Store.DeleteVCRCassette(r.URL.Query().Get("key")); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"status": "deleted"})
+	})
+	mux.HandleFunc("PUT /v1/internal/store/approvals", func(w http.ResponseWriter, r *http.Request) {
+		if !authorizeBearer(w, r, s.cfg.InternalToken, s.cfg.AllowInsecureNoAuth) {
+			return
+		}
+		var ap v1.ApprovalRequest
+		if !decodeInternalJSON(w, r, &ap) {
+			return
+		}
+		if err := s.Store.PutApproval(ap); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"status": "ok"})
+	})
+	mux.HandleFunc("GET /v1/internal/store/approvals", func(w http.ResponseWriter, r *http.Request) {
+		if !authorizeBearer(w, r, s.cfg.InternalToken, s.cfg.AllowInsecureNoAuth) {
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"approvals": s.Store.ListApprovals()})
+	})
+	mux.HandleFunc("GET /v1/internal/store/approvals/{id}", func(w http.ResponseWriter, r *http.Request) {
+		if !authorizeBearer(w, r, s.cfg.InternalToken, s.cfg.AllowInsecureNoAuth) {
+			return
+		}
+		ap, ok := s.Store.GetApproval(r.PathValue("id"))
+		if !ok {
+			writeJSON(w, http.StatusNotFound, map[string]any{"error": "approval not found"})
+			return
+		}
+		writeJSON(w, http.StatusOK, ap)
+	})
+
 	mux.HandleFunc("POST /v1/internal/events/publish", func(w http.ResponseWriter, r *http.Request) {
 		if !authorizeBearer(w, r, s.cfg.InternalToken, s.cfg.AllowInsecureNoAuth) {
 			return

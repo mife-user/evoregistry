@@ -14,6 +14,7 @@ import (
 	"net/textproto"
 	"net/url"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -33,38 +34,192 @@ type vcrEntry struct {
 	body     []byte
 }
 
+// VCRPersistence 抽象持久化 VCR 存储后端（避免与 internal/store 循环依赖）。
+type VCRPersistence interface {
+	PutVCRCassette(c v1.VCRCassette) error
+	GetVCRCassette(key string) (v1.VCRCassette, bool)
+	ListVCRCassettes() []v1.VCRCassette
+	DeleteVCRCassette(key string) error
+}
+
 // VCRStore 为 idempotent_write / non_idempotent 工具在沙盒回放时提供外部 HTTP 响应录制与桩化，避免产生真实写副作用。
 type VCRStore struct {
-	mu      sync.RWMutex
-	records map[string]vcrEntry
+	mu          sync.RWMutex
+	records     map[string]vcrEntry
+	persistence VCRPersistence
 }
 
 func NewVCRStore() *VCRStore {
 	return &VCRStore{records: make(map[string]vcrEntry)}
 }
 
+// NewPersistentVCRStore 创建绑定持久化后端的 VCRStore，并在启动时自动加载已有 cassette。
+func NewPersistentVCRStore(p VCRPersistence) *VCRStore {
+	s := &VCRStore{
+		records:     make(map[string]vcrEntry),
+		persistence: p,
+	}
+	if p != nil {
+		for _, c := range p.ListVCRCassettes() {
+			var body []byte
+			if c.ResponseBodyB64 != "" {
+				if decoded, err := base64.StdEncoding.DecodeString(c.ResponseBodyB64); err == nil {
+					body = decoded
+				}
+			}
+			var hdr http.Header
+			if len(c.ResponseHeaders) > 0 {
+				hdr = make(http.Header, len(c.ResponseHeaders))
+				for k, vals := range c.ResponseHeaders {
+					hdr[k] = append([]string(nil), vals...)
+				}
+			}
+			s.records[c.Key] = vcrEntry{
+				exchange: v1.HTTPExchange{
+					RequestMethod:      c.Method,
+					RequestURL:         c.URL,
+					RequestHeaders:     c.RequestHeaders,
+					ResponseStatus:     c.StatusCode,
+					ResponseBodySample: string(body),
+				},
+				headers: hdr,
+				body:    body,
+			}
+		}
+	}
+	return s
+}
+
 func (v *VCRStore) Record(key string, ex v1.HTTPExchange) {
 	v.RecordFull(key, ex, nil, []byte(ex.ResponseBodySample))
 }
 
-// RecordFull 记录包含响应头与完整响应体的 VCR 桩条目（供透明代理精准还原非 JSON 响应）。
+// RecordFull 记录包含响应头与完整响应体的 VCR 桩条目（敏感头自动脱敏并同步持久化）。
 func (v *VCRStore) RecordFull(key string, ex v1.HTTPExchange, headers http.Header, body []byte) {
-	v.mu.Lock()
-	defer v.mu.Unlock()
+	v.RecordCassette(key, "", "", ex, headers, body)
+}
+
+// RecordCassette 录制并脱敏持久化完整 VCR cassette。
+func (v *VCRStore) RecordCassette(key, toolName, contentHash string, ex v1.HTTPExchange, headers http.Header, body []byte) {
+	sanitizedEx := cloneHTTPExchange(ex)
+	sanitizedEx.RequestHeaders = redactHeaderMap(sanitizedEx.RequestHeaders)
+
 	var hdrCopy http.Header
 	if headers != nil {
-		hdrCopy = headers.Clone()
+		hdrCopy = redactHTTPHeader(headers)
 	}
 	var bodyCopy []byte
 	if len(body) > 0 {
+		if len(body) > maxVCRBodyBytes {
+			body = body[:maxVCRBodyBytes]
+		}
 		bodyCopy = make([]byte, len(body))
 		copy(bodyCopy, body)
 	}
+
+	v.mu.Lock()
 	v.records[key] = vcrEntry{
-		exchange: cloneHTTPExchange(ex),
+		exchange: sanitizedEx,
 		headers:  hdrCopy,
 		body:     bodyCopy,
 	}
+	pers := v.persistence
+	v.mu.Unlock()
+
+	if pers != nil {
+		var respHdr map[string][]string
+		if hdrCopy != nil {
+			respHdr = map[string][]string(hdrCopy.Clone())
+		}
+		_ = pers.PutVCRCassette(v1.VCRCassette{
+			Key:             key,
+			ToolName:        toolName,
+			ContentHash:     contentHash,
+			Method:          sanitizedEx.RequestMethod,
+			URL:             sanitizedEx.RequestURL,
+			StatusCode:      sanitizedEx.ResponseStatus,
+			RequestHeaders:  sanitizedEx.RequestHeaders,
+			ResponseHeaders: respHdr,
+			ResponseBodyB64: base64.StdEncoding.EncodeToString(bodyCopy),
+			RecordedAt:      time.Now().UTC(),
+		})
+	}
+}
+
+// Delete 删除指定 key 的 VCR 桩及持久化记录。
+func (v *VCRStore) Delete(key string) error {
+	v.mu.Lock()
+	delete(v.records, key)
+	pers := v.persistence
+	v.mu.Unlock()
+	if pers != nil {
+		return pers.DeleteVCRCassette(key)
+	}
+	return nil
+}
+
+// ListCassettes 返回当前所有已录制 VCR cassette 快照。
+func (v *VCRStore) ListCassettes() []v1.VCRCassette {
+	v.mu.RLock()
+	pers := v.persistence
+	if pers != nil {
+		v.mu.RUnlock()
+		return pers.ListVCRCassettes()
+	}
+	out := make([]v1.VCRCassette, 0, len(v.records))
+	for k, ent := range v.records {
+		var respHdr map[string][]string
+		if ent.headers != nil {
+			respHdr = map[string][]string(ent.headers.Clone())
+		}
+		out = append(out, v1.VCRCassette{
+			Key:             k,
+			Method:          ent.exchange.RequestMethod,
+			URL:             ent.exchange.RequestURL,
+			StatusCode:      ent.exchange.ResponseStatus,
+			RequestHeaders:  cloneHTTPExchange(ent.exchange).RequestHeaders,
+			ResponseHeaders: respHdr,
+			ResponseBodyB64: base64.StdEncoding.EncodeToString(ent.body),
+		})
+	}
+	v.mu.RUnlock()
+	sort.Slice(out, func(i, j int) bool { return out[i].Key < out[j].Key })
+	return out
+}
+
+func isSensitiveHeader(k string) bool {
+	lk := strings.ToLower(strings.TrimSpace(k))
+	return lk == "authorization" || lk == "proxy-authorization" || lk == "cookie" ||
+		lk == "set-cookie" || lk == "x-api-key" || lk == "x-auth-token" ||
+		strings.Contains(lk, "secret") || strings.Contains(lk, "token")
+}
+
+func redactHeaderMap(in map[string]string) map[string]string {
+	if in == nil {
+		return nil
+	}
+	out := make(map[string]string, len(in))
+	for k, val := range in {
+		if isSensitiveHeader(k) {
+			out[k] = "<REDACTED_SECRET>"
+		} else {
+			out[k] = val
+		}
+	}
+	return out
+}
+
+func redactHTTPHeader(in http.Header) http.Header {
+	if in == nil {
+		return nil
+	}
+	out := in.Clone()
+	for k := range out {
+		if isSensitiveHeader(k) {
+			out[k] = []string{"<REDACTED_SECRET>"}
+		}
+	}
+	return out
 }
 
 func (v *VCRStore) Lookup(key string) (v1.HTTPExchange, bool) {
@@ -738,7 +893,7 @@ func (p *TransparentProxy) handleHTTP(w http.ResponseWriter, r *http.Request, se
 
 	// 仅在完整读取成功且未超截断上限时录制 VCR 响应，防止残缺/截断体污染回放桩
 	if needFullVCR && copyErr == nil && vcrCap != nil && !vcrCap.truncated {
-		p.vcr.RecordFull(vcrKey, ex, resp.Header, vcrBuf.Bytes())
+		p.vcr.RecordCassette(vcrKey, sess.artifact.Name, sess.artifact.ContentHash, ex, resp.Header, vcrBuf.Bytes())
 	}
 }
 

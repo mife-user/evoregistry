@@ -986,3 +986,135 @@ func (s *SQLStore) RequeueDeadLetter(eventID string) (OutboxRecord, error) {
 	s.leaseMu.Unlock()
 	return rec, nil
 }
+
+func (s *SQLStore) PutVCRCassette(c v1.VCRCassette) error {
+	if strings.TrimSpace(c.Key) == "" {
+		return errors.New("vcr cassette key is required")
+	}
+	cp := cloneVCRCassette(c)
+	if cp.RecordedAt.IsZero() {
+		cp.RecordedAt = time.Now().UTC()
+	}
+	raw, err := json.Marshal(cp)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.Exec(s.rebind(`INSERT INTO vcr_cassettes (
+		cassette_key, tool_name, content_hash, cassette_json, recorded_at
+	) VALUES (?, ?, ?, ?, ?)
+	ON CONFLICT(cassette_key) DO UPDATE SET
+		tool_name = excluded.tool_name,
+		content_hash = excluded.content_hash,
+		cassette_json = excluded.cassette_json,
+		recorded_at = excluded.recorded_at`),
+		cp.Key, cp.ToolName, cp.ContentHash, string(raw), cp.RecordedAt.UTC(),
+	)
+	return err
+}
+
+func (s *SQLStore) GetVCRCassette(key string) (v1.VCRCassette, bool) {
+	if strings.TrimSpace(key) == "" {
+		return v1.VCRCassette{}, false
+	}
+	var raw string
+	if err := s.db.QueryRow(s.rebind(`SELECT cassette_json FROM vcr_cassettes WHERE cassette_key = ?`), key).Scan(&raw); err != nil {
+		return v1.VCRCassette{}, false
+	}
+	var c v1.VCRCassette
+	if json.Unmarshal([]byte(raw), &c) != nil {
+		return v1.VCRCassette{}, false
+	}
+	return c, true
+}
+
+func (s *SQLStore) ListVCRCassettes() []v1.VCRCassette {
+	rows, err := s.db.Query(`SELECT cassette_json FROM vcr_cassettes ORDER BY cassette_key ASC`)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+	var out []v1.VCRCassette
+	for rows.Next() {
+		var raw string
+		if rows.Scan(&raw) != nil {
+			continue
+		}
+		var c v1.VCRCassette
+		if json.Unmarshal([]byte(raw), &c) == nil {
+			out = append(out, c)
+		}
+	}
+	if rows.Err() != nil {
+		return nil
+	}
+	return out
+}
+
+func (s *SQLStore) DeleteVCRCassette(key string) error {
+	if strings.TrimSpace(key) == "" {
+		return nil
+	}
+	_, err := s.db.Exec(s.rebind(`DELETE FROM vcr_cassettes WHERE cassette_key = ?`), key)
+	return err
+}
+
+func (s *SQLStore) PutApproval(req v1.ApprovalRequest) error {
+	if strings.TrimSpace(req.ID) == "" {
+		return errors.New("approval id is required")
+	}
+	cp := cloneApprovalRequest(req)
+	if cp.CreatedAt.IsZero() {
+		cp.CreatedAt = time.Now().UTC()
+	}
+	raw, err := json.Marshal(cp)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.Exec(s.rebind(`INSERT INTO approvals (
+		id, tool_name, alias_uri, target_hash, action, status, approval_json, created_at
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+	ON CONFLICT(id) DO UPDATE SET
+		status = excluded.status,
+		approval_json = excluded.approval_json`),
+		cp.ID, cp.ToolName, cp.AliasURI, cp.TargetHash, cp.Action, cp.Status, string(raw), cp.CreatedAt.UTC(),
+	)
+	return err
+}
+
+func (s *SQLStore) GetApproval(id string) (v1.ApprovalRequest, bool) {
+	if strings.TrimSpace(id) == "" {
+		return v1.ApprovalRequest{}, false
+	}
+	var raw string
+	if err := s.db.QueryRow(s.rebind(`SELECT approval_json FROM approvals WHERE id = ?`), id).Scan(&raw); err != nil {
+		return v1.ApprovalRequest{}, false
+	}
+	var ap v1.ApprovalRequest
+	if json.Unmarshal([]byte(raw), &ap) != nil {
+		return v1.ApprovalRequest{}, false
+	}
+	return ap, true
+}
+
+func (s *SQLStore) ListApprovals() []v1.ApprovalRequest {
+	rows, err := s.db.Query(`SELECT approval_json FROM approvals ORDER BY created_at DESC`)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+	var out []v1.ApprovalRequest
+	for rows.Next() {
+		var raw string
+		if rows.Scan(&raw) != nil {
+			continue
+		}
+		var ap v1.ApprovalRequest
+		if json.Unmarshal([]byte(raw), &ap) == nil {
+			out = append(out, ap)
+		}
+	}
+	if rows.Err() != nil {
+		return nil
+	}
+	return out
+}

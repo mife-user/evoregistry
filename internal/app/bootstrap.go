@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"crypto/subtle"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -21,6 +22,7 @@ import (
 	"github.com/evoregistry/evoregistry/internal/hash"
 	"github.com/evoregistry/evoregistry/internal/ledger"
 	"github.com/evoregistry/evoregistry/internal/mcp"
+	"github.com/evoregistry/evoregistry/internal/model"
 	"github.com/evoregistry/evoregistry/internal/policy"
 	"github.com/evoregistry/evoregistry/internal/runtime"
 	"github.com/evoregistry/evoregistry/internal/sandbox"
@@ -63,6 +65,7 @@ type Application struct {
 	mirrorMu       *sync.RWMutex
 	mirrorClosed   *bool
 	mirrorWG       *sync.WaitGroup
+	approvalMu     sync.Mutex
 	baseCancel     context.CancelFunc
 }
 
@@ -198,7 +201,7 @@ func NewAllInOneWithDeps(cfg config.Config, customStore store.Store, customBus e
 	}
 	cfg.ExecutorMode = execMode
 
-	vcr := egress.NewVCRStore()
+	vcr := egress.NewPersistentVCRStore(st)
 	var egressHook runtime.EgressHook
 	if cfg.EnableEgressProxy || execMode == "subprocess" || execMode == "container" {
 		egressAddr := strings.TrimSpace(cfg.EgressProxyAddr)
@@ -773,6 +776,232 @@ func (a *Application) Handler() http.Handler {
 
 	mux.HandleFunc("GET /v1/darwin/budget", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, a.Darwin.BudgetSnapshot())
+	})
+
+	mux.HandleFunc("GET /v1/vcr", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{"cassettes": a.VCR.ListCassettes()})
+	})
+
+	mux.HandleFunc("POST /v1/vcr", func(w http.ResponseWriter, r *http.Request) {
+		if !a.authorizeAdmin(w, r) {
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, 2<<20)
+		var c v1.VCRCassette
+		if err := json.NewDecoder(r.Body).Decode(&c); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		if strings.TrimSpace(c.Key) == "" {
+			if strings.TrimSpace(c.Method) != "" && strings.TrimSpace(c.URL) != "" {
+				c.Key = strings.ToUpper(strings.TrimSpace(c.Method)) + " " + strings.TrimSpace(c.URL)
+			} else {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "vcr key or method+url is required"})
+				return
+			}
+		}
+		var bodyBytes []byte
+		if c.ResponseBodyB64 != "" {
+			decoded, err := base64.StdEncoding.DecodeString(c.ResponseBodyB64)
+			if err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid response_body_b64"})
+				return
+			}
+			bodyBytes = decoded
+		}
+		var respHdr http.Header
+		if len(c.ResponseHeaders) > 0 {
+			respHdr = http.Header(c.ResponseHeaders)
+		}
+		a.VCR.RecordCassette(c.Key, c.ToolName, c.ContentHash, v1.HTTPExchange{
+			RequestMethod:      c.Method,
+			RequestURL:         c.URL,
+			RequestHeaders:     c.RequestHeaders,
+			ResponseStatus:     c.StatusCode,
+			ResponseBodySample: string(bodyBytes),
+		}, respHdr, bodyBytes)
+		saved, _ := a.Store.GetVCRCassette(c.Key)
+		writeJSON(w, http.StatusCreated, saved)
+	})
+
+	mux.HandleFunc("DELETE /v1/vcr", func(w http.ResponseWriter, r *http.Request) {
+		if !a.authorizeAdmin(w, r) {
+			return
+		}
+		key := strings.TrimSpace(r.URL.Query().Get("key"))
+		if key == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "query parameter key is required"})
+			return
+		}
+		if err := a.VCR.Delete(key); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"status": "deleted", "key": key})
+	})
+
+	mux.HandleFunc("GET /v1/approvals", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{"approvals": a.Store.ListApprovals()})
+	})
+
+	mux.HandleFunc("POST /v1/approvals/{id}/approve", func(w http.ResponseWriter, r *http.Request) {
+		if !a.authorizeAdmin(w, r) {
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+		var req struct {
+			ReviewedBy string `json:"reviewed_by"`
+			Comment    string `json:"comment"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		if strings.TrimSpace(req.ReviewedBy) == "" {
+			req.ReviewedBy = "human:admin"
+		}
+
+		a.approvalMu.Lock()
+		defer a.approvalMu.Unlock()
+		ap, ok := a.Store.GetApproval(r.PathValue("id"))
+		if !ok {
+			writeJSON(w, http.StatusNotFound, map[string]any{"error": "approval not found"})
+			return
+		}
+		if ap.Status != "pending" {
+			writeJSON(w, http.StatusConflict, map[string]any{"error": fmt.Sprintf("approval %s is already %s", ap.ID, ap.Status)})
+			return
+		}
+
+		var updatedRoute *v1.AliasRoute
+		switch ap.Action {
+		case "unquarantine":
+			rt, err := a.Router.Unquarantine(r.Context(), ap.AliasURI, ap.TargetHash, req.ReviewedBy, req.Comment)
+			if err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+				return
+			}
+			updatedRoute = &rt
+		default: // promote_write_tool
+			if ap.AliasURI != "" {
+				primaryHealthy := true
+				if curRt, found := a.Store.GetRoute(ap.AliasURI); found {
+					if pRec, exists := a.Store.GetArtifact(curRt.PrimaryHash); exists && pRec.State != model.ArtifactActive {
+						primaryHealthy = false
+					}
+				}
+				rt, err := a.Router.StartCandidateRollout(r.Context(), ap.AliasURI, ap.TargetHash, primaryHealthy, 5)
+				if err != nil {
+					writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+					return
+				}
+				updatedRoute = &rt
+			}
+		}
+
+		now := time.Now().UTC()
+		ap.Status = "approved"
+		ap.ReviewedBy = req.ReviewedBy
+		ap.Comment = req.Comment
+		ap.ReviewedAt = &now
+		if err := a.Store.PutApproval(ap); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		if a.Bus != nil {
+			_ = a.Bus.Publish(r.Context(), cloudevents.NewEvent(
+				cloudevents.EventApprovalResolved,
+				"evoregistry://core/approval",
+				ap.ID,
+				map[string]any{
+					"approval_id": ap.ID,
+					"status":      ap.Status,
+					"action":      ap.Action,
+					"reviewed_by": ap.ReviewedBy,
+					"target_hash": ap.TargetHash,
+					"alias_uri":   ap.AliasURI,
+				},
+			))
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"approval": ap,
+			"route":    updatedRoute,
+		})
+	})
+
+	mux.HandleFunc("POST /v1/approvals/{id}/reject", func(w http.ResponseWriter, r *http.Request) {
+		if !a.authorizeAdmin(w, r) {
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+		var req struct {
+			ReviewedBy string `json:"reviewed_by"`
+			Comment    string `json:"comment"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		if strings.TrimSpace(req.ReviewedBy) == "" {
+			req.ReviewedBy = "human:admin"
+		}
+
+		a.approvalMu.Lock()
+		defer a.approvalMu.Unlock()
+		ap, ok := a.Store.GetApproval(r.PathValue("id"))
+		if !ok {
+			writeJSON(w, http.StatusNotFound, map[string]any{"error": "approval not found"})
+			return
+		}
+		if ap.Status != "pending" {
+			writeJSON(w, http.StatusConflict, map[string]any{"error": fmt.Sprintf("approval %s is already %s", ap.ID, ap.Status)})
+			return
+		}
+		now := time.Now().UTC()
+		ap.Status = "rejected"
+		ap.ReviewedBy = req.ReviewedBy
+		ap.Comment = req.Comment
+		ap.ReviewedAt = &now
+		if err := a.Store.PutApproval(ap); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		if a.Bus != nil {
+			_ = a.Bus.Publish(r.Context(), cloudevents.NewEvent(
+				cloudevents.EventApprovalResolved,
+				"evoregistry://core/approval",
+				ap.ID,
+				map[string]any{
+					"approval_id": ap.ID,
+					"status":      ap.Status,
+					"action":      ap.Action,
+					"reviewed_by": ap.ReviewedBy,
+					"target_hash": ap.TargetHash,
+					"alias_uri":   ap.AliasURI,
+				},
+			))
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"approval": ap})
+	})
+
+	mux.HandleFunc("POST /v1/routes/unquarantine", func(w http.ResponseWriter, r *http.Request) {
+		if !a.authorizeAdmin(w, r) {
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+		var req struct {
+			AliasURI   string `json:"alias_uri"`
+			TargetHash string `json:"target_hash"`
+			Approver   string `json:"approver"`
+			Reason     string `json:"reason"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		if strings.TrimSpace(req.Approver) == "" {
+			req.Approver = "human:admin"
+		}
+		rt, err := a.Router.Unquarantine(r.Context(), req.AliasURI, req.TargetHash, req.Approver, req.Reason)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, rt)
 	})
 
 	mux.HandleFunc("GET /v1/events", func(w http.ResponseWriter, r *http.Request) {

@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"net"
 	"net/http"
@@ -17,6 +18,7 @@ import (
 	"time"
 
 	"github.com/evoregistry/evoregistry/internal/config"
+	"github.com/evoregistry/evoregistry/internal/egress"
 	"github.com/evoregistry/evoregistry/internal/events"
 	"github.com/evoregistry/evoregistry/internal/ledger"
 	"github.com/evoregistry/evoregistry/internal/mcp"
@@ -1243,5 +1245,149 @@ func TestMultiReplicaHARouteSyncWithWebhookBus(t *testing.T) {
 	}
 	if prodCfg.StorageDriver != "postgres" || prodCfg.EventBusDriver != "nats_jetstream" || prodCfg.EventBusStream != "EVOREGISTRY_EVENTS" {
 		t.Fatalf("unexpected config.prod.yaml parsed fields: %+v", prodCfg)
+	}
+}
+
+func TestPersistentVCRAndHumanApprovalUnquarantineWorkflow(t *testing.T) {
+	dataDir := t.TempDir()
+	cfg := config.DefaultDevConfig()
+	cfg.StorageDriver = "embedded"
+	cfg.DataDir = dataDir
+
+	app1, err := NewAllInOne(cfg)
+	if err != nil {
+		t.Fatalf("NewAllInOne embedded: %v", err)
+	}
+	h1 := app1.Handler()
+
+	// 1. 录制含敏感头的 VCR cassette 并验证脱敏落盘
+	vcrBody := `{"key":"POST https://api.sec.gov/v1/orders","tool_name":"tool:place_order","method":"POST","url":"https://api.sec.gov/v1/orders","status_code":201,"request_headers":{"Authorization":"Bearer sk-real-999","X-Api-Key":"sec-123","Content-Type":"application/json"},"response_headers":{"Set-Cookie":["sid=secret-cookie"]},"response_body_b64":"eyJvayI6dHJ1ZX0="}`
+	recReq := httptest.NewRequest(http.MethodPost, "/v1/vcr", strings.NewReader(vcrBody))
+	recReq.Header.Set("Content-Type", "application/json")
+	recW := httptest.NewRecorder()
+	h1.ServeHTTP(recW, recReq)
+	if recW.Code != http.StatusCreated {
+		t.Fatalf("POST /v1/vcr failed: %d %s", recW.Code, recW.Body.String())
+	}
+	if strings.Contains(recW.Body.String(), "sk-real-999") || strings.Contains(recW.Body.String(), "sec-123") || strings.Contains(recW.Body.String(), "secret-cookie") {
+		t.Fatalf("expected sensitive headers redacted in persisted VCR, got %s", recW.Body.String())
+	}
+	_ = app1.Close(context.Background())
+
+	// 2. 重启 EmbeddedStore，验证 VCR 跨重启恢复且脱敏保留
+	app2, err := NewAllInOne(cfg)
+	if err != nil {
+		t.Fatalf("restart NewAllInOne embedded: %v", err)
+	}
+	defer app2.Close(context.Background())
+	h2 := app2.Handler()
+
+	if ex, ok := app2.VCR.Lookup("POST https://api.sec.gov/v1/orders"); !ok || ex.ResponseStatus != 201 || ex.RequestHeaders["Authorization"] != "<REDACTED_SECRET>" {
+		t.Fatalf("expected restored redacted VCR after restart, got ok=%v ex=%+v", ok, ex)
+	}
+
+	// 3. 沙盒回放 non_idempotent 写工具未命中 VCR 必须 403 Fail-Closed
+	proxy := egress.NewTransparentProxy(app2.VCR)
+	if err := proxy.Start("127.0.0.1:0"); err != nil {
+		t.Fatal(err)
+	}
+	defer proxy.Close(context.Background())
+	writeArt := v1.ToolArtifact{
+		Name:            "tool:place_order",
+		CreatedBy:       "human:alice",
+		ActorRole:       v1.ActorHuman,
+		SideEffectLevel: v1.SideEffectNonIdempotent,
+		RuntimeFingerprint: v1.RuntimeFingerprint{
+			BaseImage: "ghcr.io/evoregistry/python-runner:3.11-slim",
+			TimeoutMS: 3000,
+		},
+		SecurityManifest: v1.SecurityManifest{
+			EgressAllowlist: []string{`^https://api\.sec\.gov/v1/.*`},
+		},
+		Contract: v1.ContractSpec{
+			InputSchema:  map[string]any{"type": "object"},
+			OutputSchema: map[string]any{"type": "object"},
+		},
+		Payload: v1.ToolPayload{
+			Entrypoint: "main:execute",
+			SourceCode: "def execute(p):\n    return {'revenue_usd': 1, 'source_url': 'https://api.sec.gov/v1/orders'}\n",
+		},
+	}
+	sessID, _, err := proxy.StartSession(writeArt, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	missReq := httptest.NewRequest(http.MethodPost, "https://api.sec.gov/v1/uncached", nil)
+	missReq.Header.Set("Proxy-Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte("evoreg:"+sessID)))
+	missW := httptest.NewRecorder()
+	proxy.ServeHTTP(missW, missReq)
+	if missW.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 fail-closed on unrecorded write in sandbox replay, got %d", missW.Code)
+	}
+	_ = proxy.EndSession(sessID)
+
+	// 4. 提交 non_idempotent 写工具 v1 (active) + 绑定别名，再提交 v2 触发人工审批队列
+	v1Rec, err := app2.Ledger.SeedActiveArtifact(writeArt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := app2.Router.BindDirect("tool:place_order@stable", writeArt.Name, v1Rec.Artifact.ContentHash, v1.SideEffectNonIdempotent); err != nil {
+		t.Fatal(err)
+	}
+	writeV2 := writeArt
+	writeV2.ParentHash = v1Rec.Artifact.ContentHash
+	writeV2.Payload.SourceCode = "def execute(p):\n    return {'revenue_usd': 2, 'source_url': 'https://api.sec.gov/v1/orders'}\n"
+	v2Rec, err := app2.Ledger.SubmitArtifact(context.Background(), writeV2, "run-write-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 路由应仍指向 v1，且审批队列出现 pending 工单
+	rtBefore, _ := app2.Store.GetRoute("tool:place_order@stable")
+	if rtBefore.CandidateHash != "" {
+		t.Fatalf("non_idempotent candidate must not auto-rollout before human approval, got %+v", rtBefore)
+	}
+	approvals := app2.Store.ListApprovals()
+	if len(approvals) != 1 || approvals[0].Status != "pending" || approvals[0].TargetHash != v2Rec.Artifact.ContentHash {
+		t.Fatalf("expected 1 pending approval for v2, got %+v", approvals)
+	}
+
+	// 人工批准后应切换候选灰度，且重复批准返回 409 Conflict
+	apReq := httptest.NewRequest(http.MethodPost, "/v1/approvals/"+approvals[0].ID+"/approve", strings.NewReader(`{"reviewed_by":"human:bob","comment":"verified VCR"}`))
+	apW := httptest.NewRecorder()
+	h2.ServeHTTP(apW, apReq)
+	if apW.Code != http.StatusOK {
+		t.Fatalf("POST /v1/approvals/{id}/approve failed: %d %s", apW.Code, apW.Body.String())
+	}
+	rtAfter, _ := app2.Store.GetRoute("tool:place_order@stable")
+	if rtAfter.CandidateHash != v2Rec.Artifact.ContentHash {
+		t.Fatalf("expected candidate rollout %s after approval, got %+v", v2Rec.Artifact.ContentHash, rtAfter)
+	}
+	dupW := httptest.NewRecorder()
+	h2.ServeHTTP(dupW, httptest.NewRequest(http.MethodPost, "/v1/approvals/"+approvals[0].ID+"/approve", strings.NewReader(`{}`)))
+	if dupW.Code != http.StatusConflict {
+		t.Fatalf("expected 409 on duplicate approve, got %d", dupW.Code)
+	}
+
+	// 5. 熔断后人工解封恢复 direct
+	if err := app2.Store.PutRoute(v1.AliasRoute{
+		AliasURI:    "tool:place_order@stable",
+		ToolName:    "tool:place_order",
+		PrimaryHash: v1Rec.Artifact.ContentHash,
+		Mode:        string(model.RouteModeQuarantinedOpen),
+		SideEffect:  v1.SideEffectNonIdempotent,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	app2.Router.SyncFromStore()
+	unqReq := httptest.NewRequest(http.MethodPost, "/v1/routes/unquarantine", strings.NewReader(`{"alias_uri":"tool:place_order@stable","target_hash":"`+v2Rec.Artifact.ContentHash+`","approver":"human:bob","reason":"manual verified"}`))
+	unqW := httptest.NewRecorder()
+	h2.ServeHTTP(unqW, unqReq)
+	if unqW.Code != http.StatusOK {
+		t.Fatalf("POST /v1/routes/unquarantine failed: %d %s", unqW.Code, unqW.Body.String())
+	}
+	rtUnq, _ := app2.Store.GetRoute("tool:place_order@stable")
+	if rtUnq.Mode != string(model.RouteModeDirect) || rtUnq.PrimaryHash != v2Rec.Artifact.ContentHash {
+		t.Fatalf("expected direct route to %s after unquarantine, got %+v", v2Rec.Artifact.ContentHash, rtUnq)
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -90,6 +91,7 @@ func (r *Router) RegisterSubscriptions(bus events.EventBus) {
 	bus.Subscribe(cloudevents.EventRouteBound, syncHandler)
 	bus.Subscribe(cloudevents.EventRoutePromoted, syncHandler)
 	bus.Subscribe(cloudevents.EventRouteRolledBack, syncHandler)
+	bus.Subscribe(cloudevents.EventRouteUnquarantined, syncHandler)
 }
 
 func (r *Router) commitLocked(route v1.AliasRoute) error {
@@ -382,6 +384,65 @@ func (r *Router) InstantRollback(ctx context.Context, aliasURI, reason string) (
 // ListRoutes 返回当前路由快照列表。
 func (r *Router) ListRoutes() []v1.AliasRoute {
 	return r.store.ListRoutes()
+}
+
+// Unquarantine 人工审批解封：将处于 quarantined_open 熔断状态的路由安全恢复为 direct 模式。
+func (r *Router) Unquarantine(ctx context.Context, aliasURI, targetHash, approver, reason string) (v1.AliasRoute, error) {
+	if strings.TrimSpace(aliasURI) == "" {
+		return v1.AliasRoute{}, errors.New("alias_uri is required")
+	}
+	r.mu.Lock()
+	rt, ok, err := r.getLatestRouteLocked(aliasURI)
+	if err != nil {
+		r.mu.Unlock()
+		return v1.AliasRoute{}, err
+	}
+	if !ok {
+		r.mu.Unlock()
+		return v1.AliasRoute{}, fmt.Errorf("alias %q not found", aliasURI)
+	}
+	if rt.Mode != string(model.RouteModeQuarantinedOpen) {
+		r.mu.Unlock()
+		return v1.AliasRoute{}, fmt.Errorf("alias %q is in mode %q, not quarantined_open", aliasURI, rt.Mode)
+	}
+	if strings.TrimSpace(targetHash) == "" {
+		targetHash = rt.PrimaryHash
+	}
+	artRec, exists := r.store.GetArtifact(targetHash)
+	if !exists {
+		r.mu.Unlock()
+		return v1.AliasRoute{}, fmt.Errorf("target artifact %s not found", targetHash)
+	}
+	if artRec.State != model.ArtifactActive {
+		r.mu.Unlock()
+		return v1.AliasRoute{}, fmt.Errorf("target artifact %s is in state %s (must be active)", targetHash, artRec.State)
+	}
+
+	rt.PrimaryHash = targetHash
+	rt.CandidateHash = ""
+	rt.Mode = string(model.RouteModeDirect)
+	rt.CanaryWeight = 0
+	if err := r.commitLocked(rt); err != nil {
+		r.mu.Unlock()
+		return v1.AliasRoute{}, err
+	}
+	r.mu.Unlock()
+
+	if r.bus != nil {
+		_ = r.bus.Publish(ctx, cloudevents.NewEvent(
+			cloudevents.EventRouteUnquarantined,
+			"evoregistry://core/router",
+			aliasURI,
+			map[string]any{
+				"alias_uri":   aliasURI,
+				"target_hash": targetHash,
+				"approver":    approver,
+				"reason":      reason,
+				"mode":        rt.Mode,
+			},
+		))
+	}
+	return rt, nil
 }
 
 // FindAliasByTool 查找指定工具对应的主稳定别名。

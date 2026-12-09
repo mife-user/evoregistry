@@ -149,3 +149,29 @@ func cloneOutboxRecord(rec OutboxRecord) OutboxRecord {
 	}
 	return cp
 }
+
+func cloneVCRCassette(c v1.VCRCassette) v1.VCRCassette {
+	cp := c
+	if c.RequestHeaders != nil {
+		cp.RequestHeaders = make(map[string]string, len(c.RequestHeaders))
+		for k, v := range c.RequestHeaders {
+			cp.RequestHeaders[k] = v
+		}
+	}
+	if c.ResponseHeaders != nil {
+		cp.ResponseHeaders = make(map[string][]string, len(c.ResponseHeaders))
+		for k, vals := range c.ResponseHeaders {
+			cp.ResponseHeaders[k] = append([]string(nil), vals...)
+		}
+	}
+	return cp
+}
+
+func cloneApprovalRequest(req v1.ApprovalRequest) v1.ApprovalRequest {
+	cp := req
+	if req.ReviewedAt != nil {
+		t := *req.ReviewedAt
+		cp.ReviewedAt = &t
+	}
+	return cp
+}

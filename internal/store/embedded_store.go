@@ -42,6 +42,8 @@ type embeddedSnapshotPayload struct {
 	Snapshots     map[string]v1.ForensicSnapshot `json:"snapshots"`
 	Runs          map[string]v1.EvolutionRun     `json:"runs"`
 	Skills        map[string]v1.SkillSpec        `json:"skills"`
+	VCR           map[string]v1.VCRCassette      `json:"vcr,omitempty"`
+	Approvals     map[string]v1.ApprovalRequest  `json:"approvals,omitempty"`
 	Outbox        map[string]OutboxRecord        `json:"outbox"`
 }
 
@@ -77,6 +79,8 @@ type EmbeddedStore struct {
 	snapshots    map[string]v1.ForensicSnapshot
 	runs         map[string]v1.EvolutionRun
 	skills       map[string]v1.SkillSpec
+	vcr          map[string]v1.VCRCassette
+	approvals    map[string]v1.ApprovalRequest
 	outbox       map[string]OutboxRecord
 	outboxLeases map[string]time.Time
 }
@@ -103,6 +107,8 @@ func NewEmbeddedStore(cfg EmbeddedConfig) (*EmbeddedStore, error) {
 		snapshots:    make(map[string]v1.ForensicSnapshot),
 		runs:         make(map[string]v1.EvolutionRun),
 		skills:       make(map[string]v1.SkillSpec),
+		vcr:          make(map[string]v1.VCRCassette),
+		approvals:    make(map[string]v1.ApprovalRequest),
 		outbox:       make(map[string]OutboxRecord),
 		outboxLeases: make(map[string]time.Time),
 	}
@@ -149,6 +155,12 @@ func (s *EmbeddedStore) recover() error {
 		}
 		if payload.Skills != nil {
 			s.skills = payload.Skills
+		}
+		if payload.VCR != nil {
+			s.vcr = payload.VCR
+		}
+		if payload.Approvals != nil {
+			s.approvals = payload.Approvals
 		}
 		if payload.Outbox != nil {
 			s.outbox = payload.Outbox
@@ -337,6 +349,21 @@ func (s *EmbeddedStore) applyEntryLocked(e walEntry) {
 		if json.Unmarshal(e.Data, &sk) == nil && sk.Name != "" {
 			s.skills[sk.Name] = cloneSkillSpec(sk)
 		}
+	case "vcr_put":
+		var vc v1.VCRCassette
+		if json.Unmarshal(e.Data, &vc) == nil && vc.Key != "" {
+			s.vcr[vc.Key] = cloneVCRCassette(vc)
+		}
+	case "vcr_delete":
+		var key string
+		if json.Unmarshal(e.Data, &key) == nil && key != "" {
+			delete(s.vcr, key)
+		}
+	case "approval":
+		var ap v1.ApprovalRequest
+		if json.Unmarshal(e.Data, &ap) == nil && ap.ID != "" {
+			s.approvals[ap.ID] = cloneApprovalRequest(ap)
+		}
 	case "outbox":
 		var ob OutboxRecord
 		if json.Unmarshal(e.Data, &ob) == nil && ob.Event.ID != "" {
@@ -417,6 +444,8 @@ func (s *EmbeddedStore) compactLocked() error {
 		Snapshots:     s.snapshots,
 		Runs:          s.runs,
 		Skills:        s.skills,
+		VCR:           s.vcr,
+		Approvals:     s.approvals,
 		Outbox:        s.outbox,
 	}
 	payloadRaw, err := json.Marshal(payload)
@@ -974,4 +1003,100 @@ func (s *EmbeddedStore) RequeueDeadLetter(eventID string) (OutboxRecord, error) 
 	s.outbox[eventID] = cp
 	s.maybeAutoCompactLocked()
 	return cloneOutboxRecord(cp), nil
+}
+
+func (s *EmbeddedStore) PutVCRCassette(c v1.VCRCassette) error {
+	if strings.TrimSpace(c.Key) == "" {
+		return errors.New("vcr cassette key is required")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cp := cloneVCRCassette(c)
+	if cp.RecordedAt.IsZero() {
+		cp.RecordedAt = time.Now().UTC()
+	}
+	if err := s.commitDeltaLocked(walRecord{kind: "vcr_put", payload: cp}); err != nil {
+		return err
+	}
+	s.vcr[cp.Key] = cp
+	s.maybeAutoCompactLocked()
+	return nil
+}
+
+func (s *EmbeddedStore) GetVCRCassette(key string) (v1.VCRCassette, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	c, ok := s.vcr[key]
+	if !ok {
+		return v1.VCRCassette{}, false
+	}
+	return cloneVCRCassette(c), true
+}
+
+func (s *EmbeddedStore) ListVCRCassettes() []v1.VCRCassette {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]v1.VCRCassette, 0, len(s.vcr))
+	for _, c := range s.vcr {
+		out = append(out, cloneVCRCassette(c))
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].Key < out[j].Key
+	})
+	return out
+}
+
+func (s *EmbeddedStore) DeleteVCRCassette(key string) error {
+	if key == "" {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.commitDeltaLocked(walRecord{kind: "vcr_delete", payload: key}); err != nil {
+		return err
+	}
+	delete(s.vcr, key)
+	s.maybeAutoCompactLocked()
+	return nil
+}
+
+func (s *EmbeddedStore) PutApproval(req v1.ApprovalRequest) error {
+	if strings.TrimSpace(req.ID) == "" {
+		return errors.New("approval id is required")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cp := cloneApprovalRequest(req)
+	if cp.CreatedAt.IsZero() {
+		cp.CreatedAt = time.Now().UTC()
+	}
+	if err := s.commitDeltaLocked(walRecord{kind: "approval", payload: cp}); err != nil {
+		return err
+	}
+	s.approvals[cp.ID] = cp
+	s.maybeAutoCompactLocked()
+	return nil
+}
+
+func (s *EmbeddedStore) GetApproval(id string) (v1.ApprovalRequest, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	ap, ok := s.approvals[id]
+	if !ok {
+		return v1.ApprovalRequest{}, false
+	}
+	return cloneApprovalRequest(ap), true
+}
+
+func (s *EmbeddedStore) ListApprovals() []v1.ApprovalRequest {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]v1.ApprovalRequest, 0, len(s.approvals))
+	for _, ap := range s.approvals {
+		out = append(out, cloneApprovalRequest(ap))
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].CreatedAt.After(out[j].CreatedAt)
+	})
+	return out
 }

@@ -71,4 +71,13 @@ type Store interface {
 	MarkOutboxDispatched(eventID string) error
 	RecordOutboxFailure(eventID, lastErr string, nextAttempt time.Time, maxRetries int) (OutboxRecord, error)
 	RequeueDeadLetter(eventID string) (OutboxRecord, error)
+
+	PutVCRCassette(c v1.VCRCassette) error
+	GetVCRCassette(key string) (v1.VCRCassette, bool)
+	ListVCRCassettes() []v1.VCRCassette
+	DeleteVCRCassette(key string) error
+
+	PutApproval(req v1.ApprovalRequest) error
+	GetApproval(id string) (v1.ApprovalRequest, bool)
+	ListApprovals() []v1.ApprovalRequest
 }

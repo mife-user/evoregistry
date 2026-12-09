@@ -2,6 +2,8 @@ package sandbox
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"strings"
@@ -68,6 +70,7 @@ type Runner struct {
 	store       store.Store
 	ledger      *ledger.Service
 	router      *alias.Router
+	bus         events.EventBus
 	schemaCache *schema.Cache
 }
 
@@ -82,6 +85,7 @@ func NewRunner(driver SandboxDriver, st store.Store, led *ledger.Service, rt *al
 }
 
 func (r *Runner) RegisterSubscriptions(bus events.EventBus) {
+	r.bus = bus
 	bus.Subscribe(cloudevents.EventArtifactAuditPassed, r.HandleAuditPassed)
 }
 
@@ -203,6 +207,44 @@ func (r *Runner) HandleAuditPassed(ctx context.Context, evt cloudevents.Event) e
 		return err
 	}
 
+	if rec.Artifact.SideEffectLevel == v1.SideEffectNonIdempotent {
+		var aliasURI string
+		if r.router != nil {
+			if route, found := r.router.FindAliasByTool(rec.Artifact.Name); found {
+				aliasURI = route.AliasURI
+			}
+		}
+		ap := v1.ApprovalRequest{
+			ID:          newApprovalID(),
+			ToolName:    rec.Artifact.Name,
+			AliasURI:    aliasURI,
+			TargetHash:  contentHash,
+			Action:      "promote_write_tool",
+			Status:      "pending",
+			RequestedBy: "evoregistry-sandbox",
+			Reason:      fmt.Sprintf("non_idempotent tool %s passed sandbox (%s); human approval required before production rollout", rec.Artifact.Name, incidentID),
+			CreatedAt:   time.Now().UTC(),
+		}
+		if err := r.store.PutApproval(ap); err != nil {
+			return err
+		}
+		if r.bus != nil {
+			_ = r.bus.Publish(ctx, cloudevents.NewEvent(
+				cloudevents.EventApprovalRequested,
+				"evoregistry://verify/sandbox",
+				contentHash,
+				map[string]any{
+					"approval_id": ap.ID,
+					"tool_name":   ap.ToolName,
+					"alias_uri":   ap.AliasURI,
+					"target_hash": ap.TargetHash,
+					"action":      ap.Action,
+				},
+			))
+		}
+		return nil
+	}
+
 	if r.router != nil {
 		if route, found := r.router.FindAliasByTool(rec.Artifact.Name); found {
 			if route.PrimaryHash != contentHash && route.CandidateHash != contentHash {
@@ -217,6 +259,14 @@ func (r *Runner) HandleAuditPassed(ctx context.Context, evt cloudevents.Event) e
 		}
 	}
 	return nil
+}
+
+func newApprovalID() string {
+	var b [6]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return fmt.Sprintf("apr-%d", time.Now().UnixNano())
+	}
+	return "apr-" + hex.EncodeToString(b[:])
 }
 
 func schemaAllowsNull(raw map[string]any) bool {

@@ -158,3 +158,33 @@ type EvolutionRun struct {
 	CreatedAt         time.Time `json:"created_at"`
 	UpdatedAt         time.Time `json:"updated_at"`
 }
+
+// VCRCassette 持久化存储写操作工具的脱敏外部 HTTP 录制桩。
+type VCRCassette struct {
+	Key             string              `json:"key"`
+	ToolName        string              `json:"tool_name,omitempty"`
+	ContentHash     string              `json:"content_hash,omitempty"`
+	Method          string              `json:"method"`
+	URL             string              `json:"url"`
+	StatusCode      int                 `json:"status_code"`
+	RequestHeaders  map[string]string   `json:"request_headers,omitempty"`
+	ResponseHeaders map[string][]string `json:"response_headers,omitempty"`
+	ResponseBodyB64 string              `json:"response_body_b64,omitempty"`
+	RecordedAt      time.Time           `json:"recorded_at"`
+}
+
+// ApprovalRequest 表示写操作工具上线或熔断路由解封的人工审批工单。
+type ApprovalRequest struct {
+	ID          string     `json:"id"`
+	ToolName    string     `json:"tool_name"`
+	AliasURI    string     `json:"alias_uri"`
+	TargetHash  string     `json:"target_hash"`
+	Action      string     `json:"action"` // promote_write_tool | unquarantine
+	Status      string     `json:"status"` // pending | approved | rejected
+	RequestedBy string     `json:"requested_by"`
+	ReviewedBy  string     `json:"reviewed_by,omitempty"`
+	Reason      string     `json:"reason,omitempty"`
+	Comment     string     `json:"comment,omitempty"`
+	CreatedAt   time.Time  `json:"created_at"`
+	ReviewedAt  *time.Time `json:"reviewed_at,omitempty"`
+}

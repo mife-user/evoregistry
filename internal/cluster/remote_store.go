@@ -372,6 +372,68 @@ func (s *RemoteStore) RequeueDeadLetter(eventID string) (store.OutboxRecord, err
 	return rec, err
 }
 
+func (s *RemoteStore) PutVCRCassette(c v1.VCRCassette) error {
+	_, _, err := s.caller.doJSON(context.Background(), http.MethodPut, "/v1/internal/store/vcr", c, nil)
+	return err
+}
+
+func (s *RemoteStore) GetVCRCassette(key string) (v1.VCRCassette, bool) {
+	if strings.TrimSpace(key) == "" {
+		return v1.VCRCassette{}, false
+	}
+	var c v1.VCRCassette
+	status, _, err := s.caller.doJSON(context.Background(), http.MethodGet, "/v1/internal/store/vcr/by-key?key="+url.QueryEscape(key), nil, &c)
+	if err != nil || status == http.StatusNotFound {
+		return v1.VCRCassette{}, false
+	}
+	return c, true
+}
+
+func (s *RemoteStore) ListVCRCassettes() []v1.VCRCassette {
+	var resp struct {
+		Cassettes []v1.VCRCassette `json:"cassettes"`
+	}
+	if _, _, err := s.caller.doJSON(context.Background(), http.MethodGet, "/v1/internal/store/vcr", nil, &resp); err != nil {
+		return nil
+	}
+	return resp.Cassettes
+}
+
+func (s *RemoteStore) DeleteVCRCassette(key string) error {
+	if strings.TrimSpace(key) == "" {
+		return nil
+	}
+	_, _, err := s.caller.doJSON(context.Background(), http.MethodDelete, "/v1/internal/store/vcr/by-key?key="+url.QueryEscape(key), nil, nil)
+	return err
+}
+
+func (s *RemoteStore) PutApproval(req v1.ApprovalRequest) error {
+	_, _, err := s.caller.doJSON(context.Background(), http.MethodPut, "/v1/internal/store/approvals", req, nil)
+	return err
+}
+
+func (s *RemoteStore) GetApproval(id string) (v1.ApprovalRequest, bool) {
+	if strings.TrimSpace(id) == "" {
+		return v1.ApprovalRequest{}, false
+	}
+	var ap v1.ApprovalRequest
+	status, _, err := s.caller.doJSON(context.Background(), http.MethodGet, "/v1/internal/store/approvals/"+url.PathEscape(id), nil, &ap)
+	if err != nil || status == http.StatusNotFound {
+		return v1.ApprovalRequest{}, false
+	}
+	return ap, true
+}
+
+func (s *RemoteStore) ListApprovals() []v1.ApprovalRequest {
+	var resp struct {
+		Approvals []v1.ApprovalRequest `json:"approvals"`
+	}
+	if _, _, err := s.caller.doJSON(context.Background(), http.MethodGet, "/v1/internal/store/approvals", nil, &resp); err != nil {
+		return nil
+	}
+	return resp.Approvals
+}
+
 // RemoteEventBus 通过 Core Webhook 订阅与远程发布实现微服务间 events.EventBus。
 type RemoteEventBus struct {
 	caller       httpCaller

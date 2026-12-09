@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -619,7 +620,7 @@ func (s *MemoryWALStore) RequeueDeadLetter(eventID string) (OutboxRecord, error)
 }
 
 func (s *MemoryWALStore) PutVCRCassette(c v1.VCRCassette) error {
-	if c.Key == "" {
+	if strings.TrimSpace(c.Key) == "" {
 		return errors.New("vcr cassette key is required")
 	}
 	s.mu.Lock()
@@ -659,7 +660,7 @@ func (s *MemoryWALStore) ListVCRCassettes() []v1.VCRCassette {
 }
 
 func (s *MemoryWALStore) DeleteVCRCassette(key string) error {
-	if key == "" {
+	if strings.TrimSpace(key) == "" {
 		return nil
 	}
 	s.mu.Lock()
@@ -672,7 +673,7 @@ func (s *MemoryWALStore) DeleteVCRCassette(key string) error {
 }
 
 func (s *MemoryWALStore) PutApproval(req v1.ApprovalRequest) error {
-	if req.ID == "" {
+	if strings.TrimSpace(req.ID) == "" {
 		return errors.New("approval id is required")
 	}
 	s.mu.Lock()

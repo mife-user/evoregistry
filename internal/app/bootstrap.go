@@ -779,6 +779,9 @@ func (a *Application) Handler() http.Handler {
 	})
 
 	mux.HandleFunc("GET /v1/vcr", func(w http.ResponseWriter, r *http.Request) {
+		if !a.authorizeAdmin(w, r) {
+			return
+		}
 		writeJSON(w, http.StatusOK, map[string]any{"cassettes": a.VCR.ListCassettes()})
 	})
 
@@ -786,10 +789,8 @@ func (a *Application) Handler() http.Handler {
 		if !a.authorizeAdmin(w, r) {
 			return
 		}
-		r.Body = http.MaxBytesReader(w, r.Body, 2<<20)
 		var c v1.VCRCassette
-		if err := json.NewDecoder(r.Body).Decode(&c); err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		if !decodeStrictJSON(w, r, 2<<20, &c, false) {
 			return
 		}
 		if strings.TrimSpace(c.Key) == "" {
@@ -807,21 +808,42 @@ func (a *Application) Handler() http.Handler {
 				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid response_body_b64"})
 				return
 			}
+			if len(decoded) > 1<<20 {
+				writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"error": "vcr response_body_b64 exceeds 1MB limit"})
+				return
+			}
 			bodyBytes = decoded
 		}
 		var respHdr http.Header
 		if len(c.ResponseHeaders) > 0 {
 			respHdr = http.Header(c.ResponseHeaders)
 		}
-		a.VCR.RecordCassette(c.Key, c.ToolName, c.ContentHash, v1.HTTPExchange{
+		if err := a.VCR.RecordCassetteErr(c.Key, c.ToolName, c.ContentHash, v1.HTTPExchange{
 			RequestMethod:      c.Method,
 			RequestURL:         c.URL,
 			RequestHeaders:     c.RequestHeaders,
 			ResponseStatus:     c.StatusCode,
 			ResponseBodySample: string(bodyBytes),
-		}, respHdr, bodyBytes)
-		saved, _ := a.Store.GetVCRCassette(c.Key)
-		writeJSON(w, http.StatusCreated, saved)
+		}, respHdr, bodyBytes); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		// 查回已脱敏落盘的规范化 key
+		savedKey := c.Key
+		if saved, ok := a.Store.GetVCRCassette(savedKey); ok {
+			writeJSON(w, http.StatusCreated, saved)
+			return
+		}
+		all := a.VCR.ListCassettes()
+		if len(all) > 0 {
+			for _, item := range all {
+				if item.Method == c.Method && item.ToolName == c.ToolName && item.StatusCode == c.StatusCode {
+					writeJSON(w, http.StatusCreated, item)
+					return
+				}
+			}
+		}
+		writeJSON(w, http.StatusCreated, c)
 	})
 
 	mux.HandleFunc("DELETE /v1/vcr", func(w http.ResponseWriter, r *http.Request) {
@@ -841,6 +863,9 @@ func (a *Application) Handler() http.Handler {
 	})
 
 	mux.HandleFunc("GET /v1/approvals", func(w http.ResponseWriter, r *http.Request) {
+		if !a.authorizeAdmin(w, r) {
+			return
+		}
 		writeJSON(w, http.StatusOK, map[string]any{"approvals": a.Store.ListApprovals()})
 	})
 
@@ -848,12 +873,13 @@ func (a *Application) Handler() http.Handler {
 		if !a.authorizeAdmin(w, r) {
 			return
 		}
-		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 		var req struct {
 			ReviewedBy string `json:"reviewed_by"`
 			Comment    string `json:"comment"`
 		}
-		_ = json.NewDecoder(r.Body).Decode(&req)
+		if !decodeStrictJSON(w, r, 1<<20, &req, true) {
+			return
+		}
 		if strings.TrimSpace(req.ReviewedBy) == "" {
 			req.ReviewedBy = "human:admin"
 		}
@@ -870,32 +896,8 @@ func (a *Application) Handler() http.Handler {
 			return
 		}
 
-		var updatedRoute *v1.AliasRoute
-		switch ap.Action {
-		case "unquarantine":
-			rt, err := a.Router.Unquarantine(r.Context(), ap.AliasURI, ap.TargetHash, req.ReviewedBy, req.Comment)
-			if err != nil {
-				writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
-				return
-			}
-			updatedRoute = &rt
-		default: // promote_write_tool
-			if ap.AliasURI != "" {
-				primaryHealthy := true
-				if curRt, found := a.Store.GetRoute(ap.AliasURI); found {
-					if pRec, exists := a.Store.GetArtifact(curRt.PrimaryHash); exists && pRec.State != model.ArtifactActive {
-						primaryHealthy = false
-					}
-				}
-				rt, err := a.Router.StartCandidateRollout(r.Context(), ap.AliasURI, ap.TargetHash, primaryHealthy, 5)
-				if err != nil {
-					writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
-					return
-				}
-				updatedRoute = &rt
-			}
-		}
-
+		// 先落盘 approved 状态，再执行路由切换；若路由切换失败则原子回滚审批状态
+		prevAp := ap
 		now := time.Now().UTC()
 		ap.Status = "approved"
 		ap.ReviewedBy = req.ReviewedBy
@@ -905,6 +907,37 @@ func (a *Application) Handler() http.Handler {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 			return
 		}
+
+		var updatedRoute *v1.AliasRoute
+		var routeErr error
+		switch ap.Action {
+		case "unquarantine":
+			var rt v1.AliasRoute
+			rt, routeErr = a.Router.Unquarantine(r.Context(), ap.AliasURI, ap.TargetHash, req.ReviewedBy, req.Comment)
+			if routeErr == nil {
+				updatedRoute = &rt
+			}
+		default: // promote_write_tool
+			if ap.AliasURI != "" {
+				primaryHealthy := true
+				if curRt, found := a.Store.GetRoute(ap.AliasURI); found {
+					if pRec, exists := a.Store.GetArtifact(curRt.PrimaryHash); exists && pRec.State != model.ArtifactActive {
+						primaryHealthy = false
+					}
+				}
+				var rt v1.AliasRoute
+				rt, routeErr = a.Router.StartCandidateRollout(r.Context(), ap.AliasURI, ap.TargetHash, primaryHealthy, 5)
+				if routeErr == nil {
+					updatedRoute = &rt
+				}
+			}
+		}
+		if routeErr != nil {
+			_ = a.Store.PutApproval(prevAp)
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": routeErr.Error()})
+			return
+		}
+
 		if a.Bus != nil {
 			_ = a.Bus.Publish(r.Context(), cloudevents.NewEvent(
 				cloudevents.EventApprovalResolved,
@@ -930,12 +963,13 @@ func (a *Application) Handler() http.Handler {
 		if !a.authorizeAdmin(w, r) {
 			return
 		}
-		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 		var req struct {
 			ReviewedBy string `json:"reviewed_by"`
 			Comment    string `json:"comment"`
 		}
-		_ = json.NewDecoder(r.Body).Decode(&req)
+		if !decodeStrictJSON(w, r, 1<<20, &req, true) {
+			return
+		}
 		if strings.TrimSpace(req.ReviewedBy) == "" {
 			req.ReviewedBy = "human:admin"
 		}
@@ -982,24 +1016,41 @@ func (a *Application) Handler() http.Handler {
 		if !a.authorizeAdmin(w, r) {
 			return
 		}
-		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 		var req struct {
 			AliasURI   string `json:"alias_uri"`
 			TargetHash string `json:"target_hash"`
 			Approver   string `json:"approver"`
 			Reason     string `json:"reason"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		if !decodeStrictJSON(w, r, 1<<20, &req, false) {
 			return
 		}
 		if strings.TrimSpace(req.Approver) == "" {
 			req.Approver = "human:admin"
 		}
+		a.approvalMu.Lock()
+		defer a.approvalMu.Unlock()
 		rt, err := a.Router.Unquarantine(r.Context(), req.AliasURI, req.TargetHash, req.Approver, req.Reason)
 		if err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 			return
+		}
+		// 联动记录人工解封审计与关闭关联待审批单
+		now := time.Now().UTC()
+		for _, ap := range a.Store.ListApprovals() {
+			if ap.Status == "pending" && ap.Action == "unquarantine" && ap.AliasURI == req.AliasURI {
+				ap.Status = "approved"
+				ap.ReviewedBy = req.Approver
+				ap.Comment = req.Reason
+				ap.ReviewedAt = &now
+				_ = a.Store.PutApproval(ap)
+			}
+		}
+		for _, run := range a.Store.ListEvolutionRuns() {
+			if run.AliasURI == req.AliasURI && run.State == string(model.RunQuarantined) {
+				run.LastFeedback = "unquarantined by " + req.Approver + ": " + req.Reason
+				_ = a.Store.PutEvolutionRun(run)
+			}
 		}
 		writeJSON(w, http.StatusOK, rt)
 	})
@@ -1140,10 +1191,37 @@ func defaultSeedSource(executorMode string) string {
 `
 }
 
+func decodeStrictJSON(w http.ResponseWriter, r *http.Request, maxBytes int64, dst any, allowEmpty bool) bool {
+	r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
+	dec := json.NewDecoder(r.Body)
+	if err := dec.Decode(dst); err != nil {
+		if allowEmpty && errors.Is(err, io.EOF) {
+			return true
+		}
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"error": err.Error()})
+			return false
+		}
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return false
+	}
+	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "unexpected trailing JSON payload"})
+		return false
+	}
+	return true
+}
+
 func (a *Application) authorizeAdmin(w http.ResponseWriter, r *http.Request) bool {
 	expected := strings.TrimSpace(a.Config.AdminToken)
 	if expected == "" {
-		return true
+		mode := strings.ToLower(strings.TrimSpace(a.Config.Mode))
+		if mode == "" || mode == "dev" {
+			return true
+		}
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "admin_token must be configured in non-dev mode"})
+		return false
 	}
 	auth := strings.TrimSpace(r.Header.Get("Authorization"))
 	const prefix = "Bearer "

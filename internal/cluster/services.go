@@ -857,6 +857,8 @@ type SandboxService struct {
 	cfg         SandboxServiceConfig
 	Store       *RemoteStore
 	Bus         events.EventBus
+	VCR         *egress.VCRStore
+	EgressProxy *egress.TransparentProxy
 	LocalRunner *runtime.LocalRunner
 	Runner      *sandbox.Runner
 	stopReg     func()
@@ -868,19 +870,37 @@ func NewSandboxService(cfg SandboxServiceConfig) (*SandboxService, error) {
 	if err != nil {
 		return nil, err
 	}
+	vcr := egress.NewPersistentVCRStore(st)
+	var egressProxy *egress.TransparentProxy
+	var egressHook runtime.EgressHook
+	drvLower := strings.ToLower(strings.TrimSpace(cfg.DriverName))
+	if drvLower == "subprocess" || drvLower == "local_subprocess" || drvLower == "container" {
+		egressProxy = egress.NewTransparentProxy(vcr)
+		if err := egressProxy.Start("127.0.0.1:0"); err != nil {
+			if rbus != nil {
+				_ = rbus.Close()
+			}
+			return nil, err
+		}
+		egressHook = &proxyHook{proxy: egressProxy}
+	}
+
 	localRunner := runtime.NewLocalRunner()
 	var sbDriver sandbox.SandboxDriver
 	if cfg.CustomExec != nil {
 		sbDriver = sandbox.NewLocalDriverWithName(cfg.CustomExec, "custom-sandbox")
 	} else {
-		switch strings.ToLower(strings.TrimSpace(cfg.DriverName)) {
+		switch drvLower {
 		case "", "mock":
 			sbDriver = sandbox.NewLocalDriverWithName(localRunner, "tier0-local-mock")
 		case "subprocess", "local_subprocess":
-			sbDriver = sandbox.NewLocalDriverWithName(runtime.NewSubprocessExecutor(runtime.SubprocessConfig{}).WithReplayVCR(true), "tier0-local-subprocess")
+			sbDriver = sandbox.NewLocalDriverWithName(runtime.NewSubprocessExecutor(runtime.SubprocessConfig{Egress: egressHook}).WithReplayVCR(true), "tier0-local-subprocess")
 		case "container":
-			sbDriver = sandbox.NewContainerDriver(runtime.NewContainerExecutor(runtime.ContainerConfig{}))
+			sbDriver = sandbox.NewContainerDriver(runtime.NewContainerExecutor(runtime.ContainerConfig{Egress: egressHook}))
 		default:
+			if egressProxy != nil {
+				_ = egressProxy.Close(context.Background())
+			}
 			if rbus != nil {
 				_ = rbus.Close()
 			}
@@ -897,28 +917,49 @@ func NewSandboxService(cfg SandboxServiceConfig) (*SandboxService, error) {
 		cloudevents.EventRouteBound,
 		cloudevents.EventRoutePromoted,
 		cloudevents.EventRouteRolledBack,
+		cloudevents.EventRouteUnquarantined,
 	}, true)
 	if err != nil {
+		if egressProxy != nil {
+			_ = egressProxy.Close(context.Background())
+		}
 		_ = rbus.Close()
 		return nil, err
 	}
-	return &SandboxService{cfg: cfg, Store: st, Bus: bus, LocalRunner: localRunner, Runner: runner, stopReg: stopReg}, nil
+	return &SandboxService{
+		cfg:         cfg,
+		Store:       st,
+		Bus:         bus,
+		VCR:         vcr,
+		EgressProxy: egressProxy,
+		LocalRunner: localRunner,
+		Runner:      runner,
+		stopReg:     stopReg,
+	}, nil
 }
 
 func (s *SandboxService) Handler() http.Handler {
 	return componentMux("sandbox", s.Bus, s.cfg.ComponentServiceConfig)
 }
 
-func (s *SandboxService) Close(_ context.Context) error {
+func (s *SandboxService) Close(ctx context.Context) error {
+	var errs []error
 	if s.stopReg != nil {
 		s.stopReg()
 	}
-	if s.cfg.Bus == nil {
-		if closer, ok := s.Bus.(io.Closer); ok {
-			return closer.Close()
+	if s.EgressProxy != nil {
+		if err := s.EgressProxy.Close(ctx); err != nil {
+			errs = append(errs, err)
 		}
 	}
-	return nil
+	if s.cfg.Bus == nil {
+		if closer, ok := s.Bus.(io.Closer); ok {
+			if err := closer.Close(); err != nil {
+				errs = append(errs, err)
+			}
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // TelemetryServiceConfig 配置独立 Telemetry 微服务。

@@ -1047,7 +1047,7 @@ func (s *EmbeddedStore) ListVCRCassettes() []v1.VCRCassette {
 }
 
 func (s *EmbeddedStore) DeleteVCRCassette(key string) error {
-	if key == "" {
+	if strings.TrimSpace(key) == "" {
 		return nil
 	}
 	s.mu.Lock()

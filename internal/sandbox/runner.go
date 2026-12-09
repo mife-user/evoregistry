@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/evoregistry/evoregistry/internal/alias"
@@ -70,6 +71,7 @@ type Runner struct {
 	store       store.Store
 	ledger      *ledger.Service
 	router      *alias.Router
+	busMu       sync.RWMutex
 	bus         events.EventBus
 	schemaCache *schema.Cache
 }
@@ -85,8 +87,16 @@ func NewRunner(driver SandboxDriver, st store.Store, led *ledger.Service, rt *al
 }
 
 func (r *Runner) RegisterSubscriptions(bus events.EventBus) {
+	r.busMu.Lock()
 	r.bus = bus
+	r.busMu.Unlock()
 	bus.Subscribe(cloudevents.EventArtifactAuditPassed, r.HandleAuditPassed)
+}
+
+func (r *Runner) getBus() events.EventBus {
+	r.busMu.RLock()
+	defer r.busMu.RUnlock()
+	return r.bus
 }
 
 // HandleAuditPassed 消费静态审计通过事件，执行真实崩溃现场流量回放并决定是否推进至 active 及开启灰度/观察晋升。
@@ -174,6 +184,37 @@ func (r *Runner) HandleAuditPassed(ctx context.Context, evt cloudevents.Event) e
 		return err
 	}
 
+	// 非幂等写工具：在推进状态前先幂等创建待审批工单，防止状态已变 active 后 PutApproval 失败导致孤儿状态
+	var pendingApproval *v1.ApprovalRequest
+	if rec.Artifact.SideEffectLevel == v1.SideEffectNonIdempotent {
+		var aliasURI string
+		if r.router != nil {
+			if route, found := r.router.FindAliasByTool(rec.Artifact.Name); found {
+				aliasURI = route.AliasURI
+			}
+		}
+		detID := deterministicApprovalID(contentHash)
+		if existing, exists := r.store.GetApproval(detID); !exists {
+			ap := v1.ApprovalRequest{
+				ID:          detID,
+				ToolName:    rec.Artifact.Name,
+				AliasURI:    aliasURI,
+				TargetHash:  contentHash,
+				Action:      "promote_write_tool",
+				Status:      "pending",
+				RequestedBy: "evoregistry-sandbox",
+				Reason:      fmt.Sprintf("non_idempotent tool %s passed sandbox (%s); human approval required before production rollout", rec.Artifact.Name, incidentID),
+				CreatedAt:   time.Now().UTC(),
+			}
+			if err := r.store.PutApproval(ap); err != nil {
+				return err
+			}
+			pendingApproval = &ap
+		} else if existing.Status == "pending" {
+			pendingApproval = &existing
+		}
+	}
+
 	// 回放通过：签发 Attestation 推进至 active，并依据主版本当前健康度自动启动灰度或 Probation 观察晋升
 	att := &v1.Attestation{
 		ContentHash: contentHash,
@@ -208,37 +249,17 @@ func (r *Runner) HandleAuditPassed(ctx context.Context, evt cloudevents.Event) e
 	}
 
 	if rec.Artifact.SideEffectLevel == v1.SideEffectNonIdempotent {
-		var aliasURI string
-		if r.router != nil {
-			if route, found := r.router.FindAliasByTool(rec.Artifact.Name); found {
-				aliasURI = route.AliasURI
-			}
-		}
-		ap := v1.ApprovalRequest{
-			ID:          newApprovalID(),
-			ToolName:    rec.Artifact.Name,
-			AliasURI:    aliasURI,
-			TargetHash:  contentHash,
-			Action:      "promote_write_tool",
-			Status:      "pending",
-			RequestedBy: "evoregistry-sandbox",
-			Reason:      fmt.Sprintf("non_idempotent tool %s passed sandbox (%s); human approval required before production rollout", rec.Artifact.Name, incidentID),
-			CreatedAt:   time.Now().UTC(),
-		}
-		if err := r.store.PutApproval(ap); err != nil {
-			return err
-		}
-		if r.bus != nil {
-			_ = r.bus.Publish(ctx, cloudevents.NewEvent(
+		if bus := r.getBus(); bus != nil && pendingApproval != nil {
+			_ = bus.Publish(ctx, cloudevents.NewEvent(
 				cloudevents.EventApprovalRequested,
 				"evoregistry://verify/sandbox",
 				contentHash,
 				map[string]any{
-					"approval_id": ap.ID,
-					"tool_name":   ap.ToolName,
-					"alias_uri":   ap.AliasURI,
-					"target_hash": ap.TargetHash,
-					"action":      ap.Action,
+					"approval_id": pendingApproval.ID,
+					"tool_name":   pendingApproval.ToolName,
+					"alias_uri":   pendingApproval.AliasURI,
+					"target_hash": pendingApproval.TargetHash,
+					"action":      pendingApproval.Action,
 				},
 			))
 		}
@@ -259,6 +280,14 @@ func (r *Runner) HandleAuditPassed(ctx context.Context, evt cloudevents.Event) e
 		}
 	}
 	return nil
+}
+
+func deterministicApprovalID(contentHash string) string {
+	trimmed := strings.TrimPrefix(strings.TrimSpace(contentHash), "sha256:")
+	if len(trimmed) >= 16 {
+		return "apr-" + trimmed[:16]
+	}
+	return newApprovalID()
 }
 
 func newApprovalID() string {

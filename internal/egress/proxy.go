@@ -64,6 +64,9 @@ func NewPersistentVCRStore(p VCRPersistence) *VCRStore {
 			var body []byte
 			if c.ResponseBodyB64 != "" {
 				if decoded, err := base64.StdEncoding.DecodeString(c.ResponseBodyB64); err == nil {
+					if len(decoded) > maxVCRBodyBytes {
+						decoded = decoded[:maxVCRBodyBytes]
+					}
 					body = decoded
 				}
 			}
@@ -101,8 +104,19 @@ func (v *VCRStore) RecordFull(key string, ex v1.HTTPExchange, headers http.Heade
 
 // RecordCassette 录制并脱敏持久化完整 VCR cassette。
 func (v *VCRStore) RecordCassette(key, toolName, contentHash string, ex v1.HTTPExchange, headers http.Header, body []byte) {
+	_ = v.RecordCassetteErr(key, toolName, contentHash, ex, headers, body)
+}
+
+// RecordCassetteErr 录制、脱敏并持久化 VCR cassette，持久化失败时返回错误且不污染内存缓存。
+func (v *VCRStore) RecordCassetteErr(key, toolName, contentHash string, ex v1.HTTPExchange, headers http.Header, body []byte) error {
 	sanitizedEx := cloneHTTPExchange(ex)
 	sanitizedEx.RequestHeaders = redactHeaderMap(sanitizedEx.RequestHeaders)
+	sanitizedEx.RequestURL = redactURLQuery(sanitizedEx.RequestURL)
+	if len(sanitizedEx.ResponseBodySample) > defaultMaxBodyCapture {
+		sanitizedEx.ResponseBodySample = sanitizedEx.ResponseBodySample[:defaultMaxBodyCapture]
+	}
+
+	sanitizedKey := redactVCRKey(key)
 
 	var hdrCopy http.Header
 	if headers != nil {
@@ -117,22 +131,17 @@ func (v *VCRStore) RecordCassette(key, toolName, contentHash string, ex v1.HTTPE
 		copy(bodyCopy, body)
 	}
 
-	v.mu.Lock()
-	v.records[key] = vcrEntry{
-		exchange: sanitizedEx,
-		headers:  hdrCopy,
-		body:     bodyCopy,
-	}
+	v.mu.RLock()
 	pers := v.persistence
-	v.mu.Unlock()
+	v.mu.RUnlock()
 
 	if pers != nil {
 		var respHdr map[string][]string
 		if hdrCopy != nil {
 			respHdr = map[string][]string(hdrCopy.Clone())
 		}
-		_ = pers.PutVCRCassette(v1.VCRCassette{
-			Key:             key,
+		if err := pers.PutVCRCassette(v1.VCRCassette{
+			Key:             sanitizedKey,
 			ToolName:        toolName,
 			ContentHash:     contentHash,
 			Method:          sanitizedEx.RequestMethod,
@@ -142,8 +151,19 @@ func (v *VCRStore) RecordCassette(key, toolName, contentHash string, ex v1.HTTPE
 			ResponseHeaders: respHdr,
 			ResponseBodyB64: base64.StdEncoding.EncodeToString(bodyCopy),
 			RecordedAt:      time.Now().UTC(),
-		})
+		}); err != nil {
+			return err
+		}
 	}
+
+	v.mu.Lock()
+	v.records[sanitizedKey] = vcrEntry{
+		exchange: sanitizedEx,
+		headers:  hdrCopy,
+		body:     bodyCopy,
+	}
+	v.mu.Unlock()
+	return nil
 }
 
 // Delete 删除指定 key 的 VCR 桩及持久化记录。
@@ -190,8 +210,51 @@ func (v *VCRStore) ListCassettes() []v1.VCRCassette {
 func isSensitiveHeader(k string) bool {
 	lk := strings.ToLower(strings.TrimSpace(k))
 	return lk == "authorization" || lk == "proxy-authorization" || lk == "cookie" ||
-		lk == "set-cookie" || lk == "x-api-key" || lk == "x-auth-token" ||
-		strings.Contains(lk, "secret") || strings.Contains(lk, "token")
+		lk == "set-cookie" || lk == "x-api-key" || lk == "api-key" || lk == "apikey" ||
+		lk == "x-auth-token" || lk == "x-session-key" ||
+		strings.Contains(lk, "secret") || strings.Contains(lk, "token") ||
+		strings.Contains(lk, "signature") || strings.Contains(lk, "password") ||
+		strings.Contains(lk, "credential")
+}
+
+func isSensitiveQueryParam(k string) bool {
+	lk := strings.ToLower(strings.TrimSpace(k))
+	return lk == "token" || lk == "access_token" || lk == "api_key" || lk == "apikey" ||
+		lk == "secret" || lk == "key" || lk == "sig" || lk == "signature" ||
+		lk == "auth" || lk == "password" || lk == "credential" ||
+		strings.Contains(lk, "token") || strings.Contains(lk, "secret") || strings.Contains(lk, "api_key")
+}
+
+func redactURLQuery(rawURL string) string {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return rawURL
+	}
+	changed := false
+	if u.User != nil {
+		u.User = url.UserPassword("REDACTED", "REDACTED")
+		changed = true
+	}
+	q := u.Query()
+	for k := range q {
+		if isSensitiveQueryParam(k) {
+			q.Set(k, "<REDACTED_SECRET>")
+			changed = true
+		}
+	}
+	if !changed {
+		return rawURL
+	}
+	u.RawQuery = q.Encode()
+	return u.String()
+}
+
+func redactVCRKey(key string) string {
+	method, rest, ok := strings.Cut(key, " ")
+	if !ok {
+		return key
+	}
+	return method + " " + redactURLQuery(rest)
 }
 
 func redactHeaderMap(in map[string]string) map[string]string {
@@ -810,7 +873,7 @@ func (p *TransparentProxy) handleHTTP(w http.ResponseWriter, r *http.Request, se
 		return
 	}
 
-	vcrKey := r.Method + " " + rawURL
+	vcrKey := redactVCRKey(r.Method + " " + rawURL)
 	if sess.replayVCR && sess.artifact.SideEffectLevel != v1.SideEffectReadOnly {
 		ent, ok := p.vcr.lookupFull(vcrKey)
 		if !ok {

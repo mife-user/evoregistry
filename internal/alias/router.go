@@ -417,6 +417,10 @@ func (r *Router) Unquarantine(ctx context.Context, aliasURI, targetHash, approve
 		r.mu.Unlock()
 		return v1.AliasRoute{}, fmt.Errorf("target artifact %s is in state %s (must be active)", targetHash, artRec.State)
 	}
+	if artRec.Artifact.Name != rt.ToolName {
+		r.mu.Unlock()
+		return v1.AliasRoute{}, fmt.Errorf("target artifact %s belongs to %q, expected %q", targetHash, artRec.Artifact.Name, rt.ToolName)
+	}
 
 	rt.PrimaryHash = targetHash
 	rt.CandidateHash = ""

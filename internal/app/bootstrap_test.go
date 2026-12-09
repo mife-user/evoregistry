@@ -1390,4 +1390,40 @@ func TestPersistentVCRAndHumanApprovalUnquarantineWorkflow(t *testing.T) {
 	if rtUnq.Mode != string(model.RouteModeDirect) || rtUnq.PrimaryHash != v2Rec.Artifact.ContentHash {
 		t.Fatalf("expected direct route to %s after unquarantine, got %+v", v2Rec.Artifact.ContentHash, rtUnq)
 	}
+
+	// 6. 回归校验：URL query 凭据脱敏 + 跨工具 Unquarantine 拒绝 + 畸形 JSON 400
+	qReq := httptest.NewRequest(http.MethodPost, "/v1/vcr", strings.NewReader(`{"method":"POST","url":"https://api.sec.gov/v1/orders?api_key=sk-url-leak&item=nvda","status_code":200}`))
+	qW := httptest.NewRecorder()
+	h2.ServeHTTP(qW, qReq)
+	if qW.Code != http.StatusCreated || strings.Contains(qW.Body.String(), "sk-url-leak") {
+		t.Fatalf("expected query credential redacted in VCR, got %d %s", qW.Code, qW.Body.String())
+	}
+
+	// 跨工具 Unquarantine 必须被拒绝
+	_ = app2.Store.PutRoute(v1.AliasRoute{
+		AliasURI:    "tool:place_order@stable",
+		ToolName:    "tool:place_order",
+		PrimaryHash: v1Rec.Artifact.ContentHash,
+		Mode:        string(model.RouteModeQuarantinedOpen),
+		SideEffect:  v1.SideEffectNonIdempotent,
+	})
+	app2.Router.SyncFromStore()
+	var seedHash string
+	for _, item := range app2.Ledger.ListArtifacts() {
+		if item.Artifact.Name == "tool:search_financial_report" {
+			seedHash = item.Artifact.ContentHash
+			break
+		}
+	}
+	if _, err := app2.Router.Unquarantine(context.Background(), "tool:place_order@stable", seedHash, "human:bob", "cross tool"); err == nil {
+		t.Fatal("expected Unquarantine to reject cross-tool target_hash")
+	}
+
+	// 畸形 JSON 到 /approve 必须返回 400
+	badApr := httptest.NewRequest(http.MethodPost, "/v1/approvals/"+approvals[0].ID+"/approve", strings.NewReader(`{bad-json`))
+	badAprW := httptest.NewRecorder()
+	h2.ServeHTTP(badAprW, badApr)
+	if badAprW.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on malformed JSON approve body, got %d", badAprW.Code)
+	}
 }

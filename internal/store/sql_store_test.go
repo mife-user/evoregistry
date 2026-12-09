@@ -34,6 +34,8 @@ type stubDBState struct {
 	runs         map[string]stubRunRow
 	outbox       map[string]stubOutboxRow
 	skills       map[string]v1.SkillSpec
+	vcr          map[string]v1.VCRCassette
+	approvals    map[string]v1.ApprovalRequest
 }
 
 type stubSnapshotRow struct {
@@ -76,6 +78,8 @@ func newStubDB(dialect SQLDialect) *sql.DB {
 		runs:      make(map[string]stubRunRow),
 		outbox:    make(map[string]stubOutboxRow),
 		skills:    make(map[string]v1.SkillSpec),
+		vcr:       make(map[string]v1.VCRCassette),
+		approvals: make(map[string]v1.ApprovalRequest),
 	}
 	_ = dialect
 	return sql.OpenDB(&stubConnector{state: st})
@@ -220,6 +224,19 @@ func (c *stubConn) ExecContext(_ context.Context, query string, args []driver.Na
 		var sk v1.SkillSpec
 		_ = json.Unmarshal([]byte(args[2].Value.(string)), &sk)
 		c.state.skills[sk.Name] = sk
+		return driver.RowsAffected(1), nil
+	case strings.HasPrefix(q, "INSERT INTO vcr_cassettes"):
+		var vc v1.VCRCassette
+		_ = json.Unmarshal([]byte(args[3].Value.(string)), &vc)
+		c.state.vcr[vc.Key] = vc
+		return driver.RowsAffected(1), nil
+	case strings.HasPrefix(q, "DELETE FROM vcr_cassettes"):
+		delete(c.state.vcr, args[0].Value.(string))
+		return driver.RowsAffected(1), nil
+	case strings.HasPrefix(q, "INSERT INTO approvals"):
+		var ap v1.ApprovalRequest
+		_ = json.Unmarshal([]byte(args[6].Value.(string)), &ap)
+		c.state.approvals[ap.ID] = ap
 		return driver.RowsAffected(1), nil
 	case strings.HasPrefix(q, "INSERT INTO alias_routes"):
 		rt := v1.AliasRoute{
@@ -438,6 +455,34 @@ func (c *stubConn) QueryContext(_ context.Context, query string, args []driver.N
 			rows = append(rows, []driver.Value{string(b)})
 		}
 		return &stubRows{cols: []string{"spec_json"}, rows: rows}, nil
+	case strings.HasPrefix(q, "SELECT cassette_json FROM vcr_cassettes WHERE cassette_key"):
+		k := args[0].Value.(string)
+		if vc, ok := c.state.vcr[k]; ok {
+			b, _ := json.Marshal(vc)
+			return &stubRows{cols: []string{"cassette_json"}, rows: [][]driver.Value{{string(b)}}}, nil
+		}
+		return &stubRows{cols: []string{"cassette_json"}}, nil
+	case strings.HasPrefix(q, "SELECT cassette_json FROM vcr_cassettes"):
+		var rows [][]driver.Value
+		for _, vc := range c.state.vcr {
+			b, _ := json.Marshal(vc)
+			rows = append(rows, []driver.Value{string(b)})
+		}
+		return &stubRows{cols: []string{"cassette_json"}, rows: rows}, nil
+	case strings.HasPrefix(q, "SELECT approval_json FROM approvals WHERE id"):
+		id := args[0].Value.(string)
+		if ap, ok := c.state.approvals[id]; ok {
+			b, _ := json.Marshal(ap)
+			return &stubRows{cols: []string{"approval_json"}, rows: [][]driver.Value{{string(b)}}}, nil
+		}
+		return &stubRows{cols: []string{"approval_json"}}, nil
+	case strings.HasPrefix(q, "SELECT approval_json FROM approvals"):
+		var rows [][]driver.Value
+		for _, ap := range c.state.approvals {
+			b, _ := json.Marshal(ap)
+			rows = append(rows, []driver.Value{string(b)})
+		}
+		return &stubRows{cols: []string{"approval_json"}, rows: rows}, nil
 	}
 	return &stubRows{}, nil
 }
@@ -591,6 +636,34 @@ func TestSQLStoreSchemaPlaceholdersAndTransactions(t *testing.T) {
 		t.Fatal("expected 1 skill")
 	}
 
+	// 验证 VCR 与 Approval 表 CRUD 及 ON CONFLICT 更新
+	if err := st.PutVCRCassette(v1.VCRCassette{Key: "POST https://api.example/v1", Method: "POST", URL: "https://api.example/v1", StatusCode: 201}); err != nil {
+		t.Fatalf("PutVCRCassette failed: %v", err)
+	}
+	if vc, ok := st.GetVCRCassette("POST https://api.example/v1"); !ok || vc.StatusCode != 201 {
+		t.Fatalf("GetVCRCassette failed: ok=%v vc=%+v", ok, vc)
+	}
+	if len(st.ListVCRCassettes()) != 1 {
+		t.Fatal("expected 1 vcr cassette")
+	}
+	_ = st.DeleteVCRCassette("POST https://api.example/v1")
+	if _, ok := st.GetVCRCassette("POST https://api.example/v1"); ok {
+		t.Fatal("expected vcr cassette deleted")
+	}
+
+	ap := v1.ApprovalRequest{ID: "apr-1", ToolName: "tool:w", AliasURI: "tool:w@stable", TargetHash: "sha256:w1", Action: "promote_write_tool", Status: "pending"}
+	if err := st.PutApproval(ap); err != nil {
+		t.Fatalf("PutApproval failed: %v", err)
+	}
+	ap.Status = "approved"
+	ap.ReviewedBy = "human:alice"
+	if err := st.PutApproval(ap); err != nil {
+		t.Fatalf("PutApproval ON CONFLICT update failed: %v", err)
+	}
+	if gotAp, ok := st.GetApproval("apr-1"); !ok || gotAp.Status != "approved" || gotAp.ReviewedBy != "human:alice" {
+		t.Fatalf("expected updated approval, got ok=%v ap=%+v", ok, gotAp)
+	}
+
 	// PostgreSQL 方言占位符 $1,$2 转换校验（引号字面量中的 ? 保持不变）
 	pgStore := NewSQLStore(nil, DialectPostgres)
 	if got := pgStore.rebind("SELECT * FROM a WHERE x = ? AND note = 'why?' AND y = ?"); got != "SELECT * FROM a WHERE x = $1 AND note = 'why?' AND y = $2" {
@@ -619,6 +692,8 @@ func TestSQLStoreCrossReplicaOutboxLease(t *testing.T) {
 		runs:      make(map[string]stubRunRow),
 		outbox:    make(map[string]stubOutboxRow),
 		skills:    make(map[string]v1.SkillSpec),
+		vcr:       make(map[string]v1.VCRCassette),
+		approvals: make(map[string]v1.ApprovalRequest),
 	}
 	replicaA := NewSQLStore(sql.OpenDB(&stubConnector{state: sharedState}), DialectPostgres)
 	replicaB := NewSQLStore(sql.OpenDB(&stubConnector{state: sharedState}), DialectPostgres)

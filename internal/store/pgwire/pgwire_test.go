@@ -155,6 +155,43 @@ func TestPGWireSCRAMRejectsForgedServerSig(t *testing.T) {
 	}
 }
 
+func TestPGWireRejectsSkippedSASLFinalAndParamBounds(t *testing.T) {
+	srv := startMockPGServer(t, mockPGOptions{
+		authMode:      "scram",
+		user:          "evo",
+		password:      "secret-password",
+		skipSASLFinal: true,
+	})
+	defer srv.close()
+
+	db, err := OpenDBWithDialer(fmt.Sprintf("postgres://evo:secret-password@%s/evoregistry?sslmode=disable", srv.addr()), srv.dialContext)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	if err := db.PingContext(context.Background()); err == nil || !strings.Contains(err.Error(), "AuthenticationSASLFinal") {
+		t.Fatalf("expected error when server skips SASLFinal, got %v", err)
+	}
+
+	// 正常连接：验证不支持的参数类型失败后不会破坏后续协议流
+	srv2 := startMockPGServer(t, mockPGOptions{authMode: "ok", user: "evo", password: "pw"})
+	defer srv2.close()
+	db2, err := OpenDBWithDialer(fmt.Sprintf("postgres://evo:pw@%s/evoregistry?sslmode=disable", srv2.addr()), srv2.dialContext)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db2.Close()
+
+	if _, err := db2.ExecContext(context.Background(), "INSERT INTO t VALUES ($1)", struct{}{}); err == nil {
+		t.Fatal("expected unsupported param type error")
+	}
+	var one int64
+	if err := db2.QueryRowContext(context.Background(), "SELECT 1").Scan(&one); err != nil || one != 1 {
+		t.Fatalf("expected connection stream intact after param encode error, got one=%d err=%v", one, err)
+	}
+}
+
 func TestPGWireTLSAndContextCancel(t *testing.T) {
 	certPEM, keyPEM := generateSelfSignedCert(t)
 	certPath := filepath.Join(t.TempDir(), "root.pem")
@@ -198,6 +235,7 @@ type mockPGOptions struct {
 	user           string
 	password       string
 	forgeServerSig bool
+	skipSASLFinal  bool
 	tlsConfig      *tls.Config
 	slowDelay      time.Duration
 }
@@ -547,15 +585,17 @@ func (s *mockPGServer) handleAuth(r *bufio.Reader, w *bufio.Writer) bool {
 			return false
 		}
 
-		serverKey := hmacSHA256(salted, []byte("Server Key"))
-		serverSig := hmacSHA256(serverKey, []byte(authMsg))
-		if s.opts.forgeServerSig {
-			serverSig[0] ^= 0xff
+		if !s.opts.skipSASLFinal {
+			serverKey := hmacSHA256(salted, []byte("Server Key"))
+			serverSig := hmacSHA256(serverKey, []byte(authMsg))
+			if s.opts.forgeServerSig {
+				serverSig[0] ^= 0xff
+			}
+			var finBuf bytes.Buffer
+			_ = binary.Write(&finBuf, binary.BigEndian, uint32(12))
+			finBuf.WriteString("v=" + base64.StdEncoding.EncodeToString(serverSig))
+			_ = writePGFrame(w, 'R', finBuf.Bytes())
 		}
-		var finBuf bytes.Buffer
-		_ = binary.Write(&finBuf, binary.BigEndian, uint32(12))
-		finBuf.WriteString("v=" + base64.StdEncoding.EncodeToString(serverSig))
-		_ = writePGFrame(w, 'R', finBuf.Bytes())
 		_ = writePGFrame(w, 'R', []byte{0, 0, 0, 0})
 		_ = w.Flush()
 		return true

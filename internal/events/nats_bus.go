@@ -87,10 +87,11 @@ type NATSBus struct {
 	maxKeep    int
 	inboxes    map[string]chan []byte
 	nextSID    atomic.Int64
-	closed     bool
-	closeCh    chan struct{}
-	closeOnce  sync.Once
-	dispatchCh chan natsIncoming
+	closed      bool
+	closeCtx    context.Context
+	closeCancel context.CancelFunc
+	closeOnce   sync.Once
+	dispatchCh  chan natsIncoming
 
 	connMu sync.Mutex
 	nc     net.Conn
@@ -131,6 +132,9 @@ func NewNATSBus(cfg NATSConfig) (*NATSBus, error) {
 	if strings.ContainsAny(prefix, " \t\r\n") {
 		return nil, errors.New("invalid nats subject_prefix: whitespace not allowed")
 	}
+	if strings.ContainsAny(cfg.QueueGroup, " \t\r\n") {
+		return nil, errors.New("invalid nats queue_group: whitespace not allowed")
+	}
 	if cfg.MaxKeep <= 0 {
 		cfg.MaxKeep = 200
 	}
@@ -144,6 +148,7 @@ func NewNATSBus(cfg NATSConfig) (*NATSBus, error) {
 		cfg.ReconnectWait = defaultNATSReconnectWait
 	}
 
+	closeCtx, closeCancel := context.WithCancel(context.Background())
 	b := &NATSBus{
 		cfg:           cfg,
 		hostPort:      net.JoinHostPort(host, port),
@@ -151,7 +156,8 @@ func NewNATSBus(cfg NATSConfig) (*NATSBus, error) {
 		subjectPrefix: prefix,
 		maxKeep:       cfg.MaxKeep,
 		inboxes:       make(map[string]chan []byte),
-		closeCh:       make(chan struct{}),
+		closeCtx:      closeCtx,
+		closeCancel:   closeCancel,
 		dispatchCh:    make(chan natsIncoming, 512),
 	}
 	if u.User != nil {
@@ -392,8 +398,6 @@ func (b *NATSBus) Publish(ctx context.Context, evt cloudevents.Event) error {
 		return fmt.Errorf("nats payload %d exceeds limit %d", len(payload), maxNATSPayloadBytes)
 	}
 
-	b.appendRecent(evt)
-
 	hdr := "NATS/1.0\r\nNats-Msg-Id: " + sanitizeHeaderValue(evt.ID) + "\r\n\r\n"
 	if b.cfg.UseJetStream {
 		ackBytes, err := b.requestWithHeaders(ctx, subj, hdr, payload)
@@ -407,10 +411,15 @@ func (b *NATSBus) Publish(ctx context.Context, evt cloudevents.Event) error {
 		if ack.Error != nil {
 			return fmt.Errorf("nats jetstream puback error (%d): %s", ack.Error.Code, ack.Error.Description)
 		}
+		b.appendRecent(evt)
 		return nil
 	}
 
-	return b.writeHPUB(subj, "", hdr, payload)
+	if err := b.writeHPUB(subj, "", hdr, payload); err != nil {
+		return err
+	}
+	b.appendRecent(evt)
+	return nil
 }
 
 func sanitizeHeaderValue(s string) string {
@@ -524,7 +533,7 @@ func (b *NATSBus) requestWithHeaders(ctx context.Context, subject, hdr string, p
 		return nil, fmt.Errorf("nats request timeout on %s", subject)
 	case <-ctx.Done():
 		return nil, ctx.Err()
-	case <-b.closeCh:
+	case <-b.closeCtx.Done():
 		return nil, errors.New("nats bus closed")
 	}
 }
@@ -546,19 +555,30 @@ func (b *NATSBus) ioLoop(nc net.Conn, br *bufio.Reader) {
 
 		for {
 			select {
-			case <-b.closeCh:
+			case <-b.closeCtx.Done():
 				return
 			case <-time.After(b.cfg.ReconnectWait):
 			}
-			newNC, newBR, newBW, dialErr := b.dialAndHandshake(context.Background())
+			newNC, newBR, newBW, dialErr := b.dialAndHandshake(b.closeCtx)
 			if dialErr != nil {
 				continue
 			}
+
 			b.mu.RLock()
+			closed := b.closed
 			subsCopy := append([]natsSubscription(nil), b.subs...)
 			b.mu.RUnlock()
+			if closed {
+				_ = newNC.Close()
+				return
+			}
 
 			b.connMu.Lock()
+			if b.closeCtx.Err() != nil {
+				b.connMu.Unlock()
+				_ = newNC.Close()
+				return
+			}
 			for _, sub := range subsCopy {
 				var line string
 				if sub.queueGroup != "" {
@@ -582,7 +602,7 @@ func (b *NATSBus) ioLoop(nc net.Conn, br *bufio.Reader) {
 func (b *NATSBus) readLoop(br *bufio.Reader) error {
 	for {
 		select {
-		case <-b.closeCh:
+		case <-b.closeCtx.Done():
 			return nil
 		default:
 		}
@@ -666,7 +686,9 @@ func (b *NATSBus) handleMSG(br *bufio.Reader, argsLine string, hasHeaders bool) 
 	b.appendRecent(evt)
 	select {
 	case b.dispatchCh <- natsIncoming{event: evt}:
-	case <-b.closeCh:
+	case <-b.closeCtx.Done():
+	default:
+		// 慢消费者保护：避免 dispatchCh 满载阻塞 readLoop 导致 PING/PONG 心跳超时
 	}
 	return nil
 }
@@ -675,7 +697,7 @@ func (b *NATSBus) dispatchLoop() {
 	defer b.wg.Done()
 	for {
 		select {
-		case <-b.closeCh:
+		case <-b.closeCtx.Done():
 			return
 		case item := <-b.dispatchCh:
 			b.mu.RLock()
@@ -687,7 +709,10 @@ func (b *NATSBus) dispatchLoop() {
 			}
 			b.mu.RUnlock()
 			for _, h := range matched {
-				_ = h(context.Background(), item.event)
+				if b.closeCtx.Err() != nil {
+					return
+				}
+				_ = h(b.closeCtx, item.event)
 			}
 		}
 	}
@@ -725,7 +750,7 @@ func (b *NATSBus) Close() error {
 		b.mu.Lock()
 		b.closed = true
 		b.mu.Unlock()
-		close(b.closeCh)
+		b.closeCancel()
 
 		b.connMu.Lock()
 		if b.nc != nil {

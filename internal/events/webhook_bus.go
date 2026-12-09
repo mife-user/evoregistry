@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"slices"
@@ -43,6 +44,7 @@ type WebhookConfig struct {
 	Endpoints            []WebhookEndpoint
 	SigningSecret        string
 	DisableLocalDispatch bool
+	BlockPrivateIPs      bool
 	MaxKeep              int
 	DedupWindow          time.Duration
 	HTTPClient           *http.Client
@@ -81,7 +83,36 @@ func NewWebhookBus(cfg WebhookConfig) (*WebhookBus, error) {
 	}
 	client := cfg.HTTPClient
 	if client == nil {
-		client = &http.Client{Timeout: defaultWebhookExpiry}
+		tr := http.DefaultTransport.(*http.Transport).Clone()
+		if cfg.BlockPrivateIPs {
+			dialer := &net.Dialer{Timeout: defaultWebhookExpiry}
+			tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+				host, port, err := net.SplitHostPort(addr)
+				if err != nil {
+					return nil, err
+				}
+				ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+				if err != nil {
+					return nil, err
+				}
+				for _, ip := range ips {
+					if isBlockedWebhookIP(ip.IP) {
+						return nil, fmt.Errorf("ssrf guard blocked private/link-local ip %s", ip.IP.String())
+					}
+				}
+				if len(ips) == 0 {
+					return nil, fmt.Errorf("no addresses resolved for %q", host)
+				}
+				return dialer.DialContext(ctx, network, net.JoinHostPort(ips[0].IP.String(), port))
+			}
+		}
+		client = &http.Client{
+			Timeout:   defaultWebhookExpiry,
+			Transport: tr,
+			CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
 	}
 
 	validEps := make([]WebhookEndpoint, 0, len(cfg.Endpoints))
@@ -263,14 +294,14 @@ func (b *WebhookBus) deliverWithRetry(ctx context.Context, ep WebhookEndpoint, e
 			return err
 		}
 		req.Header.Set("Content-Type", "application/cloudevents+json")
-		req.Header.Set("Ce-Specversion", evt.SpecVersion)
-		req.Header.Set("Ce-Id", evt.ID)
-		req.Header.Set("Ce-Type", evt.Type)
-		req.Header.Set("Ce-Source", evt.Source)
+		req.Header.Set("Ce-Specversion", sanitizeHeaderValue(evt.SpecVersion))
+		req.Header.Set("Ce-Id", sanitizeHeaderValue(evt.ID))
+		req.Header.Set("Ce-Type", sanitizeHeaderValue(evt.Type))
+		req.Header.Set("Ce-Source", sanitizeHeaderValue(evt.Source))
 		if evt.Subject != "" {
-			req.Header.Set("Ce-Subject", evt.Subject)
+			req.Header.Set("Ce-Subject", sanitizeHeaderValue(evt.Subject))
 		}
-		req.Header.Set("X-EvoRegistry-Origin", b.nodeID)
+		req.Header.Set("X-EvoRegistry-Origin", sanitizeHeaderValue(b.nodeID))
 		if secret != "" {
 			req.Header.Set("X-EvoRegistry-Signature-256", "sha256="+computeHMACSHA256Hex(secret, body))
 		}
@@ -458,6 +489,10 @@ func newNodeID() string {
 		return fmt.Sprintf("node-%d", time.Now().UnixNano())
 	}
 	return "node-" + hex.EncodeToString(raw[:])
+}
+
+func isBlockedWebhookIP(ip net.IP) bool {
+	return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast()
 }
 
 func writeHTTPJSON(w http.ResponseWriter, status int, payload any) {

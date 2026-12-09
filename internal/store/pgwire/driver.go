@@ -165,6 +165,8 @@ func dialAndHandshake(ctx context.Context, cfg Config, dialFn func(ctx context.C
 }
 
 func (c *Conn) armDeadline(ctx context.Context, fallbackTimeout time.Duration) func() {
+	var dlMu sync.Mutex
+	stopped := false
 	var deadline time.Time
 	if dl, ok := ctx.Deadline(); ok {
 		deadline = dl
@@ -175,11 +177,19 @@ func (c *Conn) armDeadline(ctx context.Context, fallbackTimeout time.Duration) f
 		_ = c.nc.SetDeadline(deadline)
 	}
 	cancelStop := context.AfterFunc(ctx, func() {
+		dlMu.Lock()
+		defer dlMu.Unlock()
+		if stopped {
+			return
+		}
 		_ = c.nc.SetDeadline(time.Now())
 	})
 	return func() {
+		dlMu.Lock()
+		stopped = true
 		cancelStop()
 		_ = c.nc.SetDeadline(time.Time{})
+		dlMu.Unlock()
 	}
 }
 
@@ -318,6 +328,7 @@ func (c *Conn) sendStartup() error {
 
 func (c *Conn) authenticate() error {
 	var scram *scramClient
+	var scramVerified bool
 	for {
 		msgType, payload, err := c.readFrame()
 		if err != nil {
@@ -331,6 +342,9 @@ func (c *Conn) authenticate() error {
 			authType := binary.BigEndian.Uint32(payload[0:4])
 			switch authType {
 			case 0: // AuthenticationOk
+				if scram != nil && !scramVerified {
+					return errors.New("postgres: scram server skipped AuthenticationSASLFinal")
+				}
 			case 3: // AuthenticationCleartextPassword
 				if err := c.sendPasswordMessage(c.cfg.Password); err != nil {
 					return err
@@ -382,12 +396,16 @@ func (c *Conn) authenticate() error {
 				if err := scram.verifyServerFinal(string(payload[4:])); err != nil {
 					return err
 				}
+				scramVerified = true
 			default:
 				return fmt.Errorf("postgres: unsupported auth type %d", authType)
 			}
 		case 'S', 'K', 'N':
 			// ParameterStatus / BackendKeyData / NoticeResponse
 		case 'Z': // ReadyForQuery
+			if scram != nil && !scramVerified {
+				return errors.New("postgres: scram server skipped AuthenticationSASLFinal")
+			}
 			return nil
 		case 'E':
 			return parsePGError(payload)
@@ -764,6 +782,21 @@ func (c *Conn) sendSimpleQuery(query string) error {
 }
 
 func (c *Conn) sendExtendedQuery(query string, args []driver.NamedValue) error {
+	if len(args) > 32767 {
+		return fmt.Errorf("postgres: parameter count %d exceeds int16 limit 32767", len(args))
+	}
+	encodedArgs := make([][]byte, len(args))
+	for i, nv := range args {
+		if nv.Value == nil {
+			continue
+		}
+		encoded, err := encodeParamText(nv.Value)
+		if err != nil {
+			return err
+		}
+		encodedArgs[i] = encoded
+	}
+
 	// Parse ('P')
 	var parseBuf bytes.Buffer
 	parseBuf.WriteByte(0) // unnamed statement
@@ -779,15 +812,12 @@ func (c *Conn) sendExtendedQuery(query string, args []driver.NamedValue) error {
 	bindBuf.WriteByte(0)                                             // unnamed statement
 	_ = binary.Write(&bindBuf, binary.BigEndian, int16(0))           // all params text format
 	_ = binary.Write(&bindBuf, binary.BigEndian, int16(len(args)))   // param count
-	for _, nv := range args {
+	for i, nv := range args {
 		if nv.Value == nil {
 			_ = binary.Write(&bindBuf, binary.BigEndian, int32(-1))
 			continue
 		}
-		encoded, err := encodeParamText(nv.Value)
-		if err != nil {
-			return err
-		}
+		encoded := encodedArgs[i]
 		_ = binary.Write(&bindBuf, binary.BigEndian, int32(len(encoded)))
 		bindBuf.Write(encoded)
 	}

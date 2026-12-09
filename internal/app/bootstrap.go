@@ -171,6 +171,23 @@ func NewAllInOneWithDeps(cfg config.Config, customStore store.Store, customBus e
 			return nil, err
 		}
 	}
+	var egressProxy *egress.TransparentProxy
+	cleanupDeps := func() {
+		if egressProxy != nil {
+			_ = egressProxy.Close(context.Background())
+		}
+		if customBus == nil {
+			if closer, ok := bus.(io.Closer); ok {
+				_ = closer.Close()
+			}
+		}
+		if customStore == nil {
+			if closer, ok := st.(io.Closer); ok {
+				_ = closer.Close()
+			}
+		}
+	}
+
 	led := ledger.NewServiceWithConfig(st, bus, cfg.Outbox)
 	rt := alias.NewRouter(st, bus)
 	mockRunner := runtime.NewLocalRunner()
@@ -182,7 +199,6 @@ func NewAllInOneWithDeps(cfg config.Config, customStore store.Store, customBus e
 	cfg.ExecutorMode = execMode
 
 	vcr := egress.NewVCRStore()
-	var egressProxy *egress.TransparentProxy
 	var egressHook runtime.EgressHook
 	if cfg.EnableEgressProxy || execMode == "subprocess" || execMode == "container" {
 		egressAddr := strings.TrimSpace(cfg.EgressProxyAddr)
@@ -191,6 +207,7 @@ func NewAllInOneWithDeps(cfg config.Config, customStore store.Store, customBus e
 		}
 		egressProxy = egress.NewTransparentProxy(vcr)
 		if err := egressProxy.Start(egressAddr); err != nil {
+			cleanupDeps()
 			return nil, fmt.Errorf("start egress proxy on %s: %w", egressAddr, err)
 		}
 		egressHook = &proxyEgressHook{proxy: egressProxy}
@@ -218,17 +235,13 @@ func NewAllInOneWithDeps(cfg config.Config, customStore store.Store, customBus e
 		switch eng {
 		case "", "auto", "docker", "podman":
 		default:
-			if egressProxy != nil {
-				_ = egressProxy.Close(context.Background())
-			}
+			cleanupDeps()
 			return nil, fmt.Errorf("unsupported container_engine %q (expected auto, docker, or podman)", cfg.ContainerEngine)
 		}
 		prodExec = ctrExec
 		sbDriver = sandbox.NewContainerDriver(ctrExec)
 	default:
-		if egressProxy != nil {
-			_ = egressProxy.Close(context.Background())
-		}
+		cleanupDeps()
 		return nil, fmt.Errorf("unsupported executor_mode %q (expected mock, subprocess, or container)", cfg.ExecutorMode)
 	}
 
@@ -248,9 +261,7 @@ func NewAllInOneWithDeps(cfg config.Config, customStore store.Store, customBus e
 		BaseURL:  cfg.LLMBaseURL,
 	})
 	if err != nil {
-		if egressProxy != nil {
-			_ = egressProxy.Close(context.Background())
-		}
+		cleanupDeps()
 		return nil, err
 	}
 	prov, _ := activeProvider.(*darwin.DeterministicRepairProvider)
@@ -499,6 +510,10 @@ func (a *Application) seedDefaultDemoTool() error {
 
 	rec, err := a.Ledger.SeedActiveArtifact(art)
 	if err != nil {
+		if strings.Contains(err.Error(), "already exists") {
+			a.Router.SyncFromStore()
+			return nil
+		}
 		return err
 	}
 	_, err = a.Router.BindDirect("tool:search_financial_report@stable", art.Name, rec.Artifact.ContentHash, art.SideEffectLevel)
@@ -727,7 +742,12 @@ func (a *Application) Handler() http.Handler {
 	})
 
 	if wb, ok := a.Bus.(*events.WebhookBus); ok {
-		mux.Handle("POST /v1/events/ingest", wb)
+		mux.HandleFunc("POST /v1/events/ingest", func(w http.ResponseWriter, r *http.Request) {
+			if strings.TrimSpace(a.Config.EventBusWebhookSecret) == "" && !a.authorizeAdmin(w, r) {
+				return
+			}
+			wb.ServeHTTP(w, r)
+		})
 	}
 
 	mux.HandleFunc("GET /v1/outbox", func(w http.ResponseWriter, r *http.Request) {

@@ -68,6 +68,9 @@ func (s *scramClient) processServerFirst(serverFirst string) (string, error) {
 	if iter < 1 || iter > maxSCRAMIterations {
 		return "", fmt.Errorf("scram: iteration count %d out of range", iter)
 	}
+	if saltB64 == "" {
+		return "", errors.New("scram: empty server salt")
+	}
 	salt, err := base64.StdEncoding.DecodeString(saltB64)
 	if err != nil {
 		return "", errors.New("scram: invalid server salt")

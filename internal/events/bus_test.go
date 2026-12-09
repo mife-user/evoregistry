@@ -321,9 +321,16 @@ func TestNATSBusCoreJetStreamAndReconnect(t *testing.T) {
 	}
 	srv.failPubAck.Store(false)
 
-	// 注入检查：非法 event type 不允许换行符
+	// 注入检查：非法 event type 或 queue_group 不允许换行符/空格
 	if err := bus.Publish(context.Background(), cloudevents.Event{ID: "x", Type: "bad\r\nsub"}); err == nil {
 		t.Fatal("expected error for CRLF in event type")
+	}
+	if _, err := NewNATSBus(NATSConfig{
+		URL:         "nats://secret-tok@127.0.0.1:4222",
+		QueueGroup:  "bad group\r\n",
+		DialContext: srv.ln.DialContext,
+	}); err == nil {
+		t.Fatal("expected error for whitespace in queue_group")
 	}
 
 	// 模拟连接断开并重连自动恢复 SUB 订阅

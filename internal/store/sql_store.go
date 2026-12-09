@@ -91,7 +91,40 @@ func (s *SQLStore) InitSchema(ctx context.Context) error {
 			return fmt.Errorf("init schema statement: %w", err)
 		}
 	}
+	if s.dialect == DialectSQLite {
+		if err := s.ensureSQLiteClaimedUntil(ctx); err != nil {
+			return err
+		}
+	}
 	return nil
+}
+
+func (s *SQLStore) ensureSQLiteClaimedUntil(ctx context.Context) error {
+	rows, err := s.db.QueryContext(ctx, `PRAGMA table_info(outbox_events)`)
+	if err != nil {
+		// 轻量级内存 stub 驱动未实现 PRAGMA 时安全跳过
+		return nil
+	}
+	defer rows.Close()
+	hasCol := false
+	hasAnyCol := false
+	for rows.Next() {
+		hasAnyCol = true
+		var cid int
+		var name, colType string
+		var notNull int
+		var dflt sql.NullString
+		var pk int
+		if rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk) == nil && name == "claimed_until" {
+			hasCol = true
+			break
+		}
+	}
+	if !hasAnyCol || hasCol {
+		return nil
+	}
+	_, err = s.db.ExecContext(ctx, `ALTER TABLE outbox_events ADD COLUMN claimed_until TIMESTAMP`)
+	return err
 }
 
 func (s *SQLStore) rebind(query string) string {
@@ -828,8 +861,12 @@ func (s *SQLStore) MarkOutboxDispatched(eventID string) error {
 	}
 	defer tx.Rollback()
 
+	selQuery := `SELECT status FROM outbox_events WHERE event_id = ?`
+	if s.dialect == DialectPostgres {
+		selQuery += ` FOR UPDATE`
+	}
 	var status string
-	err = tx.QueryRowContext(ctx, s.rebind(`SELECT status FROM outbox_events WHERE event_id = ?`), eventID).Scan(&status)
+	err = tx.QueryRowContext(ctx, s.rebind(selQuery), eventID).Scan(&status)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
@@ -847,7 +884,13 @@ func (s *SQLStore) MarkOutboxDispatched(eventID string) error {
 		OutboxStatusDispatched, now, now, eventID); err != nil {
 		return err
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.leaseMu.Lock()
+	delete(s.leases, eventID)
+	s.leaseMu.Unlock()
+	return nil
 }
 
 func (s *SQLStore) RecordOutboxFailure(eventID, lastErr string, nextAttempt time.Time, maxRetries int) (OutboxRecord, error) {
@@ -858,7 +901,11 @@ func (s *SQLStore) RecordOutboxFailure(eventID, lastErr string, nextAttempt time
 	}
 	defer tx.Rollback()
 
-	row := tx.QueryRowContext(ctx, s.rebind(`SELECT payload_json, status, retry_count, last_error, next_attempt_at, created_at, updated_at, dispatched_at FROM outbox_events WHERE event_id = ?`), eventID)
+	selQuery := `SELECT payload_json, status, retry_count, last_error, next_attempt_at, created_at, updated_at, dispatched_at FROM outbox_events WHERE event_id = ?`
+	if s.dialect == DialectPostgres {
+		selQuery += ` FOR UPDATE`
+	}
+	row := tx.QueryRowContext(ctx, s.rebind(selQuery), eventID)
 	rec, err := scanOutboxRecord(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return OutboxRecord{}, fmt.Errorf("outbox event %s not found", eventID)
@@ -889,6 +936,9 @@ func (s *SQLStore) RecordOutboxFailure(eventID, lastErr string, nextAttempt time
 	if err := tx.Commit(); err != nil {
 		return OutboxRecord{}, err
 	}
+	s.leaseMu.Lock()
+	delete(s.leases, eventID)
+	s.leaseMu.Unlock()
 	return rec, nil
 }
 
@@ -900,7 +950,11 @@ func (s *SQLStore) RequeueDeadLetter(eventID string) (OutboxRecord, error) {
 	}
 	defer tx.Rollback()
 
-	row := tx.QueryRowContext(ctx, s.rebind(`SELECT payload_json, status, retry_count, last_error, next_attempt_at, created_at, updated_at, dispatched_at FROM outbox_events WHERE event_id = ?`), eventID)
+	selQuery := `SELECT payload_json, status, retry_count, last_error, next_attempt_at, created_at, updated_at, dispatched_at FROM outbox_events WHERE event_id = ?`
+	if s.dialect == DialectPostgres {
+		selQuery += ` FOR UPDATE`
+	}
+	row := tx.QueryRowContext(ctx, s.rebind(selQuery), eventID)
 	rec, err := scanOutboxRecord(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return OutboxRecord{}, fmt.Errorf("outbox event %s not found", eventID)
@@ -924,5 +978,8 @@ func (s *SQLStore) RequeueDeadLetter(eventID string) (OutboxRecord, error) {
 	if err := tx.Commit(); err != nil {
 		return OutboxRecord{}, err
 	}
+	s.leaseMu.Lock()
+	delete(s.leases, eventID)
+	s.leaseMu.Unlock()
 	return rec, nil
 }

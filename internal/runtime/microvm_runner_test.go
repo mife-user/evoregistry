@@ -676,6 +676,42 @@ func TestMicroVMWasmtimeBackend(t *testing.T) {
 	if res.Success || res.ErrorType != "EgressSetupError" {
 		t.Fatalf("expected EgressSetupError, got %+v", res)
 	}
+
+	// 6. 超大 Wasm base64 载荷必须拒绝
+	bigArt := art
+	bigArt.Payload.SourceCode = wasmBase64Prefix + strings.Repeat("A", base64.StdEncoding.EncodedLen(maxWasmPayloadBytes)+16)
+	bigExec := NewMicroVMExecutor(MicroVMConfig{Backend: "wasmtime", Runner: pyRunner})
+	if r := bigExec.Execute(context.Background(), bigArt, nil); r.Success || r.ErrorType != "MicroVMConfigError" {
+		t.Fatalf("expected oversized wasm rejected, got %+v", r)
+	}
+
+	// 7. 无出向白名单时禁止恢复自带 TAP 网卡的 Firecracker 快照
+	netSnapExec := NewMicroVMExecutor(MicroVMConfig{
+		Backend:      "firecracker",
+		SnapshotPath: "/var/lib/evoreg/vm.snap",
+		MemFilePath:  "/var/lib/evoreg/vm.mem",
+		TapDevice:    "tap0",
+		APIClient:    &fakeFirecrackerAPIClient{},
+		GuestRPC:     &fakeGuestRPC{},
+	})
+	if r := netSnapExec.Execute(context.Background(), sampleMicroVMArtifact(nil), nil); r.Success || r.ErrorType != "MicroVMConfigError" {
+		t.Fatalf("expected networked snapshot blocked when egress allowlist empty, got %+v", r)
+	}
+
+	// 8. waitForSocket 遇到 procDone 早退广播时必须立即返回且不消费丢弃退出信号
+	doneCh := make(chan struct{})
+	close(doneCh)
+	startWait := time.Now()
+	err := waitForSocket(context.Background(), filepath.Join(t.TempDir(), "missing.sock"), time.Second, doneCh, func() error {
+		return errors.New("boom")
+	})
+	if err == nil || !strings.Contains(err.Error(), "boom") {
+		t.Fatalf("expected immediate exit error from waitForSocket, got %v", err)
+	}
+	waitProcessExit(doneCh)
+	if time.Since(startWait) > 500*time.Millisecond {
+		t.Fatalf("expected broadcast doneCh to prevent waitProcessExit stall, took %s", time.Since(startWait))
+	}
 }
 
 func BenchmarkMicroVMSnapshotRestore(b *testing.B) {

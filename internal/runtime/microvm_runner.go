@@ -51,13 +51,15 @@ const (
 	maxFirecrackerAPIErrorBytes   = 4096
 	wasmMagicHeader               = "\x00asm"
 	wasmBase64Prefix              = "base64:"
+	maxWasmPayloadBytes           = 16 << 20 // 16MB Wasm 模块硬上限
 	defaultGuestMAC               = "AA:FC:00:00:00:01"
 	firecrackerVMSockFileName     = "firecracker.sock"
 	firecrackerVsockUDSFileName   = "vsock.sock"
 )
 
 var (
-	macAddressPattern = regexp.MustCompile(`^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$`)
+	firecrackerSnapshotMu sync.Mutex
+	macAddressPattern     = regexp.MustCompile(`^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$`)
 	tapDevicePattern  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,14}$`)
 	proxyHostnamePat  = regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$`)
 )
@@ -525,16 +527,32 @@ func (e *MicroVMExecutor) executeFirecracker(
 		}
 	}
 
+	// 快照恢复安全检查：无出向白名单时禁止恢复自带 TAP 网卡配置的快照
+	if snapshotMode && !hasAllowlist && strings.TrimSpace(cfg.TapDevice) != "" {
+		return ExecutionResult{
+			Success:      false,
+			ErrorType:    "MicroVMConfigError",
+			ErrorMessage: "refusing to restore networked snapshot for tool with empty egress_allowlist (fail-closed)",
+			DurationMS:   1,
+		}
+	}
+	if snapshotMode {
+		firecrackerSnapshotMu.Lock()
+		defer firecrackerSnapshotMu.Unlock()
+	}
+
 	// 仅在未同时注入测试用 APIClient 和 GuestRPC 时启动真实 Firecracker / Jailer 进程
 	injectedMock := cfg.APIClient != nil && cfg.GuestRPC != nil
 	var procCancel context.CancelFunc
-	var procDone chan error
+	var procDone chan struct{}
+	var procErrMu sync.Mutex
+	var procErr error
 	stderrBuf := newLimitedBuffer(cfg.MaxOutputBytes)
 
 	if !injectedMock {
 		var procCtx context.Context
 		procCtx, procCancel = context.WithCancel(runCtx)
-		procDone = make(chan error, 1)
+		procDone = make(chan struct{})
 
 		procName := fcBin
 		var procArgs []string
@@ -556,10 +574,20 @@ func (e *MicroVMExecutor) executeFirecracker(
 		}
 
 		go func() {
-			procDone <- cfg.Runner.Run(procCtx, procName, procArgs, nil, io.Discard, stderrBuf)
+			err := cfg.Runner.Run(procCtx, procName, procArgs, nil, io.Discard, stderrBuf)
+			procErrMu.Lock()
+			procErr = err
+			procErrMu.Unlock()
+			close(procDone)
 		}()
 
-		if waitErr := waitForSocket(procCtx, apiSock, cfg.APITimeout, procDone); waitErr != nil {
+		getProcErr := func() error {
+			procErrMu.Lock()
+			defer procErrMu.Unlock()
+			return procErr
+		}
+
+		if waitErr := waitForSocket(procCtx, apiSock, cfg.APITimeout, procDone, getProcErr); waitErr != nil {
 			procCancel()
 			waitProcessExit(procDone)
 			summary := finishEgress()
@@ -933,15 +961,40 @@ func (e *MicroVMExecutor) executeWasmtime(
 	if isRawWasm(rawSrc) || strings.HasPrefix(strings.TrimSpace(rawSrc), wasmBase64Prefix) {
 		var wasmBytes []byte
 		if isRawWasm(rawSrc) {
+			if len(rawSrc) > maxWasmPayloadBytes {
+				return ExecutionResult{
+					Success:      false,
+					ErrorType:    "MicroVMConfigError",
+					ErrorMessage: fmt.Sprintf("raw wasm module exceeds maximum allowed size (%d bytes)", maxWasmPayloadBytes),
+					DurationMS:   MeasureExecution(start),
+				}
+			}
 			wasmBytes = []byte(rawSrc)
 		} else {
 			encoded := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(rawSrc), wasmBase64Prefix))
+			maxEncodedLen := base64.StdEncoding.EncodedLen(maxWasmPayloadBytes)
+			if len(encoded) > maxEncodedLen {
+				return ExecutionResult{
+					Success:      false,
+					ErrorType:    "MicroVMConfigError",
+					ErrorMessage: fmt.Sprintf("base64 wasm module exceeds maximum allowed size (%d bytes)", maxWasmPayloadBytes),
+					DurationMS:   MeasureExecution(start),
+				}
+			}
 			wasmBytes, err = base64.StdEncoding.DecodeString(encoded)
 			if err != nil {
 				return ExecutionResult{
 					Success:      false,
 					ErrorType:    "MicroVMConfigError",
 					ErrorMessage: fmt.Sprintf("decode base64 wasm module: %v", err),
+					DurationMS:   MeasureExecution(start),
+				}
+			}
+			if len(wasmBytes) > maxWasmPayloadBytes {
+				return ExecutionResult{
+					Success:      false,
+					ErrorType:    "MicroVMConfigError",
+					ErrorMessage: fmt.Sprintf("decoded wasm module exceeds maximum allowed size (%d bytes)", maxWasmPayloadBytes),
 					DurationMS:   MeasureExecution(start),
 				}
 			}
@@ -955,7 +1008,7 @@ func (e *MicroVMExecutor) executeWasmtime(
 			}
 		}
 		wasmModulePath = filepath.Join(codeDir, "tool.wasm")
-		if err := os.WriteFile(wasmModulePath, wasmBytes, 0o600); err != nil {
+		if err := os.WriteFile(wasmModulePath, wasmBytes, 0o400); err != nil {
 			return ExecutionResult{
 				Success:      false,
 				ErrorType:    "SandboxSetupError",
@@ -1405,10 +1458,19 @@ func (g *vsockGuestRPC) Invoke(ctx context.Context, vsockPath string, port uint3
 	return parsed, nil
 }
 
-func waitForSocket(ctx context.Context, sockPath string, timeout time.Duration, procDone <-chan error) error {
+func waitForSocket(ctx context.Context, sockPath string, timeout time.Duration, procDone <-chan struct{}, getProcErr func() error) error {
 	deadline := time.Now().Add(timeout)
 	ticker := time.NewTicker(microVMSocketPollInterval)
 	defer ticker.Stop()
+
+	exitedErr := func() error {
+		if getProcErr != nil {
+			if err := getProcErr(); err != nil {
+				return fmt.Errorf("firecracker exited before socket ready: %w", err)
+			}
+		}
+		return errors.New("firecracker exited unexpectedly before socket ready")
+	}
 
 	for {
 		if info, err := os.Lstat(sockPath); err == nil {
@@ -1418,22 +1480,16 @@ func waitForSocket(ctx context.Context, sockPath string, timeout time.Duration, 
 			return fmt.Errorf("api socket path %s exists but is not a unix socket (mode %s)", sockPath, info.Mode())
 		}
 		select {
-		case err := <-procDone:
-			if err != nil {
-				return fmt.Errorf("firecracker exited before socket ready: %w", err)
-			}
-			return errors.New("firecracker exited unexpectedly before socket ready")
+		case <-procDone:
+			return exitedErr()
 		default:
 		}
 		if time.Now().After(deadline) {
 			return fmt.Errorf("timed out after %s waiting for %s", timeout, sockPath)
 		}
 		select {
-		case err := <-procDone:
-			if err != nil {
-				return fmt.Errorf("firecracker exited before socket ready: %w", err)
-			}
-			return errors.New("firecracker exited unexpectedly before socket ready")
+		case <-procDone:
+			return exitedErr()
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-ticker.C:
@@ -1441,7 +1497,7 @@ func waitForSocket(ctx context.Context, sockPath string, timeout time.Duration, 
 	}
 }
 
-func waitProcessExit(procDone <-chan error) {
+func waitProcessExit(procDone <-chan struct{}) {
 	if procDone == nil {
 		return
 	}

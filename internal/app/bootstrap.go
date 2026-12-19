@@ -336,10 +336,11 @@ func NewAllInOneWithDeps(cfg config.Config, customStore store.Store, customBus e
 		Egress: egressHook,
 	})
 	ctrExec := runtime.NewContainerExecutor(runtime.ContainerConfig{
-		Engine:      cfg.ContainerEngine,
-		NetworkName: cfg.ContainerNetwork,
-		ProxyHost:   cfg.ContainerProxyHost,
-		Egress:      egressHook,
+		Engine:                 cfg.ContainerEngine,
+		NetworkName:            cfg.ContainerNetwork,
+		RequireIsolatedNetwork: !strings.EqualFold(strings.TrimSpace(cfg.Mode), "dev"),
+		ProxyHost:              cfg.ContainerProxyHost,
+		Egress:                 egressHook,
 	})
 	microVMExec := runtime.NewMicroVMExecutor(runtime.MicroVMConfig{
 		Backend:          cfg.MicroVMBackend,

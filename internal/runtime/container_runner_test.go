@@ -202,8 +202,18 @@ func TestContainerExecutorAllowlistProxyHostRewriteDockerAndPodman(t *testing.T)
 		},
 	}
 
-	// 1. Docker 模式：自定义隔离网桥 + host.docker.internal + --add-host
-	dockerRunner := &fakeContainerRunner{onRun: runSuccess}
+	// 1. Docker 模式：自定义隔离网桥 + host.docker.internal + --add-host + --env-file（令牌不得暴露在 argv）
+	var dEnvFile string
+	dockerRunner := &fakeContainerRunner{onRun: func(ctx context.Context, name string, args []string, stdin []byte, stdout, stderr io.Writer) error {
+		for i := 0; i < len(args)-1; i++ {
+			if args[i] == "--env-file" {
+				if b, err := os.ReadFile(args[i+1]); err == nil {
+					dEnvFile = string(b)
+				}
+			}
+		}
+		return runSuccess(ctx, name, args, stdin, stdout, stderr)
+	}}
 	dockerExec := NewContainerExecutor(ContainerConfig{
 		Engine:      "docker",
 		NetworkName: "evoreg-isolated",
@@ -217,17 +227,37 @@ func TestContainerExecutorAllowlistProxyHostRewriteDockerAndPodman(t *testing.T)
 	for _, want := range []string{
 		"--network=evoreg-isolated",
 		"--add-host=host.docker.internal:host-gateway",
-		"HTTP_PROXY=http://evoreg:secret99@host.docker.internal:41234",
-		"HTTPS_PROXY=http://evoreg:secret99@host.docker.internal:41234",
+		"--env-file",
 		"node /workspace/code/_evoreg_harness.js /workspace/code/worker.mjs run /workspace/out/_evoreg_result.json",
 	} {
 		if !strings.Contains(dArgs, want) {
 			t.Fatalf("expected %q in docker args: %s", want, dArgs)
 		}
 	}
+	if strings.Contains(dArgs, "secret99") {
+		t.Fatalf("proxy token must not appear in argv: %s", dArgs)
+	}
+	for _, want := range []string{
+		"HTTP_PROXY=http://evoreg:secret99@host.docker.internal:41234",
+		"HTTPS_PROXY=http://evoreg:secret99@host.docker.internal:41234",
+	} {
+		if !strings.Contains(dEnvFile, want) {
+			t.Fatalf("expected %q in proxy env-file: %s", want, dEnvFile)
+		}
+	}
 
 	// 2. Podman 模式：默认 host.containers.internal 且不附带 Docker 专属 host-gateway
-	podmanRunner := &fakeContainerRunner{onRun: runSuccess}
+	var pEnvFile string
+	podmanRunner := &fakeContainerRunner{onRun: func(ctx context.Context, name string, args []string, stdin []byte, stdout, stderr io.Writer) error {
+		for i := 0; i < len(args)-1; i++ {
+			if args[i] == "--env-file" {
+				if b, err := os.ReadFile(args[i+1]); err == nil {
+					pEnvFile = string(b)
+				}
+			}
+		}
+		return runSuccess(ctx, name, args, stdin, stdout, stderr)
+	}}
 	podmanExec := NewContainerExecutor(ContainerConfig{
 		Engine:      "podman",
 		NetworkName: "podman-egress",
@@ -238,8 +268,11 @@ func TestContainerExecutorAllowlistProxyHostRewriteDockerAndPodman(t *testing.T)
 		t.Fatalf("podman node execution failed: %+v", res)
 	}
 	pArgs := strings.Join(podmanRunner.calls()[0].Args, " ")
-	if !strings.Contains(pArgs, "HTTP_PROXY=http://evoreg:tok77@host.containers.internal:41235") {
-		t.Fatalf("expected host.containers.internal rewrite in podman args: %s", pArgs)
+	if strings.Contains(pArgs, "tok77") {
+		t.Fatalf("proxy token must not appear in podman argv: %s", pArgs)
+	}
+	if !strings.Contains(pEnvFile, "HTTP_PROXY=http://evoreg:tok77@host.containers.internal:41235") {
+		t.Fatalf("expected host.containers.internal rewrite in podman env-file: %s", pEnvFile)
 	}
 	if strings.Contains(pArgs, "host-gateway") {
 		t.Fatalf("did not expect docker --add-host flag in podman args: %s", pArgs)
@@ -424,10 +457,40 @@ func TestContainerExecutorEdgeCasesFailClosedAndResultGuards(t *testing.T) {
 		"--entrypoint=",
 		"--memory=32m",
 		"--memory-swap=32m",
-		"HTTP_PROXY=http://evoreg:tok@[fd00::1]:12345",
+		"--env-file",
 	} {
 		if !strings.Contains(argsStr, want) {
 			t.Fatalf("expected %q in args: %s", want, argsStr)
+		}
+	}
+	if strings.Contains(argsStr, "evoreg:tok@") {
+		t.Fatalf("proxy credentials must not leak via argv: %s", argsStr)
+	}
+
+	// 前缀边界绕过必须拒绝
+	evilPrefixArt := privArt
+	evilPrefixArt.RuntimeFingerprint.BaseImage = "registry.internal.evil.com/team/python:3.11"
+	evilPrefixExec := NewContainerExecutor(ContainerConfig{
+		Engine:               "podman",
+		AllowedImagePrefixes: []string{"registry.internal"},
+		Runner:               okRunner,
+		Egress:               &fakeContainerEgressHook{proxyURL: "http://evoreg:tok@127.0.0.1:12345"},
+	})
+	if r := evilPrefixExec.Execute(context.Background(), evilPrefixArt, nil); r.Success || r.ErrorType != "InvalidImageReference" {
+		t.Fatalf("expected prefix boundary bypass blocked, got %+v", r)
+	}
+
+	// 危险网络模式与 root 用户必须拒绝
+	for _, badNet := range []string{"host", "HOST", "container:target"} {
+		badExec := NewContainerExecutor(ContainerConfig{Engine: "docker", NetworkName: badNet, Runner: okRunner})
+		if r := badExec.Execute(context.Background(), artWithNet, nil); r.Success || r.ErrorType != "ContainerConfigError" {
+			t.Fatalf("expected network %q blocked, got %+v", badNet, r)
+		}
+	}
+	for _, badUser := range []string{"0", "0:0", "root", "root:root", "0:1000"} {
+		badExec := NewContainerExecutor(ContainerConfig{Engine: "docker", User: badUser, Runner: okRunner})
+		if r := badExec.Execute(context.Background(), artWithNet, nil); r.Success || r.ErrorType != "ContainerConfigError" {
+			t.Fatalf("expected user %q blocked, got %+v", badUser, r)
 		}
 	}
 

@@ -1023,6 +1023,7 @@ func (s *GatewayService) Close(_ context.Context) error {
 type SandboxServiceConfig struct {
 	ComponentServiceConfig
 	DriverName string // mock | subprocess | container | microvm | firecracker | wasmtime
+	Container  runtime.ContainerConfig
 	MicroVM    runtime.MicroVMConfig
 	CustomExec runtime.ToolExecutor
 }
@@ -1071,7 +1072,9 @@ func NewSandboxService(cfg SandboxServiceConfig) (*SandboxService, error) {
 		case "subprocess", "local_subprocess":
 			sbDriver = sandbox.NewLocalDriverWithName(runtime.NewSubprocessExecutor(runtime.SubprocessConfig{Egress: egressHook}).WithReplayVCR(true), "tier0-local-subprocess")
 		case "container":
-			sbDriver = sandbox.NewContainerDriver(runtime.NewContainerExecutor(runtime.ContainerConfig{Egress: egressHook}))
+			ctrCfg := cfg.Container
+			ctrCfg.Egress = egressHook
+			sbDriver = sandbox.NewContainerDriver(runtime.NewContainerExecutor(ctrCfg))
 		case "microvm", "firecracker", "wasmtime":
 			vmCfg := cfg.MicroVM
 			if drvLower == "firecracker" || drvLower == "wasmtime" {

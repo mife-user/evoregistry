@@ -250,11 +250,29 @@ func (e *ContainerExecutor) Execute(ctx context.Context, artifact v1.ToolArtifac
 		}
 	}
 
+	netLower := strings.ToLower(strings.TrimSpace(cfg.NetworkName))
+	if netLower == "host" || strings.HasPrefix(netLower, "container:") {
+		return ExecutionResult{
+			Success:      false,
+			ErrorType:    "ContainerConfigError",
+			ErrorMessage: fmt.Sprintf("forbidden container network mode %q (host/container namespace sharing denied)", cfg.NetworkName),
+			DurationMS:   1,
+		}
+	}
 	if cfg.NetworkName != "" && !containerSafeToken.MatchString(cfg.NetworkName) {
 		return ExecutionResult{
 			Success:      false,
 			ErrorType:    "ContainerConfigError",
 			ErrorMessage: fmt.Sprintf("invalid container network name %q", cfg.NetworkName),
+			DurationMS:   1,
+		}
+	}
+	userLower := strings.ToLower(strings.TrimSpace(cfg.User))
+	if userLower == "0" || userLower == "root" || strings.HasPrefix(userLower, "0:") || strings.HasPrefix(userLower, "root:") {
+		return ExecutionResult{
+			Success:      false,
+			ErrorType:    "ContainerConfigError",
+			ErrorMessage: fmt.Sprintf("forbidden privileged container user %q (root/uid 0 denied)", cfg.User),
 			DurationMS:   1,
 		}
 	}
@@ -556,9 +574,20 @@ func (e *ContainerExecutor) resolveImage(cfg ContainerConfig, lang, raw string) 
 	if len(cfg.AllowedImagePrefixes) > 0 {
 		matched := false
 		for _, prefix := range cfg.AllowedImagePrefixes {
-			if p := strings.TrimSpace(prefix); p != "" && strings.HasPrefix(img, p) {
-				matched = true
-				break
+			p := strings.TrimSpace(prefix)
+			if p == "" {
+				continue
+			}
+			if strings.HasPrefix(img, p) {
+				if strings.HasSuffix(p, "/") || len(img) == len(p) {
+					matched = true
+					break
+				}
+				next := img[len(p)]
+				if next == '/' || next == ':' || next == '@' {
+					matched = true
+					break
+				}
 			}
 		}
 		if !matched {
@@ -635,18 +664,24 @@ func (e *ContainerExecutor) buildDockerArgs(
 		if err != nil {
 			return nil, err
 		}
-		envVars = append(envVars,
-			"HTTP_PROXY="+rewritten,
-			"HTTPS_PROXY="+rewritten,
-			"http_proxy="+rewritten,
-			"https_proxy="+rewritten,
-		)
+		proxyLines := []string{
+			"HTTP_PROXY=" + rewritten,
+			"HTTPS_PROXY=" + rewritten,
+			"http_proxy=" + rewritten,
+			"https_proxy=" + rewritten,
+		}
 		if noProxy := sanitizeNoProxy(egressSess.NoProxy); noProxy != "" {
-			envVars = append(envVars,
+			proxyLines = append(proxyLines,
 				"NO_PROXY="+noProxy,
 				"no_proxy="+noProxy,
 			)
 		}
+		// 通过 0600 临时 env-file 传入代理令牌，防止在宿主机 /proc/<pid>/cmdline 中明文暴露
+		envFilePath := filepath.Join(filepath.Dir(codeDir), "proxy.env")
+		if err := os.WriteFile(envFilePath, []byte(strings.Join(proxyLines, "\n")+"\n"), 0o600); err != nil {
+			return nil, fmt.Errorf("write container proxy env-file: %w", err)
+		}
+		args = append(args, "--env-file", envFilePath)
 	}
 	for _, kv := range envVars {
 		args = append(args, "-e", kv)

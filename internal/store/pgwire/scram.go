@@ -12,9 +12,11 @@ import (
 )
 
 const (
-	maxSCRAMIterations    = 200000
-	minSCRAMSaltBytes     = 8
-	minSCRAMServerNonce   = 8
+	maxSCRAMIterations  = 200000
+	minSCRAMSaltBytes   = 8
+	minSCRAMServerNonce = 8
+	maxSCRAMNonceLen    = 512
+	maxSCRAMSaltB64Len  = 512
 )
 
 type scramState int
@@ -24,6 +26,7 @@ const (
 	scramStateExpectServerFirst
 	scramStateExpectServerFinal
 	scramStateDone
+	scramStateFailed
 )
 
 // scramClient 实现 RFC 5802 / RFC 7677 SCRAM-SHA-256 客户端状态机。
@@ -115,7 +118,7 @@ func (s *scramClient) processServerFirst(serverFirst string) (string, error) {
 		}
 	}
 
-	if !seenR || !isValidSCRAMNonce(serverNonce) || !strings.HasPrefix(serverNonce, s.clientNonce) || len(serverNonce)-len(s.clientNonce) < minSCRAMServerNonce {
+	if !seenR || len(serverNonce) > maxSCRAMNonceLen || !isValidSCRAMNonce(serverNonce) || !strings.HasPrefix(serverNonce, s.clientNonce) || len(serverNonce)-len(s.clientNonce) < minSCRAMServerNonce {
 		return "", errors.New("scram: invalid server nonce")
 	}
 	if !seenI {
@@ -125,16 +128,18 @@ func (s *scramClient) processServerFirst(serverFirst string) (string, error) {
 	if err != nil || strconv.Itoa(iter) != iterStr || iter < 1 || iter > maxSCRAMIterations {
 		return "", fmt.Errorf("scram: iteration count %q out of range (1..%d)", iterStr, maxSCRAMIterations)
 	}
-	if !seenS || saltB64 == "" {
-		return "", errors.New("scram: empty server salt")
+	if !seenS || saltB64 == "" || len(saltB64) > maxSCRAMSaltB64Len || strings.ContainsAny(saltB64, "\r\n") {
+		return "", errors.New("scram: empty or invalid server salt")
 	}
-	salt, err := base64.StdEncoding.DecodeString(saltB64)
+	salt, err := base64.StdEncoding.Strict().DecodeString(saltB64)
 	if err != nil || len(salt) < minSCRAMSaltBytes {
 		return "", errors.New("scram: invalid or too-short server salt")
 	}
 
 	s.saltedPassword = pbkdf2SHA256([]byte(s.password), salt, iter, sha256.Size)
+	s.password = ""
 	clientKey := hmacSHA256(s.saltedPassword, []byte("Client Key"))
+	defer clear(clientKey)
 	storedKey := sha256.Sum256(clientKey)
 
 	channelBinding := base64.StdEncoding.EncodeToString([]byte("n,,"))
@@ -155,6 +160,19 @@ func (s *scramClient) verifyServerFinal(serverFinal string) error {
 	if s.state != scramStateExpectServerFinal {
 		return fmt.Errorf("scram: unexpected server-final message in state %d", s.state)
 	}
+	// 无论成功或失败均立即进入终态并擦除敏感派生密钥
+	succeeded := false
+	defer func() {
+		clear(s.saltedPassword)
+		s.saltedPassword = nil
+		s.password = ""
+		if succeeded {
+			s.state = scramStateDone
+		} else {
+			s.state = scramStateFailed
+		}
+	}()
+
 	if len(s.saltedPassword) != sha256.Size || s.authMessage == "" {
 		return errors.New("scram: missing handshake state for server-final verification")
 	}
@@ -172,7 +190,7 @@ func (s *scramClient) verifyServerFinal(serverFinal string) error {
 		case 'm':
 			return errors.New("scram: unsupported mandatory extension (m=) in server-final message")
 		case 'e':
-			return fmt.Errorf("scram: server rejected authentication: %s", part[2:])
+			return fmt.Errorf("scram: server rejected authentication: %s", sanitizeSCRAMErr(part[2:]))
 		case 'v':
 			if seenV {
 				return errors.New("scram: duplicate server signature (v=) attribute")
@@ -185,23 +203,30 @@ func (s *scramClient) verifyServerFinal(serverFinal string) error {
 			}
 		}
 	}
-	if !seenV || serverSigB64 == "" {
-		return errors.New("scram: missing server signature")
+	if !seenV || serverSigB64 == "" || strings.ContainsAny(serverSigB64, "\r\n") {
+		return errors.New("scram: missing or invalid server signature")
 	}
-	gotSig, err := base64.StdEncoding.DecodeString(serverSigB64)
+	gotSig, err := base64.StdEncoding.Strict().DecodeString(serverSigB64)
 	if err != nil {
 		return errors.New("scram: invalid server signature encoding")
 	}
 	serverKey := hmacSHA256(s.saltedPassword, []byte("Server Key"))
+	defer clear(serverKey)
 	expectedSig := hmacSHA256(serverKey, []byte(s.authMessage))
 	if !hmac.Equal(gotSig, expectedSig) {
 		return errors.New("scram: server signature mismatch")
 	}
-	clear(s.saltedPassword)
-	s.saltedPassword = nil
-	s.password = ""
-	s.state = scramStateDone
+	succeeded = true
 	return nil
+}
+
+func sanitizeSCRAMErr(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return ' '
+		}
+		return r
+	}, s)
 }
 
 func hmacSHA256(key, data []byte) []byte {

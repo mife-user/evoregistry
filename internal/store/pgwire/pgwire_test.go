@@ -750,6 +750,35 @@ func TestH201SCRAMStateMachineAndRFC5802Hardening(t *testing.T) {
 	if _, err := sc.processServerFirst(fmt.Sprintf("r=%s12345678,s=%s,i=10", sc.clientNonce, goodSalt)); err == nil {
 		t.Fatal("expected repeated processServerFirst rejected")
 	}
+	// verifyServerFinal 错误路径必须立即清空 saltedPassword 并进入终态
+	if err := sc.verifyServerFinal("v=AAAA"); err == nil {
+		t.Fatal("expected forged server-final rejected")
+	}
+	if sc.saltedPassword != nil || sc.password != "" || sc.state != scramStateFailed {
+		t.Fatalf("expected secrets wiped and failed state after verifyServerFinal error, got state=%d", sc.state)
+	}
+
+	// RFC 7677 §3 已知答案向量校验（验证 pbkdf2SHA256 HMAC 复用无误）
+	rfcSalt, _ := base64.StdEncoding.DecodeString("W22ZaJ0SNY7soEsUEjb6gQ==")
+	rfcSalted := pbkdf2SHA256([]byte("pencil"), rfcSalt, 4096, sha256.Size)
+	rfcClientKey := hmacSHA256(rfcSalted, []byte("Client Key"))
+	rfcStoredKey := sha256.Sum256(rfcClientKey)
+	rfcAuthMsg := "n=user,r=rOprNGfwEbeRWgbNEkqO,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096,c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0"
+	rfcClientSig := hmacSHA256(rfcStoredKey[:], []byte(rfcAuthMsg))
+	rfcProof := make([]byte, len(rfcClientKey))
+	for i := range rfcClientKey {
+		rfcProof[i] = rfcClientKey[i] ^ rfcClientSig[i]
+	}
+	const wantProof = "dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ="
+	if got := base64.StdEncoding.EncodeToString(rfcProof); got != wantProof {
+		t.Fatalf("RFC 7677 client proof mismatch: got %s want %s", got, wantProof)
+	}
+	rfcServerKey := hmacSHA256(rfcSalted, []byte("Server Key"))
+	rfcServerSig := hmacSHA256(rfcServerKey, []byte(rfcAuthMsg))
+	const wantServerSig = "6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4="
+	if got := base64.StdEncoding.EncodeToString(rfcServerSig); got != wantServerSig {
+		t.Fatalf("RFC 7677 server signature mismatch: got %s want %s", got, wantServerSig)
+	}
 
 	// 2. authenticate() 状态机攻击模拟
 	runAttack := func(name string, attack func(r *bufio.Reader, w *bufio.Writer)) {
@@ -777,6 +806,7 @@ func TestH201SCRAMStateMachineAndRFC5802Hardening(t *testing.T) {
 			_, err = dialAndHandshake(context.Background(), cfg, func(_ context.Context, _, _ string) (net.Conn, error) {
 				return c1, nil
 			})
+			_ = c1.Close()
 			<-done
 			if err == nil {
 				t.Fatalf("expected attack %q to be rejected", name)
@@ -815,6 +845,48 @@ func TestH201SCRAMStateMachineAndRFC5802Hardening(t *testing.T) {
 		_ = writePGFrame(w, 'Z', []byte{'I'})
 		_ = w.Flush()
 	})
+	runAttack("sasl_final_without_auth_ok", func(r *bufio.Reader, w *bufio.Writer) {
+		var buf bytes.Buffer
+		_ = binary.Write(&buf, binary.BigEndian, uint32(10))
+		_ = writeCString(&buf, "SCRAM-SHA-256")
+		buf.WriteByte(0)
+		_ = writePGFrame(w, 'R', buf.Bytes())
+		_ = w.Flush()
+		_, initPayload, err := readServerFrame(r)
+		if err != nil {
+			return
+		}
+		idx := bytes.IndexByte(initPayload, 0)
+		clientFirstBare := strings.TrimPrefix(string(initPayload[idx+5:]), "n,,")
+		var clientNonce string
+		for _, part := range strings.Split(clientFirstBare, ",") {
+			if strings.HasPrefix(part, "r=") {
+				clientNonce = part[2:]
+			}
+		}
+		salt := []byte("0123456789abcdef")
+		serverFirst := fmt.Sprintf("r=%ssrvnonce123,s=%s,i=10", clientNonce, base64.StdEncoding.EncodeToString(salt))
+		var cont bytes.Buffer
+		_ = binary.Write(&cont, binary.BigEndian, uint32(11))
+		cont.WriteString(serverFirst)
+		_ = writePGFrame(w, 'R', cont.Bytes())
+		_ = w.Flush()
+		_, finReq, err := readServerFrame(r)
+		if err != nil {
+			return
+		}
+		pIdx := strings.Index(string(finReq), ",p=")
+		authMsg := clientFirstBare + "," + serverFirst + "," + string(finReq[:pIdx])
+		salted := pbkdf2SHA256([]byte("pw"), salt, 10, sha256.Size)
+		serverSig := hmacSHA256(hmacSHA256(salted, []byte("Server Key")), []byte(authMsg))
+		var fin bytes.Buffer
+		_ = binary.Write(&fin, binary.BigEndian, uint32(12))
+		fin.WriteString("v=" + base64.StdEncoding.EncodeToString(serverSig))
+		_ = writePGFrame(w, 'R', fin.Bytes())
+		// 违规跳过 AuthenticationOk(0) 直接发送 ReadyForQuery('Z')
+		_ = writePGFrame(w, 'Z', []byte{'I'})
+		_ = w.Flush()
+	})
 }
 
 func TestH202DSNTLSTxRollbackCancelAndFrameBounds(t *testing.T) {
@@ -829,15 +901,21 @@ func TestH202DSNTLSTxRollbackCancelAndFrameBounds(t *testing.T) {
 		"postgres://evo:pw@db.internal/evo?connect_timeout=99999999999999",
 		"postgres://evo:pw@db.internal/evo?search_path=public%20-c%20log_statement=all",
 		"postgres://evo:pw@db.internal/evo?application_name=bad%00app",
+		"postgres://evo:pw@db.internal/evo?ssl_mode=disable",
+		"host=127.0.0.1 bogus sslmode=disable",
 		"user='evo'dbname=test sslmode=disable",
 	} {
 		if _, err := ParseDSN(badDSN); err == nil {
 			t.Fatalf("expected ParseDSN to reject %q", badDSN)
 		}
 	}
-	okSP, err := ParseDSN("postgres://evo:pw@db.internal/evo?search_path=$user,app_schema")
+	okSP, err := ParseDSN("postgres://evo:pw@db.internal/evo?search_path=$user,%20app_schema")
 	if err != nil || okSP.SearchPath != "$user,app_schema" {
-		t.Fatalf("expected valid search_path accepted, got %+v err=%v", okSP, err)
+		t.Fatalf("expected normalized search_path $user,app_schema, got %+v err=%v", okSP, err)
+	}
+	haCfg, err := ParseDSN("host=db.internal hostaddr=10.0.0.9 user=evo")
+	if err != nil || haCfg.Host != "db.internal" || haCfg.Address() != "10.0.0.9:5432" {
+		t.Fatalf("expected Host and HostAddr preserved separately, got %+v addr=%s err=%v", haCfg, haCfg.Address(), err)
 	}
 
 	// 2. verify-ca 复用预加载 CA 校验链（即使主机名不匹配也通过，但拒绝未知 CA）
@@ -879,16 +957,22 @@ func TestH202DSNTLSTxRollbackCancelAndFrameBounds(t *testing.T) {
 	}
 
 	// 3. 'Z' 追踪脏事务状态并在 ResetSession 自动发送 ROLLBACK；'K' 保存 BackendKeyData 并支持 CancelRequest
-	var sawRollback, sawCancel atomic.Bool
+	var sawRollback atomic.Bool
+	cancelCh := make(chan struct{}, 1)
+	releaseHang := make(chan struct{})
+	var wg sync.WaitGroup
 	ln := newPipeListener("127.0.0.1:5432")
-	defer ln.Close()
+	wg.Add(1)
 	go func() {
+		defer wg.Done()
 		for {
 			nc, err := ln.Accept()
 			if err != nil {
 				return
 			}
+			wg.Add(1)
 			go func(c net.Conn) {
+				defer wg.Done()
 				defer c.Close()
 				var lenBuf [4]byte
 				if _, err := io.ReadFull(c, lenBuf[:]); err != nil {
@@ -903,7 +987,10 @@ func TestH202DSNTLSTxRollbackCancelAndFrameBounds(t *testing.T) {
 					pid := binary.BigEndian.Uint32(startup[4:8])
 					sec := binary.BigEndian.Uint32(startup[8:12])
 					if pid == 1234 && sec == 5678 {
-						sawCancel.Store(true)
+						select {
+						case cancelCh <- struct{}{}:
+						default:
+						}
 					}
 					return
 				}
@@ -934,7 +1021,7 @@ func TestH202DSNTLSTxRollbackCancelAndFrameBounds(t *testing.T) {
 						_ = writePGFrame(w, 'C', []byte("ROLLBACK\x00"))
 						_ = writePGFrame(w, 'Z', []byte{'I'})
 					case strings.HasPrefix(q, "HANG"):
-						time.Sleep(300 * time.Millisecond)
+						<-releaseHang
 						_ = writePGFrame(w, 'C', []byte("SELECT 1\x00"))
 						_ = writePGFrame(w, 'Z', []byte{'I'})
 					default:
@@ -946,12 +1033,18 @@ func TestH202DSNTLSTxRollbackCancelAndFrameBounds(t *testing.T) {
 			}(nc)
 		}
 	}()
+	defer func() {
+		close(releaseHang)
+		_ = ln.Close()
+		wg.Wait()
+	}()
 
 	cfg, _ := ParseDSN("postgres://evo:pw@127.0.0.1:5432/evo?sslmode=disable")
 	conn, err := dialAndHandshake(context.Background(), cfg, ln.DialContext)
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer conn.Close()
 	if _, err := conn.ExecContext(context.Background(), "BEGIN", nil); err != nil {
 		t.Fatal(err)
 	}
@@ -967,12 +1060,9 @@ func TestH202DSNTLSTxRollbackCancelAndFrameBounds(t *testing.T) {
 	if _, err := conn.ExecContext(hangCtx, "HANG", nil); err == nil {
 		t.Fatal("expected timeout error on HANG")
 	}
-	deadline := time.Now().Add(time.Second)
-	for time.Now().Before(deadline) && !sawCancel.Load() {
-		time.Sleep(10 * time.Millisecond)
-	}
-	_ = conn.Close()
-	if !sawCancel.Load() {
+	select {
+	case <-cancelCh:
+	case <-time.After(2 * time.Second):
 		t.Fatal("expected CancelRequest with BackendKeyData on query cancellation")
 	}
 
@@ -987,5 +1077,11 @@ func TestH202DSNTLSTxRollbackCancelAndFrameBounds(t *testing.T) {
 	binary.BigEndian.PutUint32(overflowRow[2:6], 0x7fffffff)
 	if _, err := parseDataRow(overflowRow[:], []columnMeta{{name: "x", oid: 25}}); err == nil {
 		t.Fatal("expected parseDataRow to reject overflowing fieldLen")
+	}
+	var negTwoRow [6]byte
+	binary.BigEndian.PutUint16(negTwoRow[0:2], 1)
+	binary.BigEndian.PutUint32(negTwoRow[2:6], 0xfffffffe)
+	if _, err := parseDataRow(negTwoRow[:], []columnMeta{{name: "x", oid: 25}}); err == nil {
+		t.Fatal("expected parseDataRow to reject negative fieldLen -2")
 	}
 }

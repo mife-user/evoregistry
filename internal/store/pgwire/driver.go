@@ -19,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -30,6 +31,8 @@ const (
 	pgSSLRequest    uint32 = 80877103
 	pgCancelRequest uint32 = 80877102
 	maxFrameBytes   int    = 64 << 20 // 64 MiB 单帧上限防 OOM
+	maxAuthFrameBytes int  = 64 << 10 // 握手期单帧上限 64 KiB 防未认证预分配 OOM
+	maxAuthAuxFrames  int  = 256
 	maxColumns      int    = 1664     // PostgreSQL 最大列数硬限
 	maxResultRows   int    = 100000
 	maxResultBytes  int64  = 64 << 20
@@ -117,6 +120,7 @@ type Conn struct {
 	w             *bufio.Writer
 	backendPID    uint32
 	backendSecret uint32
+	cancelActive  atomic.Bool
 	txStatus      byte
 	closed        bool
 	bad           bool
@@ -175,6 +179,8 @@ func dialAndHandshake(ctx context.Context, cfg Config, dialFn func(ctx context.C
 }
 
 func (c *Conn) armDeadline(ctx context.Context, fallbackTimeout time.Duration) func() {
+	// 提前快照底层 net.Conn，防止 negotiateTLS() 覆写 c.nc 与 AfterFunc 回调产生数据竞态
+	nc := c.nc
 	var dlMu sync.Mutex
 	stopped := false
 	var deadline time.Time
@@ -184,7 +190,7 @@ func (c *Conn) armDeadline(ctx context.Context, fallbackTimeout time.Duration) f
 		deadline = time.Now().Add(fallbackTimeout)
 	}
 	if !deadline.IsZero() {
-		_ = c.nc.SetDeadline(deadline)
+		_ = nc.SetDeadline(deadline)
 	}
 	cancelStop := context.AfterFunc(ctx, func() {
 		dlMu.Lock()
@@ -192,13 +198,13 @@ func (c *Conn) armDeadline(ctx context.Context, fallbackTimeout time.Duration) f
 		if stopped {
 			return
 		}
-		_ = c.nc.SetDeadline(time.Now())
+		_ = nc.SetDeadline(time.Now())
 	})
 	return func() {
 		dlMu.Lock()
 		stopped = true
 		cancelStop()
-		_ = c.nc.SetDeadline(time.Time{})
+		_ = nc.SetDeadline(time.Time{})
 		dlMu.Unlock()
 	}
 }
@@ -314,10 +320,11 @@ func (c *Conn) sendStartup() error {
 		kv = append(kv, struct{ k, v string }{"application_name", c.cfg.ApplicationName})
 	}
 	if c.cfg.SearchPath != "" {
-		if err := validateSearchPath(c.cfg.SearchPath); err != nil {
+		normalized, err := validateSearchPath(c.cfg.SearchPath)
+		if err != nil {
 			return err
 		}
-		kv = append(kv, struct{ k, v string }{"options", "-c search_path=" + c.cfg.SearchPath})
+		kv = append(kv, struct{ k, v string }{"options", "-c search_path=" + normalized})
 	}
 	for _, pair := range kv {
 		if err := writeCString(&body, pair.k); err != nil {
@@ -347,14 +354,17 @@ const (
 	authSentPassword
 	authSASLInitialSent
 	authSASLFinalSent
+	authSASLVerified
 	authCompleted
 )
 
 func (c *Conn) authenticate() error {
 	var scram *scramClient
 	state := authInitial
+	seenKeyData := false
+	auxFrames := 0
 	for {
-		msgType, payload, err := c.readFrame()
+		msgType, payload, err := c.readFrameWithLimit(maxAuthFrameBytes)
 		if err != nil {
 			return err
 		}
@@ -366,14 +376,20 @@ func (c *Conn) authenticate() error {
 			authType := binary.BigEndian.Uint32(payload[0:4])
 			switch authType {
 			case 0: // AuthenticationOk
+				if len(payload) != 4 {
+					return errors.New("postgres: invalid AuthenticationOk frame length")
+				}
 				if state == authSASLInitialSent || state == authSASLFinalSent {
 					return errors.New("postgres: scram server skipped AuthenticationSASLFinal")
 				}
-				if state != authInitial && state != authSentPassword && state != authCompleted {
-					return fmt.Errorf("postgres: server sent premature AuthenticationOk in state %d", state)
+				if state != authInitial && state != authSentPassword && state != authSASLVerified {
+					return fmt.Errorf("postgres: unexpected AuthenticationOk in state %d", state)
 				}
 				state = authCompleted
-			case 3: // AuthenticationCleartextPassword
+			case 3: // AuthenticationCleartextPassword (仅允许 authInitial；sslmode=disable 仅供本地开发显式启用)
+				if len(payload) != 4 {
+					return errors.New("postgres: invalid AuthenticationCleartextPassword frame length")
+				}
 				if state != authInitial {
 					return fmt.Errorf("postgres: rejected cleartext password downgrade in state %d", state)
 				}
@@ -385,8 +401,8 @@ func (c *Conn) authenticate() error {
 				if state != authInitial {
 					return fmt.Errorf("postgres: rejected md5 password downgrade in state %d", state)
 				}
-				if len(payload) < 8 {
-					return errors.New("postgres: truncated md5 salt")
+				if len(payload) != 8 {
+					return errors.New("postgres: invalid md5 auth frame length")
 				}
 				salt := payload[4:8]
 				inner := md5Hex([]byte(c.cfg.Password + c.cfg.User))
@@ -437,25 +453,37 @@ func (c *Conn) authenticate() error {
 				if err := scram.verifyServerFinal(string(payload[4:])); err != nil {
 					return err
 				}
-				state = authCompleted
+				state = authSASLVerified
 			default:
 				return fmt.Errorf("postgres: unsupported auth type %d", authType)
 			}
 		case 'K': // BackendKeyData
-			if len(payload) == 8 {
-				c.backendPID = binary.BigEndian.Uint32(payload[0:4])
-				c.backendSecret = binary.BigEndian.Uint32(payload[4:8])
+			if state != authCompleted {
+				return errors.New("postgres: unexpected BackendKeyData before AuthenticationOk")
 			}
+			if seenKeyData {
+				return errors.New("postgres: duplicate BackendKeyData frame")
+			}
+			if len(payload) != 8 {
+				return errors.New("postgres: invalid BackendKeyData frame length")
+			}
+			c.backendPID = binary.BigEndian.Uint32(payload[0:4])
+			c.backendSecret = binary.BigEndian.Uint32(payload[4:8])
+			seenKeyData = true
 		case 'S', 'N':
-			// ParameterStatus / NoticeResponse
+			auxFrames++
+			if auxFrames > maxAuthAuxFrames {
+				return errors.New("postgres: too many auxiliary frames during startup")
+			}
 		case 'Z': // ReadyForQuery
 			if state != authCompleted {
 				return errors.New("postgres: server sent ReadyForQuery before authentication completed")
 			}
-			if len(payload) == 1 {
-				c.txStatus = payload[0]
-				c.inTx = c.txStatus == 'T' || c.txStatus == 'E'
+			if len(payload) != 1 || (payload[0] != 'I' && payload[0] != 'T' && payload[0] != 'E') {
+				return errors.New("postgres: invalid ReadyForQuery status byte")
 			}
+			c.txStatus = payload[0]
+			c.inTx = c.txStatus == 'T' || c.txStatus == 'E'
 			return nil
 		case 'E':
 			return parsePGError(payload)
@@ -515,16 +543,20 @@ func (c *Conn) writeMessage(msgType byte, body []byte) error {
 }
 
 func (c *Conn) readFrame() (byte, []byte, error) {
+	return c.readFrameWithLimit(maxFrameBytes)
+}
+
+func (c *Conn) readFrameWithLimit(limit int) (byte, []byte, error) {
 	var hdr [5]byte
 	if _, err := io.ReadFull(c.r, hdr[:]); err != nil {
 		return 0, nil, err
 	}
 	msgType := hdr[0]
-	totalLen := int(binary.BigEndian.Uint32(hdr[1:5]))
-	if totalLen < 4 || totalLen > maxFrameBytes {
-		return 0, nil, fmt.Errorf("postgres: invalid frame length %d", totalLen)
+	rawLen := binary.BigEndian.Uint32(hdr[1:5])
+	if rawLen < 4 || uint64(rawLen) > uint64(limit) {
+		return 0, nil, fmt.Errorf("postgres: invalid frame length %d", rawLen)
 	}
-	bodyLen := totalLen - 4
+	bodyLen := int(rawLen - 4)
 	if bodyLen == 0 {
 		return msgType, nil, nil
 	}
@@ -656,24 +688,34 @@ func (c *Conn) ResetSession(ctx context.Context) error {
 	return nil
 }
 
-func (c *Conn) sendCancelRequest() {
+func (c *Conn) spawnCancelRequest() {
 	if c.dialFn == nil || c.backendPID == 0 {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	nc, err := c.dialFn(ctx, "tcp", c.cfg.Address())
-	if err != nil {
+	if !c.cancelActive.CompareAndSwap(false, true) {
 		return
 	}
-	defer nc.Close()
-	_ = nc.SetDeadline(time.Now().Add(2 * time.Second))
-	var pkt [16]byte
-	binary.BigEndian.PutUint32(pkt[0:4], 16)
-	binary.BigEndian.PutUint32(pkt[4:8], pgCancelRequest)
-	binary.BigEndian.PutUint32(pkt[8:12], c.backendPID)
-	binary.BigEndian.PutUint32(pkt[12:16], c.backendSecret)
-	_, _ = nc.Write(pkt[:])
+	dialFn := c.dialFn
+	addr := c.cfg.Address()
+	pid := c.backendPID
+	secret := c.backendSecret
+	go func() {
+		defer c.cancelActive.Store(false)
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		nc, err := dialFn(ctx, "tcp", addr)
+		if err != nil {
+			return
+		}
+		defer nc.Close()
+		_ = nc.SetDeadline(time.Now().Add(2 * time.Second))
+		var pkt [16]byte
+		binary.BigEndian.PutUint32(pkt[0:4], 16)
+		binary.BigEndian.PutUint32(pkt[4:8], pgCancelRequest)
+		binary.BigEndian.PutUint32(pkt[8:12], pid)
+		binary.BigEndian.PutUint32(pkt[12:16], secret)
+		_, _ = nc.Write(pkt[:])
+	}()
 }
 
 // Ping 实现 driver.Pinger。
@@ -842,7 +884,7 @@ func (c *Conn) runQuery(ctx context.Context, query string, args []driver.NamedVa
 		if err != nil {
 			c.bad = true
 			if ctx.Err() != nil {
-				go c.sendCancelRequest()
+				c.spawnCancelRequest()
 				return nil, nil, 0, ctx.Err()
 			}
 			return nil, nil, 0, driver.ErrBadConn
@@ -879,10 +921,12 @@ func (c *Conn) runQuery(ctx context.Context, query string, args []driver.NamedVa
 				queryErr = parsePGError(payload)
 			}
 		case 'Z': // ReadyForQuery
-			if len(payload) == 1 {
-				c.txStatus = payload[0]
-				c.inTx = c.txStatus == 'T' || c.txStatus == 'E'
+			if len(payload) != 1 || (payload[0] != 'I' && payload[0] != 'T' && payload[0] != 'E') {
+				c.bad = true
+				return nil, nil, 0, driver.ErrBadConn
 			}
+			c.txStatus = payload[0]
+			c.inTx = c.txStatus == 'T' || c.txStatus == 'E'
 			if queryErr != nil {
 				return nil, nil, 0, queryErr
 			}
@@ -1042,12 +1086,12 @@ func parseDataRow(payload []byte, cols []columnMeta) ([]driver.Value, error) {
 		}
 		fieldLen := int(int32(binary.BigEndian.Uint32(payload[pos : pos+4])))
 		pos += 4
-		if fieldLen < 0 {
+		if fieldLen == -1 {
 			row[i] = nil
 			continue
 		}
-		if fieldLen > len(payload)-pos {
-			return nil, errors.New("truncated DataRow field payload")
+		if fieldLen < -1 || fieldLen > len(payload)-pos {
+			return nil, errors.New("invalid DataRow field length")
 		}
 		raw := string(payload[pos : pos+fieldLen])
 		pos += fieldLen

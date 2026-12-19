@@ -20,6 +20,7 @@ const (
 // Config 描述解析后的 PostgreSQL 连接配置。
 type Config struct {
 	Host            string
+	HostAddr        string
 	Port            string
 	User            string
 	Password        string
@@ -31,9 +32,13 @@ type Config struct {
 	SearchPath      string
 }
 
-// Address 返回 host:port 形式的目标地址。
+// Address 返回 host:port 形式的目标拨号地址（优先使用 HostAddr）。
 func (c Config) Address() string {
-	return net.JoinHostPort(c.Host, c.Port)
+	target := strings.TrimSpace(c.HostAddr)
+	if target == "" {
+		target = c.Host
+	}
+	return net.JoinHostPort(strings.TrimSuffix(strings.TrimPrefix(target, "["), "]"), c.Port)
 }
 
 // ParseDSN 解析 URI（postgres:// / postgresql://）或 libpq 键值格式的 PostgreSQL DSN。
@@ -63,14 +68,17 @@ func ParseDSN(dsn string) (Config, error) {
 		}
 	}
 
-	if strings.TrimSpace(cfg.Host) == "" {
+	cfg.Host = strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(cfg.Host), "["), "]")
+	if cfg.Host == "" {
 		cfg.Host = "127.0.0.1"
 	}
-	if strings.TrimSpace(cfg.Port) == "" {
+	cfg.HostAddr = strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(cfg.HostAddr), "["), "]")
+	cfg.Port = strings.TrimSpace(cfg.Port)
+	if cfg.Port == "" {
 		cfg.Port = defaultPort
 	}
 	portNum, err := strconv.Atoi(cfg.Port)
-	if err != nil || portNum <= 0 || portNum > 65535 {
+	if err != nil || strconv.Itoa(portNum) != cfg.Port || portNum <= 0 || portNum > 65535 {
 		return Config{}, fmt.Errorf("invalid postgres port %q", cfg.Port)
 	}
 	if strings.TrimSpace(cfg.User) == "" {
@@ -92,8 +100,11 @@ func ParseDSN(dsn string) (Config, error) {
 	}
 	for _, field := range []struct{ name, val string }{
 		{"host", cfg.Host},
+		{"hostaddr", cfg.HostAddr},
 		{"user", cfg.User},
+		{"password", cfg.Password},
 		{"database", cfg.Database},
+		{"sslrootcert", cfg.SSLRootCert},
 		{"application_name", cfg.ApplicationName},
 		{"search_path", cfg.SearchPath},
 	} {
@@ -102,9 +113,11 @@ func ParseDSN(dsn string) (Config, error) {
 		}
 	}
 	if cfg.SearchPath != "" {
-		if err := validateSearchPath(cfg.SearchPath); err != nil {
+		normalized, err := validateSearchPath(cfg.SearchPath)
+		if err != nil {
 			return Config{}, err
 		}
+		cfg.SearchPath = normalized
 	}
 	if cfg.ConnectTimeout <= 0 {
 		cfg.ConnectTimeout = defaultConnectTimeout
@@ -185,7 +198,11 @@ func splitLibpqPairs(raw string) ([]kvPair, error) {
 		if eq <= 0 {
 			return nil, errors.New("invalid libpq dsn key=value syntax")
 		}
-		key := strings.TrimSpace(raw[i : i+eq])
+		key := raw[i : i+eq]
+		if strings.ContainsAny(key, " \t\r\n") {
+			return nil, errors.New("invalid libpq dsn key syntax: unexpected whitespace")
+		}
+		key = strings.TrimSpace(key)
 		i += eq + 1
 		for i < n && (raw[i] == ' ' || raw[i] == '\t') {
 			i++
@@ -231,9 +248,12 @@ func splitLibpqPairs(raw string) ([]kvPair, error) {
 }
 
 func applyOption(cfg *Config, key, val string) error {
-	switch strings.ToLower(strings.TrimSpace(key)) {
-	case "host", "hostaddr":
+	lk := strings.ToLower(strings.TrimSpace(key))
+	switch lk {
+	case "host":
 		cfg.Host = val
+	case "hostaddr":
+		cfg.HostAddr = val
 	case "port":
 		cfg.Port = val
 	case "user":
@@ -251,7 +271,9 @@ func applyOption(cfg *Config, key, val string) error {
 		if err != nil || sec < 0 || sec > maxConnectTimeoutSeconds {
 			return fmt.Errorf("invalid connect_timeout %q (expected 0..%d seconds)", val, maxConnectTimeoutSeconds)
 		}
-		if sec > 0 {
+		if sec == 0 {
+			cfg.ConnectTimeout = defaultConnectTimeout
+		} else {
 			cfg.ConnectTimeout = time.Duration(sec) * time.Second
 		}
 	case "channel_binding":
@@ -265,21 +287,27 @@ func applyOption(cfg *Config, key, val string) error {
 		cfg.ApplicationName = val
 	case "search_path":
 		cfg.SearchPath = val
+	default:
+		if strings.HasPrefix(lk, "ssl") || lk == "options" || lk == "require_auth" || lk == "krbsrvname" || lk == "gssencmode" {
+			return fmt.Errorf("unsupported postgres security option %q", lk)
+		}
 	}
 	return nil
 }
 
-func validateSearchPath(sp string) error {
+func validateSearchPath(sp string) (string, error) {
 	parts := strings.Split(sp, ",")
 	if len(parts) == 0 {
-		return errors.New("invalid postgres search_path")
+		return "", errors.New("invalid postgres search_path")
 	}
+	cleaned := make([]string, 0, len(parts))
 	for _, raw := range parts {
-		ident := strings.TrimSpace(raw)
+		ident := strings.Trim(raw, " \t")
 		if ident == "" {
-			return fmt.Errorf("invalid postgres search_path %q: empty identifier", sp)
+			return "", fmt.Errorf("invalid postgres search_path %q: empty identifier", sp)
 		}
 		if ident == "$user" {
+			cleaned = append(cleaned, ident)
 			continue
 		}
 		for i := 0; i < len(ident); i++ {
@@ -287,12 +315,13 @@ func validateSearchPath(sp string) error {
 			isAlpha := (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_'
 			isDigit := ch >= '0' && ch <= '9'
 			if i == 0 && !isAlpha {
-				return fmt.Errorf("invalid postgres search_path identifier %q", ident)
+				return "", fmt.Errorf("invalid postgres search_path identifier %q", ident)
 			}
 			if !isAlpha && !isDigit {
-				return fmt.Errorf("invalid postgres search_path identifier %q", ident)
+				return "", fmt.Errorf("invalid postgres search_path identifier %q", ident)
 			}
 		}
+		cleaned = append(cleaned, ident)
 	}
-	return nil
+	return strings.Join(cleaned, ","), nil
 }

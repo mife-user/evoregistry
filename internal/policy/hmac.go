@@ -23,6 +23,7 @@ const (
 )
 
 // SignPayload 使用 HMAC-SHA256 对 "<timestamp>.<body>" 生成标准签名头值（sha256=<hex>）。
+// 调用方必须确保 secret 非空（VerifyPayload 与 dispatchWebhook 均强制执行空密钥 Fail-Closed）。
 func SignPayload(secret, timestamp string, body []byte) string {
 	mac := hmac.New(sha256.New, []byte(secret))
 	_, _ = mac.Write([]byte(timestamp))

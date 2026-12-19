@@ -84,6 +84,7 @@ type Engine struct {
 	mu                     sync.RWMutex
 	rules                  []Rule
 	deliveryCfg            DeliveryConfig
+	sharedTransport        *http.Transport
 	onCallback             CallbackHandler
 	logs                   []DispatchLog
 	seenEvents             map[string]time.Time
@@ -121,6 +122,7 @@ func (e *Engine) SetDeliveryConfig(cfg DeliveryConfig) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.deliveryCfg = cfg
+	e.sharedTransport = newPolicyTransport(cfg.AllowPrivateIPs)
 }
 
 func (e *Engine) nowUTC() time.Time {
@@ -295,9 +297,17 @@ func (e *Engine) HandleEvent(ctx context.Context, evt cloudevents.Event) error {
 	}
 	e.mu.Unlock()
 
-	// 锁外执行实际 Webhook HTTP 出向投递，避免阻塞控制面事件总线
+	// 锁外执行实际 Webhook HTTP 出向投递，派生有界总超时避免串联阻塞控制面事件总线
+	if len(work) == 0 {
+		return nil
+	}
+	e.mu.RLock()
+	tr := e.sharedTransport
+	e.mu.RUnlock()
+	batchCtx, batchCancel := context.WithTimeout(ctx, 15*time.Second)
+	defer batchCancel()
 	for _, item := range work {
-		statusCode, err := dispatchWebhook(ctx, cfg, item.rule, evt, item.deliveryID, item.callbackURL, item.secret)
+		statusCode, err := dispatchWebhookWithTransport(batchCtx, cfg, tr, item.rule, evt, item.deliveryID, item.callbackURL, item.secret)
 		logEntry := DispatchLog{
 			EventID:      evt.ID,
 			EventType:    evt.Type,
@@ -314,7 +324,9 @@ func (e *Engine) HandleEvent(ctx context.Context, evt cloudevents.Event) error {
 			logEntry.Error = err.Error()
 			e.failedTotal++
 			if item.rule.Async {
-				delete(e.callbacks, item.deliveryID)
+				if cur, exists := e.callbacks[item.deliveryID]; exists && cur.Status == callbackStatusPending {
+					delete(e.callbacks, item.deliveryID)
+				}
 			}
 		} else {
 			e.deliveredTotal++

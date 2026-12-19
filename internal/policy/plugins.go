@@ -136,7 +136,7 @@ func (wecomPlugin) Format(rule Rule, evt cloudevents.Event, deliveryID, callback
 	msg := map[string]any{
 		"msgtype": "markdown",
 		"markdown": map[string]any{
-			"content": sb.String(),
+			"content": truncateUTF8Bytes(sb.String(), 4096),
 		},
 	}
 	b, err := json.Marshal(msg)
@@ -164,7 +164,7 @@ func (slackPlugin) Format(rule Rule, evt cloudevents.Event, deliveryID, callback
 	blocks := []map[string]any{
 		{
 			"type": "header",
-			"text": map[string]any{"type": "plain_text", "text": headerText},
+			"text": map[string]any{"type": "plain_text", "text": truncateRunes(headerText, 150)},
 		},
 		{
 			"type":   "section",
@@ -173,14 +173,14 @@ func (slackPlugin) Format(rule Rule, evt cloudevents.Event, deliveryID, callback
 		{
 			"type": "context",
 			"elements": []map[string]any{
-				{"type": "mrkdwn", "text": fmt.Sprintf("Event ID: `%s` | %s", evt.ID, time.Now().UTC().Format(time.RFC3339))},
+				{"type": "mrkdwn", "text": truncateRunes(fmt.Sprintf("Event ID: `%s` | %s", evt.ID, time.Now().UTC().Format(time.RFC3339)), 2000)},
 			},
 		},
 	}
 	if summary := extractEventSummary(evt); summary != "" {
 		blocks = append(blocks, map[string]any{
 			"type": "section",
-			"text": map[string]any{"type": "mrkdwn", "text": "*Summary:* " + summary},
+			"text": map[string]any{"type": "mrkdwn", "text": truncateRunes("*Summary:* "+summary, 3000)},
 		})
 	}
 
@@ -205,16 +205,17 @@ func (pagerDutyPlugin) Format(rule Rule, evt cloudevents.Event, deliveryID, call
 	if strings.Contains(lowerType, "route.promoted") || strings.Contains(lowerType, "route.unquarantined") {
 		action = "resolve"
 	}
-	severity := resolveAlertSeverity(rule, evt)
+	severity := normalizePagerDutySeverity(resolveAlertSeverity(rule, evt))
 	summary := fmt.Sprintf("[EvoRegistry] %s for %s", evt.Type, evt.Subject)
 	if extra := extractEventSummary(evt); extra != "" {
 		summary += " - " + extra
 	}
+	summary = truncateRunes(summary, 1024)
 	source := strings.TrimSpace(evt.Source)
 	if source == "" {
 		source = "evoregistry"
 	}
-	dedupKey := fmt.Sprintf("evoregistry|%s|%s", rule.NamespacePattern, evt.Subject)
+	dedupKey := truncateRunes(fmt.Sprintf("evoregistry|%s|%s", rule.NamespacePattern, evt.Subject), 255)
 
 	customDetails := map[string]any{
 		"event_id":          evt.ID,
@@ -260,6 +261,41 @@ func resolveAlertSeverity(rule Rule, evt cloudevents.Event) string {
 		return "error"
 	}
 	return "info"
+}
+
+func normalizePagerDutySeverity(s string) string {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "critical", "error", "warning", "info":
+		return strings.ToLower(strings.TrimSpace(s))
+	case "high", "p1", "p2", "sev1", "sev2":
+		return "error"
+	case "warn", "medium", "p3":
+		return "warning"
+	default:
+		return "info"
+	}
+}
+
+func truncateRunes(s string, maxRunes int) string {
+	if maxRunes <= 0 || len(s) <= maxRunes {
+		return s
+	}
+	r := []rune(s)
+	if len(r) <= maxRunes {
+		return s
+	}
+	return string(r[:maxRunes])
+}
+
+func truncateUTF8Bytes(s string, maxBytes int) string {
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s
+	}
+	cut := maxBytes
+	for cut > 0 && (s[cut]&0xC0) == 0x80 {
+		cut--
+	}
+	return s[:cut]
 }
 
 func extractEventSummary(evt cloudevents.Event) string {

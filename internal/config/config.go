@@ -54,6 +54,7 @@ type Config struct {
 	PolicyLiveDelivery    bool   // 是否启用模式 C BYO Webhook 真实 HTTP 出向投递（默认 false）
 	PolicyWebhookSecret   string // 策略引擎双向 Webhook HMAC-SHA256 签名密钥
 	PolicyCallbackBaseURL string // 异步策略回调接收基准 URL（如 https://registry.example.com/v1/policy/callback）
+	PolicyAllowPrivateIPs bool   // 是否允许策略 Webhook 访问私网/内网 IP（默认 false，启用 SSRF 防护）
 	Telemetry             telemetry.Config
 	Outbox             ledger.OutboxRelayConfig
 }

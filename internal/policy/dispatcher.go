@@ -27,6 +27,11 @@ const (
 var reservedOutboundHeaders = map[string]bool{
 	"host":                       true,
 	"content-length":             true,
+	"content-type":               true,
+	"transfer-encoding":          true,
+	"connection":                 true,
+	"proxy-authorization":        true,
+	"expect":                     true,
 	"x-evoregistry-signature":    true,
 	"x-evoregistry-timestamp":    true,
 	"x-evoregistry-delivery-id":  true,
@@ -77,34 +82,35 @@ func isDisallowedIP(ip net.IP) bool {
 	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
 		return true
 	}
-	// 拦截 100.64.0.0/10 (CGNAT) 与 169.254.0.0/16 云元数据地址
+	// 拦截 0.0.0.0/8、100.64.0.0/10 (CGNAT)、169.254.0.0/16 云元数据、192.0.2.0/24、198.18.0.0/15 与 240.0.0.0/4 保留地址
 	if v4 := ip.To4(); v4 != nil {
+		if v4[0] == 0 {
+			return true
+		}
 		if v4[0] == 100 && v4[1] >= 64 && v4[1] <= 127 {
 			return true
 		}
 		if v4[0] == 169 && v4[1] == 254 {
 			return true
 		}
+		if v4[0] == 192 && v4[1] == 0 && v4[2] == 2 {
+			return true
+		}
+		if v4[0] == 198 && (v4[1] == 18 || v4[1] == 19) {
+			return true
+		}
+		if v4[0] >= 240 {
+			return true
+		}
 	}
 	return false
 }
 
-func buildPolicyHTTPClient(cfg DeliveryConfig, timeout time.Duration) *http.Client {
-	if timeout <= 0 {
-		timeout = defaultDispatchTimeout
-	}
-	if cfg.HTTPClient != nil {
-		cp := *cfg.HTTPClient
-		cp.Timeout = timeout
-		cp.CheckRedirect = func(_ *http.Request, _ []*http.Request) error {
-			return http.ErrUseLastResponse
-		}
-		return &cp
-	}
-	dialer := &net.Dialer{Timeout: timeout}
-	tr := &http.Transport{
+func newPolicyTransport(allowPrivate bool) *http.Transport {
+	dialer := &net.Dialer{Timeout: defaultDispatchTimeout}
+	return &http.Transport{
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			if !cfg.AllowPrivateIPs {
+			if !allowPrivate {
 				host, port, err := net.SplitHostPort(addr)
 				if err != nil {
 					return nil, err
@@ -128,6 +134,24 @@ func buildPolicyHTTPClient(cfg DeliveryConfig, timeout time.Duration) *http.Clie
 		MaxIdleConnsPerHost: 16,
 		IdleConnTimeout:     30 * time.Second,
 	}
+}
+
+func buildPolicyHTTPClient(cfg DeliveryConfig, sharedTransport *http.Transport, timeout time.Duration) *http.Client {
+	if timeout <= 0 {
+		timeout = defaultDispatchTimeout
+	}
+	if cfg.HTTPClient != nil {
+		cp := *cfg.HTTPClient
+		cp.Timeout = timeout
+		cp.CheckRedirect = func(_ *http.Request, _ []*http.Request) error {
+			return http.ErrUseLastResponse
+		}
+		return &cp
+	}
+	tr := sharedTransport
+	if tr == nil {
+		tr = newPolicyTransport(cfg.AllowPrivateIPs)
+	}
 	return &http.Client{
 		Transport: tr,
 		Timeout:   timeout,
@@ -138,6 +162,10 @@ func buildPolicyHTTPClient(cfg DeliveryConfig, timeout time.Duration) *http.Clie
 }
 
 func dispatchWebhook(ctx context.Context, cfg DeliveryConfig, rule Rule, evt cloudevents.Event, deliveryID, callbackURL, secret string) (statusCode int, err error) {
+	return dispatchWebhookWithTransport(ctx, cfg, nil, rule, evt, deliveryID, callbackURL, secret)
+}
+
+func dispatchWebhookWithTransport(ctx context.Context, cfg DeliveryConfig, sharedTransport *http.Transport, rule Rule, evt cloudevents.Event, deliveryID, callbackURL, secret string) (statusCode int, err error) {
 	if _, err := validateWebhookURL(rule.WebhookURL, cfg.AllowPrivateIPs); err != nil {
 		return 0, err
 	}
@@ -154,7 +182,7 @@ func dispatchWebhook(ctx context.Context, cfg DeliveryConfig, rule Rule, evt clo
 	if rule.TimeoutMS > 0 {
 		timeout = time.Duration(rule.TimeoutMS) * time.Millisecond
 	}
-	client := buildPolicyHTTPClient(cfg, timeout)
+	client := buildPolicyHTTPClient(cfg, sharedTransport, timeout)
 
 	retries := rule.MaxRetries
 	if retries < 0 {
@@ -227,9 +255,15 @@ func dispatchWebhook(ctx context.Context, cfg DeliveryConfig, rule Rule, evt clo
 	return lastStatus, lastErr
 }
 
+func hasControlChar(s string) bool {
+	return strings.IndexFunc(s, func(r rune) bool {
+		return r < 0x20 || r == 0x7f
+	}) >= 0
+}
+
 func setSafeHeader(h http.Header, k, v string) {
 	k = strings.TrimSpace(k)
-	if k == "" || strings.ContainsAny(k, "\r\n") || strings.ContainsAny(v, "\r\n") {
+	if k == "" || hasControlChar(k) || hasControlChar(v) {
 		return
 	}
 	if reservedOutboundHeaders[strings.ToLower(k)] {

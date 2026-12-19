@@ -365,7 +365,9 @@ func NewAllInOneWithDeps(cfg config.Config, customStore store.Store, customBus e
 		LiveDelivery:    cfg.PolicyLiveDelivery,
 		SigningSecret:   policySecret,
 		CallbackBaseURL: cfg.PolicyCallbackBaseURL,
+		AllowPrivateIPs: cfg.PolicyAllowPrivateIPs,
 	})
+	// 将已验签的 BYO 异步回调作为标准 CloudEvent 发布至事件总线，供外部订阅与后续 RBAC 审批流（P4-03）消费。
 	pol.SetCallbackHandler(func(ctx context.Context, cb policy.CallbackRequest, rec policy.CallbackRecord) error {
 		evt := cloudevents.NewEvent(
 			"io.evoregistry.policy.callback.v1",
@@ -846,6 +848,9 @@ func (a *Application) Handler() http.Handler {
 
 	mux.HandleFunc("POST /v1/policy/callback", a.Policy.ServeCallbackHTTP)
 	mux.HandleFunc("GET /v1/policy/callbacks", func(w http.ResponseWriter, r *http.Request) {
+		if !a.authorizeAdmin(w, r) {
+			return
+		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"callbacks": a.Policy.PendingCallbacks(),
 			"logs":      a.Policy.Logs(),

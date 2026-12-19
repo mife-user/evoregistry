@@ -270,6 +270,9 @@ func LoadConfigFile(path string) (Config, error) {
 		if cbURL, ok := asString(polCfg["callback_base_url"]); ok {
 			cfg.PolicyCallbackBaseURL = cbURL
 		}
+		if ap, ok := asBool(polCfg["allow_private_ips"]); ok {
+			cfg.PolicyAllowPrivateIPs = ap
+		}
 	}
 	return cfg, nil
 }

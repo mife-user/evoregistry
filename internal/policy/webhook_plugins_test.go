@@ -303,4 +303,27 @@ func TestLiveDeliveryHMACRetryAndSSRFGuards(t *testing.T) {
 	if len(cbs) != 1 || cbs[0].Status != callbackStatusDone || cbs[0].Secret != "" {
 		t.Fatalf("unexpected callback records: %+v", cbs)
 	}
+
+	// 5. 回归验证：保留头 content-type 不可覆盖、控制字符头忽略、特殊网段 SSRF 拦截与 PagerDuty severity 归一化
+	if _, err := validateWebhookURL("http://0.0.0.1/hook", false); err == nil {
+		t.Fatal("expected 0.0.0.1 blocked by SSRF guard")
+	}
+	if _, err := validateWebhookURL("http://198.18.0.1/hook", false); err == nil {
+		t.Fatal("expected 198.18.0.1 blocked by SSRF guard")
+	}
+	hdr := make(http.Header)
+	setSafeHeader(hdr, "Content-Type", "text/plain")
+	setSafeHeader(hdr, "X-Null", "bad\x00val")
+	if hdr.Get("Content-Type") != "" || hdr.Get("X-Null") != "" {
+		t.Fatalf("expected reserved/control-char headers dropped, got %+v", hdr)
+	}
+	if got := normalizePagerDutySeverity("high"); got != "error" {
+		t.Fatalf("expected high -> error, got %q", got)
+	}
+	if got := normalizePagerDutySeverity("unknown-sev"); got != "info" {
+		t.Fatalf("expected unknown -> info, got %q", got)
+	}
+	if got := truncateUTF8Bytes("你好世界", 7); got != "你好" {
+		t.Fatalf("expected UTF-8 safe truncation to 2 chars (6 bytes), got %q", got)
+	}
 }

@@ -99,11 +99,24 @@ func (e *Engine) registerCallbackLocked(rec CallbackRecord, now time.Time) {
 			}
 		}
 		if len(e.callbacks) >= maxPendingCallbacks {
-			for k := range e.callbacks {
-				delete(e.callbacks, k)
-				if len(e.callbacks) < maxPendingCallbacks/2 {
-					break
-				}
+			// 按 CreatedAt 升序（FIFO）优先驱逐最老记录，避免 Go map 随机驱逐刚发出的合法回调
+			type kv struct {
+				id string
+				ts time.Time
+			}
+			items := make([]kv, 0, len(e.callbacks))
+			for k, existing := range e.callbacks {
+				items = append(items, kv{id: k, ts: existing.CreatedAt})
+			}
+			sort.Slice(items, func(i, j int) bool {
+				return items[i].ts.Before(items[j].ts)
+			})
+			evictCount := len(e.callbacks) - maxPendingCallbacks/2 + 1
+			if evictCount > len(items) {
+				evictCount = len(items)
+			}
+			for i := 0; i < evictCount; i++ {
+				delete(e.callbacks, items[i].id)
 			}
 		}
 	}
@@ -168,6 +181,24 @@ func (e *Engine) ServeCallbackHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	now := e.nowUTC()
+	// 1. 短读锁获取验签密钥与偏斜阈值，解锁后计算 HMAC（避免大包阻塞全局写锁 & 防止通过状态码差异枚举 delivery_id）
+	e.mu.RLock()
+	secret := strings.TrimSpace(e.deliveryCfg.SigningSecret)
+	if rec, ok := e.callbacks[cb.DeliveryID]; ok && strings.TrimSpace(rec.Secret) != "" {
+		secret = strings.TrimSpace(rec.Secret)
+	}
+	maxSkew := e.deliveryCfg.MaxSignatureSkew
+	e.mu.RUnlock()
+
+	if err := VerifyPayload(secret, r.Header.Get(HeaderTimestamp), r.Header.Get(HeaderSignature), rawBody, now, maxSkew); err != nil {
+		e.mu.Lock()
+		e.callbacksRejectedTotal++
+		e.mu.Unlock()
+		writePolicyJSON(w, http.StatusUnauthorized, map[string]any{"error": err.Error()})
+		return
+	}
+
+	// 2. 验签通过后再加写锁检查存在性、过期状态并原子抢占 callbackStatusRunning
 	e.mu.Lock()
 	rec, ok := e.callbacks[cb.DeliveryID]
 	if !ok {
@@ -184,25 +215,13 @@ func (e *Engine) ServeCallbackHTTP(w http.ResponseWriter, r *http.Request) {
 		writePolicyJSON(w, http.StatusGone, map[string]any{"error": "callback delivery_id expired"})
 		return
 	}
-	secret := strings.TrimSpace(rec.Secret)
-	if secret == "" {
-		secret = strings.TrimSpace(e.deliveryCfg.SigningSecret)
-	}
-	maxSkew := e.deliveryCfg.MaxSignatureSkew
-	handler := e.onCallback
-	// 先校验签名，再检查状态或占用处理权，避免未授权请求触发状态变化
-	if err := VerifyPayload(secret, r.Header.Get(HeaderTimestamp), r.Header.Get(HeaderSignature), rawBody, now, maxSkew); err != nil {
-		e.callbacksRejectedTotal++
-		e.mu.Unlock()
-		writePolicyJSON(w, http.StatusUnauthorized, map[string]any{"error": err.Error()})
-		return
-	}
 	if rec.Status == callbackStatusDone || rec.Status == callbackStatusRunning {
 		e.callbacksRejectedTotal++
 		e.mu.Unlock()
 		writePolicyJSON(w, http.StatusConflict, map[string]any{"error": "callback already consumed"})
 		return
 	}
+	handler := e.onCallback
 	// 原子抢占处理状态，防止并发重放竞态（TOCTOU）
 	rec.Status = callbackStatusRunning
 	e.callbacks[cb.DeliveryID] = rec
@@ -225,11 +244,13 @@ func (e *Engine) ServeCallbackHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	e.mu.Lock()
-	rec.Status = callbackStatusDone
-	rec.CompletedAt = e.nowUTC()
-	rec.ResultAction = cb.Action
-	rec.ResultSummary = cb.Summary
-	e.callbacks[cb.DeliveryID] = rec
+	if cur, exists := e.callbacks[cb.DeliveryID]; exists && cur.Status == callbackStatusRunning {
+		cur.Status = callbackStatusDone
+		cur.CompletedAt = e.nowUTC()
+		cur.ResultAction = cb.Action
+		cur.ResultSummary = cb.Summary
+		e.callbacks[cb.DeliveryID] = cur
+	}
 	e.callbacksReceivedTotal++
 	e.mu.Unlock()
 

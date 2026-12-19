@@ -52,6 +52,18 @@ type outboxReleaseReq struct {
 	OwnerToken string `json:"owner_token,omitempty"`
 }
 
+// approvalCASReq 是 PUT /v1/internal/store/approvals/{id}/cas 的请求体。
+type approvalCASReq struct {
+	ExpectedStatus string             `json:"expected_status"`
+	Approval       v1.ApprovalRequest `json:"approval"`
+}
+
+// recordAttestationReq 是 POST /v1/internal/store/artifacts/{hash}/attestations 的请求体。
+type recordAttestationReq struct {
+	ExpectedState model.ArtifactState `json:"expected_state,omitempty"`
+	Attestation   v1.Attestation      `json:"attestation"`
+}
+
 // executeToolReq 是 POST /v1/execute 的请求体。
 type executeToolReq struct {
 	Artifact v1.ToolArtifact `json:"artifact"`

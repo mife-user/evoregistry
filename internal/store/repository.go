@@ -92,6 +92,9 @@ type Store interface {
 // ErrOutboxLeaseLost 表示当前调用方已不再持有 Outbox 租约（已被过期接管）。
 var ErrOutboxLeaseLost = errors.New("outbox lease is held by another owner")
 
+// ErrApprovalConflict 表示审批工单状态与 CAS 预期状态不匹配。
+var ErrApprovalConflict = errors.New("approval status conflict")
+
 // OutboxFencedStore 为支持 Fencing Token（ownerToken）与事务内原子预占的存储扩展契约。
 // 保留 Store 接口向后兼容性；ledger.Service 与 OutboxRelay 优先走此接口消除跨副本误释租约与先 Claim 后 Insert 失效。
 type OutboxFencedStore interface {
@@ -100,6 +103,18 @@ type OutboxFencedStore interface {
 	RecordOutboxFailureOwned(eventID, ownerToken, lastErr string, nextAttempt time.Time, maxRetries int) (OutboxRecord, error)
 	PutArtifactWithOutboxClaim(rec ArtifactRecord, outbox *cloudevents.Event, ownerToken string, ttl time.Duration) error
 	UpdateArtifactStateWithOutboxClaim(contentHash string, to model.ArtifactState, att *v1.Attestation, outbox *cloudevents.Event, ownerToken string, ttl time.Duration) (ArtifactRecord, error)
+}
+
+// ApprovalStoreExt 提供不吞错的审批读取与状态 CAS 更新能力，供审批/解封等 Fail-Closed 路径使用。
+type ApprovalStoreExt interface {
+	GetApprovalErr(id string) (v1.ApprovalRequest, bool, error)
+	ListApprovalsErr() ([]v1.ApprovalRequest, error)
+	UpdateApprovalCAS(expectedStatus string, updated v1.ApprovalRequest) error
+}
+
+// AttestationRecorder 支持在保持制品当前状态不变时追加审计/证明记录（避免同态转移触发 ErrArtifactTransitionConflict）。
+type AttestationRecorder interface {
+	RecordAttestation(contentHash string, expectedState model.ArtifactState, att v1.Attestation) error
 }
 
 type outboxLease struct {

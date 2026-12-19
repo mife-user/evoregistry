@@ -40,6 +40,7 @@ func SchemaStatements(dialect SQLDialect) []string {
     issued_at           ` + tsType + ` NOT NULL
 )`,
 		`CREATE INDEX IF NOT EXISTS idx_attestations_hash ON attestations(content_hash)`,
+		`CREATE INDEX IF NOT EXISTS idx_attestations_hash_issued ON attestations(content_hash, issued_at ASC)`,
 		`CREATE TABLE IF NOT EXISTS alias_routes (
     alias_uri           TEXT PRIMARY KEY,
     tool_name           TEXT NOT NULL,
@@ -63,6 +64,7 @@ func SchemaStatements(dialect SQLDialect) []string {
     captured_at         ` + tsType + ` NOT NULL
 )`,
 		`CREATE INDEX IF NOT EXISTS idx_snapshots_tool_hash ON forensic_snapshots(tool_name, failed_hash, captured_at DESC)`,
+		`CREATE INDEX IF NOT EXISTS idx_snapshots_failed_hash ON forensic_snapshots(failed_hash, captured_at DESC)`,
 		`CREATE TABLE IF NOT EXISTS evolution_runs (
     run_id                   TEXT PRIMARY KEY,
     lock_key                 TEXT NOT NULL,
@@ -94,6 +96,7 @@ func SchemaStatements(dialect SQLDialect) []string {
     dispatched_at       ` + tsType + `
 )`,
 		`CREATE INDEX IF NOT EXISTS idx_outbox_pending ON outbox_events(status, created_at)`,
+		`CREATE INDEX IF NOT EXISTS idx_outbox_pending_ready ON outbox_events(created_at, event_id) WHERE status = 'pending'`,
 		`CREATE TABLE IF NOT EXISTS skills (
     name                TEXT PRIMARY KEY,
     content_hash        TEXT NOT NULL,
@@ -117,12 +120,8 @@ func SchemaStatements(dialect SQLDialect) []string {
     approval_json       TEXT NOT NULL,
     created_at          ` + tsType + ` NOT NULL
 )`,
-	}
-	if dialect == DialectPostgres {
-		stmts = append(stmts,
-			`ALTER TABLE outbox_events ADD COLUMN IF NOT EXISTS claimed_until TIMESTAMPTZ`,
-			`ALTER TABLE outbox_events ADD COLUMN IF NOT EXISTS claimed_by TEXT NOT NULL DEFAULT ''`,
-		)
+		`CREATE INDEX IF NOT EXISTS idx_approvals_target_status ON approvals(target_hash, status)`,
+		`CREATE INDEX IF NOT EXISTS idx_approvals_created_at ON approvals(created_at DESC)`,
 	}
 	return stmts
 }

@@ -25,9 +25,10 @@ type stubSQLDriver struct {
 }
 
 type stubDBState struct {
-	mu           sync.Mutex
-	queries      []string
-	artifacts    map[string]stubArtifactRow
+	mu            sync.Mutex
+	queries       []string
+	pgColsPresent bool
+	artifacts     map[string]stubArtifactRow
 	attestations []stubAttRow
 	routes       map[string]v1.AliasRoute
 	snapshots    map[string]stubSnapshotRow
@@ -303,6 +304,17 @@ func (c *stubConn) ExecContext(_ context.Context, query string, args []driver.Na
 	case strings.HasPrefix(q, "DELETE FROM outbox_events"):
 		delete(c.state.outbox, args[0].Value.(string))
 		return driver.RowsAffected(1), nil
+	case strings.HasPrefix(q, "UPDATE approvals SET"):
+		id := args[6].Value.(string)
+		wantStatus := args[7].Value.(string)
+		cur, ok := c.state.approvals[id]
+		if !ok || cur.Status != wantStatus {
+			return driver.RowsAffected(0), nil
+		}
+		var ap v1.ApprovalRequest
+		_ = json.Unmarshal([]byte(args[5].Value.(string)), &ap)
+		c.state.approvals[id] = ap
+		return driver.RowsAffected(1), nil
 	case strings.HasPrefix(q, "INSERT INTO approvals"):
 		var ap v1.ApprovalRequest
 		_ = json.Unmarshal([]byte(args[6].Value.(string)), &ap)
@@ -377,6 +389,18 @@ func (c *stubConn) QueryContext(_ context.Context, query string, args []driver.N
 
 	q := strings.TrimSpace(query)
 	switch {
+	case strings.HasPrefix(q, "SELECT state FROM artifacts WHERE content_hash"):
+		h := args[0].Value.(string)
+		if r, ok := c.state.artifacts[h]; ok {
+			return &stubRows{cols: []string{"state"}, rows: [][]driver.Value{{r.state}}}, nil
+		}
+		return &stubRows{cols: []string{"state"}}, nil
+	case strings.HasPrefix(q, "SELECT column_name FROM information_schema.columns"):
+		var rows [][]driver.Value
+		if c.state.pgColsPresent {
+			rows = append(rows, []driver.Value{"claimed_until"}, []driver.Value{"claimed_by"})
+		}
+		return &stubRows{cols: []string{"column_name"}, rows: rows}, nil
 	case strings.HasPrefix(q, "SELECT content_hash FROM artifacts WHERE content_hash"):
 		h := args[0].Value.(string)
 		if _, ok := c.state.artifacts[h]; ok {
@@ -779,10 +803,20 @@ func TestSQLStoreSchemaPlaceholdersAndTransactions(t *testing.T) {
 		t.Fatalf("unexpected postgres rebind: %q", got)
 	}
 
-	// 若宿主机有 python sqlite3，使用隔离态 python -I 在内存库执行真实 SQLite DDL 校验语法 100% 合法
+	// 若宿主机有 python sqlite3，使用隔离态 python -I 在内存库执行真实 SQLite DDL 与外键/新索引校验
 	if pyPath, err := runtime.FindPythonBinary(); err == nil {
-		ddl := strings.Join(SchemaStatements(DialectSQLite), ";\n") + ";"
-		cmd := exec.Command(pyPath, "-I", "-c", "import sqlite3, sys; conn = sqlite3.connect(':memory:'); conn.executescript(sys.stdin.read()); print('SQLITE_DDL_OK')")
+		ddl := "PRAGMA foreign_keys = ON;\n" + strings.Join(SchemaStatements(DialectSQLite), ";\n") + ";"
+		script := `
+import sqlite3, sys
+conn = sqlite3.connect(':memory:')
+conn.executescript(sys.stdin.read())
+assert conn.execute('PRAGMA foreign_keys').fetchone()[0] == 1
+idxs = {r[1] for r in conn.execute("SELECT type, name FROM sqlite_master WHERE type='index'").fetchall()}
+for want in ['idx_attestations_hash_issued', 'idx_snapshots_failed_hash', 'idx_outbox_pending_ready', 'idx_approvals_target_status', 'idx_approvals_created_at']:
+    assert want in idxs, f'missing index {want}: {idxs}'
+print('SQLITE_DDL_OK')
+`
+		cmd := exec.Command(pyPath, "-I", "-c", script)
 		cmd.Stdin = strings.NewReader(ddl)
 		if out, err := cmd.CombinedOutput(); err != nil || !strings.Contains(string(out), "SQLITE_DDL_OK") {
 			t.Fatalf("real sqlite3 DDL validation failed: err=%v out=%s", err, string(out))
@@ -930,5 +964,101 @@ print('SQLITE_LEASE_OK')
 		if out, err := cmd.CombinedOutput(); err != nil || !strings.Contains(string(out), "SQLITE_LEASE_OK") {
 			t.Fatalf("real sqlite3 millisecond lease check failed: err=%v out=%s", err, string(out))
 		}
+	}
+}
+
+func TestH207SQLStoreContextCASAttestationAndPGMigration(t *testing.T) {
+	ctx := context.Background()
+	// 1. PG 条件迁移：列已存在时不得执行 ALTER TABLE 锁表
+	pgState := &stubDBState{
+		pgColsPresent: true,
+		artifacts:     make(map[string]stubArtifactRow),
+		routes:        make(map[string]v1.AliasRoute),
+		snapshots:     make(map[string]stubSnapshotRow),
+		runs:          make(map[string]stubRunRow),
+		outbox:        make(map[string]stubOutboxRow),
+		skills:        make(map[string]v1.SkillSpec),
+		vcr:           make(map[string]v1.VCRCassette),
+		approvals:     make(map[string]v1.ApprovalRequest),
+	}
+	pgStore := NewSQLStore(sql.OpenDB(&stubConnector{state: pgState}), DialectPostgres)
+	defer pgStore.Close()
+	if err := pgStore.InitSchema(ctx); err != nil {
+		t.Fatalf("pg InitSchema (cols present): %v", err)
+	}
+	for _, q := range pgState.queries {
+		if strings.HasPrefix(strings.TrimSpace(q), "ALTER TABLE outbox_events") {
+			t.Fatalf("expected no ALTER TABLE when columns already exist, got: %s", q)
+		}
+	}
+	// 列缺失时必须补齐 ALTER TABLE
+	pgState.queries = nil
+	pgState.pgColsPresent = false
+	if err := pgStore.InitSchema(ctx); err != nil {
+		t.Fatalf("pg InitSchema (cols missing): %v", err)
+	}
+	alterCount := 0
+	for _, q := range pgState.queries {
+		if strings.HasPrefix(strings.TrimSpace(q), "ALTER TABLE outbox_events") {
+			alterCount++
+		}
+	}
+	if alterCount != 2 {
+		t.Fatalf("expected 2 conditional ALTER TABLE statements when columns missing, got %d", alterCount)
+	}
+
+	// 2. ApprovalStoreExt CAS 与 PutApproval 全列更新
+	ap := v1.ApprovalRequest{ID: "apr-cas-1", ToolName: "tool:a", AliasURI: "tool:a@stable", TargetHash: "sha256:a1", Action: "promote_write_tool", Status: "pending"}
+	if err := pgStore.PutApproval(ap); err != nil {
+		t.Fatal(err)
+	}
+	ap.Status = "approved"
+	ap.ToolName = "tool:a-upd"
+	if err := pgStore.UpdateApprovalCAS("pending", ap); err != nil {
+		t.Fatalf("UpdateApprovalCAS pending->approved failed: %v", err)
+	}
+	if err := pgStore.UpdateApprovalCAS("pending", ap); !errors.Is(err, ErrApprovalConflict) {
+		t.Fatalf("expected ErrApprovalConflict on stale CAS, got %v", err)
+	}
+	gotAp, ok, err := pgStore.GetApprovalContext(ctx, "apr-cas-1")
+	if err != nil || !ok || gotAp.Status != "approved" || gotAp.ToolName != "tool:a-upd" {
+		t.Fatalf("GetApprovalContext mismatch: ok=%v err=%v ap=%+v", ok, err, gotAp)
+	}
+	listAp, err := pgStore.ListApprovalsContext(ctx)
+	if err != nil || len(listAp) != 1 {
+		t.Fatalf("ListApprovalsContext mismatch: err=%v len=%d", err, len(listAp))
+	}
+
+	// 3. RecordAttestation 同态追加与错态冲突
+	art := v1.ToolArtifact{Name: "tool:att", ContentHash: "sha256:att1", ActorRole: v1.ActorHuman, CreatedBy: "h"}
+	if err := pgStore.PutArtifact(ArtifactRecord{Artifact: art, State: model.ArtifactTesting}, nil); err != nil {
+		t.Fatal(err)
+	}
+	att := v1.Attestation{ID: "att-1", Stage: "sandbox_runner", Verdict: "pending_approval", Summary: "awaiting", IssuedBy: "sb"}
+	if err := pgStore.RecordAttestationContext(ctx, art.ContentHash, model.ArtifactTesting, att); err != nil {
+		t.Fatalf("RecordAttestationContext on ArtifactTesting failed: %v", err)
+	}
+	if err := pgStore.RecordAttestationContext(ctx, art.ContentHash, model.ArtifactActive, att); !errors.Is(err, ErrArtifactTransitionConflict) {
+		t.Fatalf("expected ErrArtifactTransitionConflict on wrong expectedState, got %v", err)
+	}
+	atts, err := pgStore.ListAttestationsContext(ctx, art.ContentHash)
+	if err != nil || len(atts) != 1 || atts[0].Verdict != "pending_approval" {
+		t.Fatalf("ListAttestationsContext mismatch: err=%v atts=%+v", err, atts)
+	}
+
+	// 4. Context 取消错误透传（非静默返回 nil/false）
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := pgStore.ListArtifactsContext(canceledCtx); err == nil {
+		t.Fatal("expected canceled context error from ListArtifactsContext")
+	}
+	if _, _, err := pgStore.GetRouteContext(canceledCtx, "x"); err == nil {
+		t.Fatal("expected canceled context error from GetRouteContext")
+	}
+	if _, err := pgStore.ListRoutesContext(canceledCtx); err == nil {
+		t.Fatal("expected canceled context error from ListRoutesContext")
+	}
+	if _, err := pgStore.ListApprovalsContext(canceledCtx); err == nil {
+		t.Fatal("expected canceled context error from ListApprovalsContext")
 	}
 }

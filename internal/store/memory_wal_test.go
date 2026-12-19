@@ -580,4 +580,33 @@ func TestMemoryWALFencedOutboxAndCloneHardening(t *testing.T) {
 	if extCp["snested"].([][]string)[0][0] != "p" {
 		t.Fatalf("[][]string mutated: %v", extCp["snested"])
 	}
+
+	// H2-07: ApprovalStoreExt CAS & RecordAttestation on ArtifactTesting
+	ap := v1.ApprovalRequest{ID: "mw-apr-1", ToolName: "tool:mw", Action: "promote_write_tool", Status: "pending"}
+	if err := st.PutApproval(ap); err != nil {
+		t.Fatal(err)
+	}
+	ap.Status = "approved"
+	if err := st.UpdateApprovalCAS("pending", ap); err != nil {
+		t.Fatalf("UpdateApprovalCAS failed: %v", err)
+	}
+	if err := st.UpdateApprovalCAS("pending", ap); !errors.Is(err, ErrApprovalConflict) {
+		t.Fatalf("expected ErrApprovalConflict, got %v", err)
+	}
+	if got, ok, err := st.GetApprovalErr("mw-apr-1"); err != nil || !ok || got.Status != "approved" {
+		t.Fatalf("GetApprovalErr mismatch: ok=%v err=%v ap=%+v", ok, err, got)
+	}
+	if list, err := st.ListApprovalsErr(); err != nil || len(list) != 1 {
+		t.Fatalf("ListApprovalsErr mismatch: err=%v len=%d", err, len(list))
+	}
+	artT := v1.ToolArtifact{Name: "tool:mwt", ContentHash: "sha256:mwt1", ActorRole: v1.ActorHuman, CreatedBy: "h"}
+	if err := st.PutArtifact(ArtifactRecord{Artifact: artT, State: model.ArtifactTesting}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.RecordAttestation(artT.ContentHash, model.ArtifactTesting, v1.Attestation{ID: "mw-att-1", Verdict: "pending_approval"}); err != nil {
+		t.Fatalf("RecordAttestation failed: %v", err)
+	}
+	if err := st.RecordAttestation(artT.ContentHash, model.ArtifactActive, v1.Attestation{ID: "mw-att-2"}); !errors.Is(err, ErrArtifactTransitionConflict) {
+		t.Fatalf("expected ErrArtifactTransitionConflict, got %v", err)
+	}
 }

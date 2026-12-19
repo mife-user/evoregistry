@@ -433,6 +433,29 @@ func (s *CoreService) Handler() http.Handler {
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"attestations": s.Store.ListAttestations(r.PathValue("hash"))})
 	})
+	mux.HandleFunc("POST /v1/internal/store/artifacts/{hash}/attestations", func(w http.ResponseWriter, r *http.Request) {
+		if !authorizeBearer(w, r, s.cfg.InternalToken, s.cfg.AllowInsecureNoAuth) {
+			return
+		}
+		var req recordAttestationReq
+		if !decodeInternalJSON(w, r, &req) {
+			return
+		}
+		ar, ok := s.Store.(store.AttestationRecorder)
+		if !ok {
+			writeJSON(w, http.StatusNotImplemented, map[string]any{"error": "store does not support RecordAttestation"})
+			return
+		}
+		if err := ar.RecordAttestation(r.PathValue("hash"), req.ExpectedState, req.Attestation); err != nil {
+			status := http.StatusBadRequest
+			if errors.Is(err, store.ErrArtifactTransitionConflict) {
+				status = http.StatusConflict
+			}
+			writeJSON(w, status, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusCreated, map[string]any{"status": "ok"})
+	})
 
 	mux.HandleFunc("PUT /v1/internal/store/routes", func(w http.ResponseWriter, r *http.Request) {
 		if !authorizeBearer(w, r, s.cfg.InternalToken, s.cfg.AllowInsecureNoAuth) {
@@ -769,10 +792,32 @@ func (s *CoreService) Handler() http.Handler {
 		if !authorizeBearer(w, r, s.cfg.InternalToken, s.cfg.AllowInsecureNoAuth) {
 			return
 		}
+		if ext, ok := s.Store.(store.ApprovalStoreExt); ok {
+			list, err := ext.ListApprovalsErr()
+			if err != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"approvals": list})
+			return
+		}
 		writeJSON(w, http.StatusOK, map[string]any{"approvals": s.Store.ListApprovals()})
 	})
 	mux.HandleFunc("GET /v1/internal/store/approvals/{id}", func(w http.ResponseWriter, r *http.Request) {
 		if !authorizeBearer(w, r, s.cfg.InternalToken, s.cfg.AllowInsecureNoAuth) {
+			return
+		}
+		if ext, ok := s.Store.(store.ApprovalStoreExt); ok {
+			ap, found, err := ext.GetApprovalErr(r.PathValue("id"))
+			if err != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+				return
+			}
+			if !found {
+				writeJSON(w, http.StatusNotFound, map[string]any{"error": "approval not found"})
+				return
+			}
+			writeJSON(w, http.StatusOK, ap)
 			return
 		}
 		ap, ok := s.Store.GetApproval(r.PathValue("id"))
@@ -781,6 +826,35 @@ func (s *CoreService) Handler() http.Handler {
 			return
 		}
 		writeJSON(w, http.StatusOK, ap)
+	})
+	mux.HandleFunc("PUT /v1/internal/store/approvals/{id}/cas", func(w http.ResponseWriter, r *http.Request) {
+		if !authorizeBearer(w, r, s.cfg.InternalToken, s.cfg.AllowInsecureNoAuth) {
+			return
+		}
+		var req approvalCASReq
+		if !decodeInternalJSON(w, r, &req) {
+			return
+		}
+		if req.Approval.ID == "" {
+			req.Approval.ID = r.PathValue("id")
+		} else if req.Approval.ID != r.PathValue("id") {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "approval id mismatch"})
+			return
+		}
+		ext, ok := s.Store.(store.ApprovalStoreExt)
+		if !ok {
+			writeJSON(w, http.StatusNotImplemented, map[string]any{"error": "store does not support UpdateApprovalCAS"})
+			return
+		}
+		if err := ext.UpdateApprovalCAS(req.ExpectedStatus, req.Approval); err != nil {
+			status := http.StatusBadRequest
+			if errors.Is(err, store.ErrApprovalConflict) {
+				status = http.StatusConflict
+			}
+			writeJSON(w, status, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"status": "ok"})
 	})
 	mux.HandleFunc("DELETE /v1/internal/store/artifacts/{hash}", func(w http.ResponseWriter, r *http.Request) {
 		if !authorizeBearer(w, r, s.cfg.InternalToken, s.cfg.AllowInsecureNoAuth) {

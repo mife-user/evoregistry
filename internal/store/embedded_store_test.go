@@ -517,6 +517,35 @@ func TestEmbeddedStoreLockNonMonotonicSeqAndDeadLetterMonotonicity(t *testing.T)
 	if stFO.TryClaimOutboxOwned(evtEOU.ID, "emb-other", time.Second) {
 		t.Fatal("emb-other must not steal UpdateArtifactStateWithOutboxClaim lease")
 	}
+
+	// H2-07: ApprovalStoreExt CAS & RecordAttestation on ArtifactTesting
+	ap := v1.ApprovalRequest{ID: "em-apr-1", ToolName: "tool:em", Action: "promote_write_tool", Status: "pending"}
+	if err := stFO.PutApproval(ap); err != nil {
+		t.Fatal(err)
+	}
+	ap.Status = "approved"
+	if err := stFO.UpdateApprovalCAS("pending", ap); err != nil {
+		t.Fatalf("UpdateApprovalCAS failed: %v", err)
+	}
+	if err := stFO.UpdateApprovalCAS("pending", ap); !errors.Is(err, ErrApprovalConflict) {
+		t.Fatalf("expected ErrApprovalConflict, got %v", err)
+	}
+	if got, ok, err := stFO.GetApprovalErr("em-apr-1"); err != nil || !ok || got.Status != "approved" {
+		t.Fatalf("GetApprovalErr mismatch: ok=%v err=%v ap=%+v", ok, err, got)
+	}
+	if list, err := stFO.ListApprovalsErr(); err != nil || len(list) != 1 {
+		t.Fatalf("ListApprovalsErr mismatch: err=%v len=%d", err, len(list))
+	}
+	artT := v1.ToolArtifact{Name: "tool:emt", ContentHash: "sha256:emt1", ActorRole: v1.ActorHuman, CreatedBy: "h"}
+	if err := stFO.PutArtifact(ArtifactRecord{Artifact: artT, State: model.ArtifactTesting}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := stFO.RecordAttestation(artT.ContentHash, model.ArtifactTesting, v1.Attestation{ID: "em-att-1", Verdict: "pending_approval"}); err != nil {
+		t.Fatalf("RecordAttestation failed: %v", err)
+	}
+	if err := stFO.RecordAttestation(artT.ContentHash, model.ArtifactActive, v1.Attestation{ID: "em-att-2"}); !errors.Is(err, ErrArtifactTransitionConflict) {
+		t.Fatalf("expected ErrArtifactTransitionConflict, got %v", err)
+	}
 }
 
 func mustJSON(v any) json.RawMessage {

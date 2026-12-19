@@ -90,7 +90,47 @@ func (s *SQLStore) InitSchema(ctx context.Context) error {
 		}
 	}
 	if s.dialect == DialectSQLite {
+		// 注：SQLite PRAGMA foreign_keys 为连接级开关，生产 DSN 仍建议携带 _foreign_keys=on 覆盖连接池全部连接。
+		if _, err := s.db.ExecContext(ctx, `PRAGMA foreign_keys = ON`); err != nil {
+			return fmt.Errorf("enable sqlite foreign_keys: %w", err)
+		}
 		if err := s.ensureSQLiteOutboxColumns(ctx); err != nil {
+			return err
+		}
+	}
+	if s.dialect == DialectPostgres {
+		if err := s.ensurePostgresOutboxColumns(ctx); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *SQLStore) ensurePostgresOutboxColumns(ctx context.Context) error {
+	rows, err := s.db.QueryContext(ctx, `SELECT column_name FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'outbox_events' AND column_name IN ('claimed_until', 'claimed_by')`)
+	if err != nil {
+		// 轻量级内存 stub 驱动未实现 information_schema 时安全跳过
+		return nil
+	}
+	defer rows.Close()
+	cols := make(map[string]bool)
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return err
+		}
+		cols[name] = true
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if !cols["claimed_until"] {
+		if _, err := s.db.ExecContext(ctx, `ALTER TABLE outbox_events ADD COLUMN IF NOT EXISTS claimed_until TIMESTAMPTZ`); err != nil {
+			return err
+		}
+	}
+	if !cols["claimed_by"] {
+		if _, err := s.db.ExecContext(ctx, `ALTER TABLE outbox_events ADD COLUMN IF NOT EXISTS claimed_by TEXT NOT NULL DEFAULT ''`); err != nil {
 			return err
 		}
 	}
@@ -223,7 +263,10 @@ func (s *SQLStore) PutArtifactWithOutboxClaim(rec ArtifactRecord, outbox *cloude
 		return err
 	}
 	affected, err := res.RowsAffected()
-	if err == nil && affected == 0 {
+	if err != nil {
+		return fmt.Errorf("check artifact insert rows affected: %w", err)
+	}
+	if affected == 0 {
 		return fmt.Errorf("artifact %s already exists (immutable ledger)", rec.Artifact.ContentHash)
 	}
 
@@ -282,28 +325,57 @@ func (s *SQLStore) insertOutboxTx(ctx context.Context, tx *sql.Tx, evt cloudeven
 }
 
 func (s *SQLStore) GetArtifact(contentHash string) (ArtifactRecord, bool) {
+	rec, ok, err := s.GetArtifactContext(context.Background(), contentHash)
+	if err != nil || !ok {
+		return ArtifactRecord{}, false
+	}
+	return rec, true
+}
+
+func (s *SQLStore) GetArtifactErr(contentHash string) (ArtifactRecord, bool, error) {
+	return s.GetArtifactContext(context.Background(), contentHash)
+}
+
+func (s *SQLStore) GetArtifactContext(ctx context.Context, contentHash string) (ArtifactRecord, bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	var artJSON, stateStr string
 	var updatedAt time.Time
-	err := s.db.QueryRow(s.rebind(`SELECT artifact_json, state, updated_at FROM artifacts WHERE content_hash = ?`), contentHash).
+	err := s.db.QueryRowContext(ctx, s.rebind(`SELECT artifact_json, state, updated_at FROM artifacts WHERE content_hash = ?`), contentHash).
 		Scan(&artJSON, &stateStr, &updatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ArtifactRecord{}, false, nil
+	}
 	if err != nil {
-		return ArtifactRecord{}, false
+		return ArtifactRecord{}, false, err
 	}
 	var art v1.ToolArtifact
 	if err := json.Unmarshal([]byte(artJSON), &art); err != nil {
-		return ArtifactRecord{}, false
+		return ArtifactRecord{}, false, err
 	}
 	return ArtifactRecord{
 		Artifact:  art,
 		State:     model.ArtifactState(stateStr),
 		UpdatedAt: updatedAt.UTC(),
-	}, true
+	}, true, nil
 }
 
 func (s *SQLStore) ListArtifacts() []ArtifactRecord {
-	rows, err := s.db.Query(`SELECT artifact_json, state, updated_at FROM artifacts`)
+	out, err := s.ListArtifactsContext(context.Background())
 	if err != nil {
 		return nil
+	}
+	return out
+}
+
+func (s *SQLStore) ListArtifactsContext(ctx context.Context) ([]ArtifactRecord, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT artifact_json, state, updated_at FROM artifacts`)
+	if err != nil {
+		return nil, err
 	}
 	defer rows.Close()
 
@@ -311,12 +383,12 @@ func (s *SQLStore) ListArtifacts() []ArtifactRecord {
 	for rows.Next() {
 		var artJSON, stateStr string
 		var updatedAt time.Time
-		if rows.Scan(&artJSON, &stateStr, &updatedAt) != nil {
-			continue
+		if err := rows.Scan(&artJSON, &stateStr, &updatedAt); err != nil {
+			return nil, err
 		}
 		var art v1.ToolArtifact
-		if json.Unmarshal([]byte(artJSON), &art) != nil {
-			continue
+		if err := json.Unmarshal([]byte(artJSON), &art); err != nil {
+			return nil, err
 		}
 		out = append(out, ArtifactRecord{
 			Artifact:  art,
@@ -324,13 +396,13 @@ func (s *SQLStore) ListArtifacts() []ArtifactRecord {
 			UpdatedAt: updatedAt.UTC(),
 		})
 	}
-	if rows.Err() != nil {
-		return nil
+	if err := rows.Err(); err != nil {
+		return nil, err
 	}
 	sort.Slice(out, func(i, j int) bool {
 		return out[i].Artifact.CreatedAt.After(out[j].Artifact.CreatedAt)
 	})
-	return out
+	return out, nil
 }
 
 func (s *SQLStore) UpdateArtifactState(contentHash string, to model.ArtifactState, att *v1.Attestation, outbox *cloudevents.Event) (ArtifactRecord, error) {
@@ -428,10 +500,73 @@ func (s *SQLStore) UpdateArtifactStateWithOutboxClaim(contentHash string, to mod
 	}, nil
 }
 
+func (s *SQLStore) RecordAttestation(contentHash string, expectedState model.ArtifactState, att v1.Attestation) error {
+	return s.RecordAttestationContext(context.Background(), contentHash, expectedState, att)
+}
+
+func (s *SQLStore) RecordAttestationContext(ctx context.Context, contentHash string, expectedState model.ArtifactState, att v1.Attestation) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if strings.TrimSpace(contentHash) == "" {
+		return errors.New("content_hash is required")
+	}
+	attCopy := cloneAttestation(att)
+	attCopy.ContentHash = contentHash
+	if attCopy.IssuedAt.IsZero() {
+		attCopy.IssuedAt = time.Now().UTC()
+	}
+	detailsBytes, err := json.Marshal(attCopy.Details)
+	if err != nil {
+		return err
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	query := `SELECT state FROM artifacts WHERE content_hash = ?`
+	if s.dialect == DialectPostgres {
+		query += ` FOR UPDATE`
+	}
+	var stateStr string
+	err = tx.QueryRowContext(ctx, s.rebind(query), contentHash).Scan(&stateStr)
+	if errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("artifact %s not found", contentHash)
+	}
+	if err != nil {
+		return err
+	}
+	if expectedState != "" && model.ArtifactState(stateStr) != expectedState {
+		return fmt.Errorf("%w: artifact %s in state %s, want %s", ErrArtifactTransitionConflict, contentHash, stateStr, expectedState)
+	}
+	if _, err := tx.ExecContext(ctx, s.rebind(`INSERT INTO attestations (
+		id, content_hash, stage, verdict, summary, details_json, issued_by, issued_at
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`),
+		attCopy.ID, attCopy.ContentHash, attCopy.Stage, attCopy.Verdict, attCopy.Summary, string(detailsBytes), attCopy.IssuedBy, attCopy.IssuedAt.UTC(),
+	); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 func (s *SQLStore) ListAttestations(contentHash string) []v1.Attestation {
-	rows, err := s.db.Query(s.rebind(`SELECT id, content_hash, stage, verdict, summary, details_json, issued_by, issued_at FROM attestations WHERE content_hash = ? ORDER BY issued_at ASC`), contentHash)
+	out, err := s.ListAttestationsContext(context.Background(), contentHash)
 	if err != nil {
 		return nil
+	}
+	return out
+}
+
+func (s *SQLStore) ListAttestationsContext(ctx context.Context, contentHash string) ([]v1.Attestation, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	rows, err := s.db.QueryContext(ctx, s.rebind(`SELECT id, content_hash, stage, verdict, summary, details_json, issued_by, issued_at FROM attestations WHERE content_hash = ? ORDER BY issued_at ASC`), contentHash)
+	if err != nil {
+		return nil, err
 	}
 	defer rows.Close()
 
@@ -440,19 +575,21 @@ func (s *SQLStore) ListAttestations(contentHash string) []v1.Attestation {
 		var a v1.Attestation
 		var detailsJSON sql.NullString
 		var issuedAt time.Time
-		if rows.Scan(&a.ID, &a.ContentHash, &a.Stage, &a.Verdict, &a.Summary, &detailsJSON, &a.IssuedBy, &issuedAt) != nil {
-			continue
+		if err := rows.Scan(&a.ID, &a.ContentHash, &a.Stage, &a.Verdict, &a.Summary, &detailsJSON, &a.IssuedBy, &issuedAt); err != nil {
+			return nil, err
 		}
 		if detailsJSON.Valid && detailsJSON.String != "" && detailsJSON.String != "null" {
-			_ = json.Unmarshal([]byte(detailsJSON.String), &a.Details)
+			if err := json.Unmarshal([]byte(detailsJSON.String), &a.Details); err != nil {
+				return nil, err
+			}
 		}
 		a.IssuedAt = issuedAt.UTC()
 		out = append(out, a)
 	}
-	if rows.Err() != nil {
-		return nil
+	if err := rows.Err(); err != nil {
+		return nil, err
 	}
-	return out
+	return out, nil
 }
 
 func (s *SQLStore) PutRoute(route v1.AliasRoute) error {
@@ -479,25 +616,58 @@ func (s *SQLStore) PutRoute(route v1.AliasRoute) error {
 }
 
 func (s *SQLStore) GetRoute(aliasURI string) (v1.AliasRoute, bool) {
+	r, ok, err := s.GetRouteContext(context.Background(), aliasURI)
+	if err != nil || !ok {
+		return v1.AliasRoute{}, false
+	}
+	return r, true
+}
+
+func (s *SQLStore) GetRouteErr(aliasURI string) (v1.AliasRoute, bool, error) {
+	return s.GetRouteContext(context.Background(), aliasURI)
+}
+
+func (s *SQLStore) GetRouteContext(ctx context.Context, aliasURI string) (v1.AliasRoute, bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	var r v1.AliasRoute
 	var candHash, fallHash, sideEffect sql.NullString
 	var updatedAt time.Time
-	err := s.db.QueryRow(s.rebind(`SELECT alias_uri, tool_name, primary_hash, candidate_hash, fallback_hash, mode, canary_weight, side_effect_level, updated_at FROM alias_routes WHERE alias_uri = ?`), aliasURI).
+	err := s.db.QueryRowContext(ctx, s.rebind(`SELECT alias_uri, tool_name, primary_hash, candidate_hash, fallback_hash, mode, canary_weight, side_effect_level, updated_at FROM alias_routes WHERE alias_uri = ?`), aliasURI).
 		Scan(&r.AliasURI, &r.ToolName, &r.PrimaryHash, &candHash, &fallHash, &r.Mode, &r.CanaryWeight, &sideEffect, &updatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return v1.AliasRoute{}, false, nil
+	}
 	if err != nil {
-		return v1.AliasRoute{}, false
+		return v1.AliasRoute{}, false, err
 	}
 	r.CandidateHash = candHash.String
 	r.FallbackHash = fallHash.String
 	r.SideEffect = v1.SideEffectLevel(sideEffect.String)
 	r.UpdatedAt = updatedAt.UTC()
-	return r, true
+	return r, true, nil
 }
 
 func (s *SQLStore) ListRoutes() []v1.AliasRoute {
-	rows, err := s.db.Query(`SELECT alias_uri, tool_name, primary_hash, candidate_hash, fallback_hash, mode, canary_weight, side_effect_level, updated_at FROM alias_routes ORDER BY alias_uri ASC`)
+	out, err := s.ListRoutesContext(context.Background())
 	if err != nil {
 		return nil
+	}
+	return out
+}
+
+func (s *SQLStore) ListRoutesErr() ([]v1.AliasRoute, error) {
+	return s.ListRoutesContext(context.Background())
+}
+
+func (s *SQLStore) ListRoutesContext(ctx context.Context) ([]v1.AliasRoute, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT alias_uri, tool_name, primary_hash, candidate_hash, fallback_hash, mode, canary_weight, side_effect_level, updated_at FROM alias_routes ORDER BY alias_uri ASC`)
+	if err != nil {
+		return nil, err
 	}
 	defer rows.Close()
 
@@ -506,8 +676,8 @@ func (s *SQLStore) ListRoutes() []v1.AliasRoute {
 		var r v1.AliasRoute
 		var candHash, fallHash, sideEffect sql.NullString
 		var updatedAt time.Time
-		if rows.Scan(&r.AliasURI, &r.ToolName, &r.PrimaryHash, &candHash, &fallHash, &r.Mode, &r.CanaryWeight, &sideEffect, &updatedAt) != nil {
-			continue
+		if err := rows.Scan(&r.AliasURI, &r.ToolName, &r.PrimaryHash, &candHash, &fallHash, &r.Mode, &r.CanaryWeight, &sideEffect, &updatedAt); err != nil {
+			return nil, err
 		}
 		r.CandidateHash = candHash.String
 		r.FallbackHash = fallHash.String
@@ -515,10 +685,10 @@ func (s *SQLStore) ListRoutes() []v1.AliasRoute {
 		r.UpdatedAt = updatedAt.UTC()
 		out = append(out, r)
 	}
-	if rows.Err() != nil {
-		return nil
+	if err := rows.Err(); err != nil {
+		return nil, err
 	}
-	return out
+	return out, nil
 }
 
 func (s *SQLStore) PutSnapshot(snap v1.ForensicSnapshot) error {
@@ -580,40 +750,81 @@ func scanSnapshot(scanner interface{ Scan(...any) error }) (v1.ForensicSnapshot,
 }
 
 func (s *SQLStore) GetSnapshot(incidentID string) (v1.ForensicSnapshot, bool) {
-	row := s.db.QueryRow(s.rebind(`SELECT incident_id, tool_name, failed_hash, error_signature, redacted_input_json, error_type, stack_trace, http_exchange_json, captured_at FROM forensic_snapshots WHERE incident_id = ?`), incidentID)
-	snap, err := scanSnapshot(row)
-	if err != nil {
+	snap, ok, err := s.GetSnapshotContext(context.Background(), incidentID)
+	if err != nil || !ok {
 		return v1.ForensicSnapshot{}, false
 	}
 	return snap, true
+}
+
+func (s *SQLStore) GetSnapshotContext(ctx context.Context, incidentID string) (v1.ForensicSnapshot, bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	row := s.db.QueryRowContext(ctx, s.rebind(`SELECT incident_id, tool_name, failed_hash, error_signature, redacted_input_json, error_type, stack_trace, http_exchange_json, captured_at FROM forensic_snapshots WHERE incident_id = ?`), incidentID)
+	snap, err := scanSnapshot(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return v1.ForensicSnapshot{}, false, nil
+	}
+	if err != nil {
+		return v1.ForensicSnapshot{}, false, err
+	}
+	return snap, true, nil
 }
 
 func (s *SQLStore) LatestSnapshotForHash(failedHash string) (v1.ForensicSnapshot, bool) {
-	row := s.db.QueryRow(s.rebind(`SELECT incident_id, tool_name, failed_hash, error_signature, redacted_input_json, error_type, stack_trace, http_exchange_json, captured_at FROM forensic_snapshots WHERE failed_hash = ? ORDER BY captured_at DESC LIMIT 1`), failedHash)
-	snap, err := scanSnapshot(row)
-	if err != nil {
+	snap, ok, err := s.LatestSnapshotForHashContext(context.Background(), failedHash)
+	if err != nil || !ok {
 		return v1.ForensicSnapshot{}, false
 	}
 	return snap, true
 }
 
+func (s *SQLStore) LatestSnapshotForHashContext(ctx context.Context, failedHash string) (v1.ForensicSnapshot, bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	row := s.db.QueryRowContext(ctx, s.rebind(`SELECT incident_id, tool_name, failed_hash, error_signature, redacted_input_json, error_type, stack_trace, http_exchange_json, captured_at FROM forensic_snapshots WHERE failed_hash = ? ORDER BY captured_at DESC LIMIT 1`), failedHash)
+	snap, err := scanSnapshot(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return v1.ForensicSnapshot{}, false, nil
+	}
+	if err != nil {
+		return v1.ForensicSnapshot{}, false, err
+	}
+	return snap, true, nil
+}
+
 func (s *SQLStore) ListSnapshots() []v1.ForensicSnapshot {
-	rows, err := s.db.Query(`SELECT incident_id, tool_name, failed_hash, error_signature, redacted_input_json, error_type, stack_trace, http_exchange_json, captured_at FROM forensic_snapshots ORDER BY captured_at DESC`)
+	out, err := s.ListSnapshotsContext(context.Background())
 	if err != nil {
 		return nil
+	}
+	return out
+}
+
+func (s *SQLStore) ListSnapshotsContext(ctx context.Context) ([]v1.ForensicSnapshot, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT incident_id, tool_name, failed_hash, error_signature, redacted_input_json, error_type, stack_trace, http_exchange_json, captured_at FROM forensic_snapshots ORDER BY captured_at DESC`)
+	if err != nil {
+		return nil, err
 	}
 	defer rows.Close()
 
 	var out []v1.ForensicSnapshot
 	for rows.Next() {
-		if snap, err := scanSnapshot(rows); err == nil {
-			out = append(out, snap)
+		snap, err := scanSnapshot(rows)
+		if err != nil {
+			return nil, err
 		}
+		out = append(out, snap)
 	}
-	if rows.Err() != nil {
-		return nil
+	if err := rows.Err(); err != nil {
+		return nil, err
 	}
-	return out
+	return out, nil
 }
 
 func (s *SQLStore) PutEvolutionRun(run v1.EvolutionRun) error {
@@ -674,31 +885,58 @@ func scanEvolutionRun(scanner interface{ Scan(...any) error }) (v1.EvolutionRun,
 }
 
 func (s *SQLStore) GetEvolutionRun(runID string) (v1.EvolutionRun, bool) {
-	row := s.db.QueryRow(s.rebind(`SELECT run_id, lock_key, tool_name, alias_uri, parent_hash, snapshot_id, state, attempt_count, candidate_hashes, processed_event_ids_json, last_feedback, created_at, updated_at FROM evolution_runs WHERE run_id = ?`), runID)
-	r, err := scanEvolutionRun(row)
-	if err != nil {
+	r, ok, err := s.GetEvolutionRunContext(context.Background(), runID)
+	if err != nil || !ok {
 		return v1.EvolutionRun{}, false
 	}
 	return r, true
 }
 
+func (s *SQLStore) GetEvolutionRunContext(ctx context.Context, runID string) (v1.EvolutionRun, bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	row := s.db.QueryRowContext(ctx, s.rebind(`SELECT run_id, lock_key, tool_name, alias_uri, parent_hash, snapshot_id, state, attempt_count, candidate_hashes, processed_event_ids_json, last_feedback, created_at, updated_at FROM evolution_runs WHERE run_id = ?`), runID)
+	r, err := scanEvolutionRun(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return v1.EvolutionRun{}, false, nil
+	}
+	if err != nil {
+		return v1.EvolutionRun{}, false, err
+	}
+	return r, true, nil
+}
+
 func (s *SQLStore) ListEvolutionRuns() []v1.EvolutionRun {
-	rows, err := s.db.Query(`SELECT run_id, lock_key, tool_name, alias_uri, parent_hash, snapshot_id, state, attempt_count, candidate_hashes, processed_event_ids_json, last_feedback, created_at, updated_at FROM evolution_runs ORDER BY created_at DESC`)
+	out, err := s.ListEvolutionRunsContext(context.Background())
 	if err != nil {
 		return nil
+	}
+	return out
+}
+
+func (s *SQLStore) ListEvolutionRunsContext(ctx context.Context) ([]v1.EvolutionRun, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT run_id, lock_key, tool_name, alias_uri, parent_hash, snapshot_id, state, attempt_count, candidate_hashes, processed_event_ids_json, last_feedback, created_at, updated_at FROM evolution_runs ORDER BY created_at DESC`)
+	if err != nil {
+		return nil, err
 	}
 	defer rows.Close()
 
 	var out []v1.EvolutionRun
 	for rows.Next() {
-		if r, err := scanEvolutionRun(rows); err == nil {
-			out = append(out, r)
+		r, err := scanEvolutionRun(rows)
+		if err != nil {
+			return nil, err
 		}
+		out = append(out, r)
 	}
-	if rows.Err() != nil {
-		return nil
+	if err := rows.Err(); err != nil {
+		return nil, err
 	}
-	return out
+	return out, nil
 }
 
 func (s *SQLStore) PutSkill(skill v1.SkillSpec) error {
@@ -722,39 +960,66 @@ func (s *SQLStore) PutSkill(skill v1.SkillSpec) error {
 }
 
 func (s *SQLStore) GetSkill(name string) (v1.SkillSpec, bool) {
-	var specJSON string
-	if err := s.db.QueryRow(s.rebind(`SELECT spec_json FROM skills WHERE name = ?`), name).Scan(&specJSON); err != nil {
-		return v1.SkillSpec{}, false
-	}
-	var sk v1.SkillSpec
-	if json.Unmarshal([]byte(specJSON), &sk) != nil {
+	sk, ok, err := s.GetSkillContext(context.Background(), name)
+	if err != nil || !ok {
 		return v1.SkillSpec{}, false
 	}
 	return sk, true
 }
 
+func (s *SQLStore) GetSkillContext(ctx context.Context, name string) (v1.SkillSpec, bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	var specJSON string
+	err := s.db.QueryRowContext(ctx, s.rebind(`SELECT spec_json FROM skills WHERE name = ?`), name).Scan(&specJSON)
+	if errors.Is(err, sql.ErrNoRows) {
+		return v1.SkillSpec{}, false, nil
+	}
+	if err != nil {
+		return v1.SkillSpec{}, false, err
+	}
+	var sk v1.SkillSpec
+	if err := json.Unmarshal([]byte(specJSON), &sk); err != nil {
+		return v1.SkillSpec{}, false, err
+	}
+	return sk, true, nil
+}
+
 func (s *SQLStore) ListSkills() []v1.SkillSpec {
-	rows, err := s.db.Query(`SELECT spec_json FROM skills ORDER BY name ASC`)
+	out, err := s.ListSkillsContext(context.Background())
 	if err != nil {
 		return nil
+	}
+	return out
+}
+
+func (s *SQLStore) ListSkillsContext(ctx context.Context) ([]v1.SkillSpec, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT spec_json FROM skills ORDER BY name ASC`)
+	if err != nil {
+		return nil, err
 	}
 	defer rows.Close()
 
 	var out []v1.SkillSpec
 	for rows.Next() {
 		var specJSON string
-		if rows.Scan(&specJSON) != nil {
-			continue
+		if err := rows.Scan(&specJSON); err != nil {
+			return nil, err
 		}
 		var sk v1.SkillSpec
-		if json.Unmarshal([]byte(specJSON), &sk) == nil {
-			out = append(out, sk)
+		if err := json.Unmarshal([]byte(specJSON), &sk); err != nil {
+			return nil, err
 		}
+		out = append(out, sk)
 	}
-	if rows.Err() != nil {
-		return nil
+	if err := rows.Err(); err != nil {
+		return nil, err
 	}
-	return out
+	return out, nil
 }
 
 func scanOutboxRecord(scanner interface{ Scan(...any) error }) (OutboxRecord, error) {
@@ -784,44 +1049,20 @@ func scanOutboxRecord(scanner interface{ Scan(...any) error }) (OutboxRecord, er
 }
 
 func (s *SQLStore) ListOutbox() []OutboxRecord {
-	rows, err := s.db.Query(`SELECT payload_json, status, retry_count, last_error, next_attempt_at, created_at, updated_at, dispatched_at FROM outbox_events ORDER BY created_at ASC, event_id ASC`)
+	out, err := s.ListOutboxContext(context.Background())
 	if err != nil {
-		return nil
-	}
-	defer rows.Close()
-
-	var out []OutboxRecord
-	for rows.Next() {
-		if rec, err := scanOutboxRecord(rows); err == nil {
-			out = append(out, rec)
-		}
-	}
-	if rows.Err() != nil {
 		return nil
 	}
 	return out
 }
 
-func (s *SQLStore) GetOutbox(eventID string) (OutboxRecord, bool) {
-	row := s.db.QueryRow(s.rebind(`SELECT payload_json, status, retry_count, last_error, next_attempt_at, created_at, updated_at, dispatched_at FROM outbox_events WHERE event_id = ?`), eventID)
-	rec, err := scanOutboxRecord(row)
-	if err != nil {
-		return OutboxRecord{}, false
+func (s *SQLStore) ListOutboxContext(ctx context.Context) ([]OutboxRecord, error) {
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	return rec, true
-}
-
-func (s *SQLStore) ListPendingOutbox(now time.Time) []OutboxRecord {
-	nowUTC := now.UTC()
-	var q string
-	if s.dialect == DialectPostgres {
-		q = `SELECT payload_json, status, retry_count, last_error, next_attempt_at, created_at, updated_at, dispatched_at FROM outbox_events WHERE status = ? AND (next_attempt_at IS NULL OR next_attempt_at <= ?) AND (claimed_until IS NULL OR claimed_until <= NOW()) ORDER BY created_at ASC, event_id ASC`
-	} else {
-		q = `SELECT payload_json, status, retry_count, last_error, next_attempt_at, created_at, updated_at, dispatched_at FROM outbox_events WHERE status = ? AND (next_attempt_at IS NULL OR next_attempt_at <= ?) AND (claimed_until IS NULL OR julianday(claimed_until) <= julianday('now')) ORDER BY created_at ASC, event_id ASC`
-	}
-	rows, err := s.db.Query(s.rebind(q), OutboxStatusPending, nowUTC)
+	rows, err := s.db.QueryContext(ctx, `SELECT payload_json, status, retry_count, last_error, next_attempt_at, created_at, updated_at, dispatched_at FROM outbox_events ORDER BY created_at ASC, event_id ASC`)
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	defer rows.Close()
 
@@ -829,14 +1070,76 @@ func (s *SQLStore) ListPendingOutbox(now time.Time) []OutboxRecord {
 	for rows.Next() {
 		rec, err := scanOutboxRecord(rows)
 		if err != nil {
-			continue
+			return nil, err
 		}
 		out = append(out, rec)
 	}
-	if rows.Err() != nil {
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (s *SQLStore) GetOutbox(eventID string) (OutboxRecord, bool) {
+	rec, ok, err := s.GetOutboxContext(context.Background(), eventID)
+	if err != nil || !ok {
+		return OutboxRecord{}, false
+	}
+	return rec, true
+}
+
+func (s *SQLStore) GetOutboxContext(ctx context.Context, eventID string) (OutboxRecord, bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	row := s.db.QueryRowContext(ctx, s.rebind(`SELECT payload_json, status, retry_count, last_error, next_attempt_at, created_at, updated_at, dispatched_at FROM outbox_events WHERE event_id = ?`), eventID)
+	rec, err := scanOutboxRecord(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return OutboxRecord{}, false, nil
+	}
+	if err != nil {
+		return OutboxRecord{}, false, err
+	}
+	return rec, true, nil
+}
+
+func (s *SQLStore) ListPendingOutbox(now time.Time) []OutboxRecord {
+	out, err := s.ListPendingOutboxContext(context.Background(), now)
+	if err != nil {
 		return nil
 	}
 	return out
+}
+
+func (s *SQLStore) ListPendingOutboxContext(ctx context.Context, now time.Time) ([]OutboxRecord, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	nowUTC := now.UTC()
+	var q string
+	if s.dialect == DialectPostgres {
+		q = `SELECT payload_json, status, retry_count, last_error, next_attempt_at, created_at, updated_at, dispatched_at FROM outbox_events WHERE status = ? AND (next_attempt_at IS NULL OR next_attempt_at <= ?) AND (claimed_until IS NULL OR claimed_until <= NOW()) ORDER BY created_at ASC, event_id ASC`
+	} else {
+		q = `SELECT payload_json, status, retry_count, last_error, next_attempt_at, created_at, updated_at, dispatched_at FROM outbox_events WHERE status = ? AND (next_attempt_at IS NULL OR next_attempt_at <= ?) AND (claimed_until IS NULL OR julianday(claimed_until) <= julianday('now')) ORDER BY created_at ASC, event_id ASC`
+	}
+	rows, err := s.db.QueryContext(ctx, s.rebind(q), OutboxStatusPending, nowUTC)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []OutboxRecord
+	for rows.Next() {
+		rec, err := scanOutboxRecord(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, rec)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 func (s *SQLStore) TryClaimOutbox(eventID string, ttl time.Duration) bool {
@@ -1049,41 +1352,68 @@ func (s *SQLStore) PutVCRCassette(c v1.VCRCassette) error {
 }
 
 func (s *SQLStore) GetVCRCassette(key string) (v1.VCRCassette, bool) {
-	if strings.TrimSpace(key) == "" {
-		return v1.VCRCassette{}, false
-	}
-	var raw string
-	if err := s.db.QueryRow(s.rebind(`SELECT cassette_json FROM vcr_cassettes WHERE cassette_key = ?`), key).Scan(&raw); err != nil {
-		return v1.VCRCassette{}, false
-	}
-	var c v1.VCRCassette
-	if json.Unmarshal([]byte(raw), &c) != nil {
+	c, ok, err := s.GetVCRCassetteContext(context.Background(), key)
+	if err != nil || !ok {
 		return v1.VCRCassette{}, false
 	}
 	return c, true
 }
 
+func (s *SQLStore) GetVCRCassetteContext(ctx context.Context, key string) (v1.VCRCassette, bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if strings.TrimSpace(key) == "" {
+		return v1.VCRCassette{}, false, nil
+	}
+	var raw string
+	err := s.db.QueryRowContext(ctx, s.rebind(`SELECT cassette_json FROM vcr_cassettes WHERE cassette_key = ?`), key).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return v1.VCRCassette{}, false, nil
+	}
+	if err != nil {
+		return v1.VCRCassette{}, false, err
+	}
+	var c v1.VCRCassette
+	if err := json.Unmarshal([]byte(raw), &c); err != nil {
+		return v1.VCRCassette{}, false, err
+	}
+	return c, true, nil
+}
+
 func (s *SQLStore) ListVCRCassettes() []v1.VCRCassette {
-	rows, err := s.db.Query(`SELECT cassette_json FROM vcr_cassettes ORDER BY cassette_key ASC`)
+	out, err := s.ListVCRCassettesContext(context.Background())
 	if err != nil {
 		return nil
+	}
+	return out
+}
+
+func (s *SQLStore) ListVCRCassettesContext(ctx context.Context) ([]v1.VCRCassette, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT cassette_json FROM vcr_cassettes ORDER BY cassette_key ASC`)
+	if err != nil {
+		return nil, err
 	}
 	defer rows.Close()
 	var out []v1.VCRCassette
 	for rows.Next() {
 		var raw string
-		if rows.Scan(&raw) != nil {
-			continue
+		if err := rows.Scan(&raw); err != nil {
+			return nil, err
 		}
 		var c v1.VCRCassette
-		if json.Unmarshal([]byte(raw), &c) == nil {
-			out = append(out, c)
+		if err := json.Unmarshal([]byte(raw), &c); err != nil {
+			return nil, err
 		}
+		out = append(out, c)
 	}
-	if rows.Err() != nil {
-		return nil
+	if err := rows.Err(); err != nil {
+		return nil, err
 	}
-	return out
+	return out, nil
 }
 
 func (s *SQLStore) DeleteVCRCassette(key string) error {
@@ -1110,6 +1440,10 @@ func (s *SQLStore) PutApproval(req v1.ApprovalRequest) error {
 		id, tool_name, alias_uri, target_hash, action, status, approval_json, created_at
 	) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 	ON CONFLICT(id) DO UPDATE SET
+		tool_name = excluded.tool_name,
+		alias_uri = excluded.alias_uri,
+		target_hash = excluded.target_hash,
+		action = excluded.action,
 		status = excluded.status,
 		approval_json = excluded.approval_json`),
 		cp.ID, cp.ToolName, cp.AliasURI, cp.TargetHash, cp.Action, cp.Status, string(raw), cp.CreatedAt.UTC(),
@@ -1117,42 +1451,122 @@ func (s *SQLStore) PutApproval(req v1.ApprovalRequest) error {
 	return err
 }
 
+func (s *SQLStore) UpdateApprovalCAS(expectedStatus string, updated v1.ApprovalRequest) error {
+	return s.UpdateApprovalCASContext(context.Background(), expectedStatus, updated)
+}
+
+func (s *SQLStore) UpdateApprovalCASContext(ctx context.Context, expectedStatus string, updated v1.ApprovalRequest) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if strings.TrimSpace(updated.ID) == "" {
+		return errors.New("approval id is required")
+	}
+	if strings.TrimSpace(expectedStatus) == "" {
+		return errors.New("expected approval status is required")
+	}
+	cp := cloneApprovalRequest(updated)
+	if cp.CreatedAt.IsZero() {
+		cp.CreatedAt = time.Now().UTC()
+	}
+	raw, err := json.Marshal(cp)
+	if err != nil {
+		return err
+	}
+	res, err := s.db.ExecContext(ctx, s.rebind(`UPDATE approvals SET
+		tool_name = ?,
+		alias_uri = ?,
+		target_hash = ?,
+		action = ?,
+		status = ?,
+		approval_json = ?
+	WHERE id = ? AND status = ?`),
+		cp.ToolName, cp.AliasURI, cp.TargetHash, cp.Action, cp.Status, string(raw), cp.ID, expectedStatus,
+	)
+	if err != nil {
+		return err
+	}
+	aff, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("check approval CAS rows affected: %w", err)
+	}
+	if aff == 0 {
+		return ErrApprovalConflict
+	}
+	return nil
+}
+
 func (s *SQLStore) GetApproval(id string) (v1.ApprovalRequest, bool) {
-	if strings.TrimSpace(id) == "" {
-		return v1.ApprovalRequest{}, false
-	}
-	var raw string
-	if err := s.db.QueryRow(s.rebind(`SELECT approval_json FROM approvals WHERE id = ?`), id).Scan(&raw); err != nil {
-		return v1.ApprovalRequest{}, false
-	}
-	var ap v1.ApprovalRequest
-	if json.Unmarshal([]byte(raw), &ap) != nil {
+	ap, ok, err := s.GetApprovalContext(context.Background(), id)
+	if err != nil || !ok {
 		return v1.ApprovalRequest{}, false
 	}
 	return ap, true
 }
 
+func (s *SQLStore) GetApprovalErr(id string) (v1.ApprovalRequest, bool, error) {
+	return s.GetApprovalContext(context.Background(), id)
+}
+
+func (s *SQLStore) GetApprovalContext(ctx context.Context, id string) (v1.ApprovalRequest, bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if strings.TrimSpace(id) == "" {
+		return v1.ApprovalRequest{}, false, nil
+	}
+	var raw string
+	err := s.db.QueryRowContext(ctx, s.rebind(`SELECT approval_json FROM approvals WHERE id = ?`), id).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return v1.ApprovalRequest{}, false, nil
+	}
+	if err != nil {
+		return v1.ApprovalRequest{}, false, err
+	}
+	var ap v1.ApprovalRequest
+	if err := json.Unmarshal([]byte(raw), &ap); err != nil {
+		return v1.ApprovalRequest{}, false, err
+	}
+	return ap, true, nil
+}
+
 func (s *SQLStore) ListApprovals() []v1.ApprovalRequest {
-	rows, err := s.db.Query(`SELECT approval_json FROM approvals ORDER BY created_at DESC`)
+	out, err := s.ListApprovalsContext(context.Background())
 	if err != nil {
 		return nil
+	}
+	return out
+}
+
+func (s *SQLStore) ListApprovalsErr() ([]v1.ApprovalRequest, error) {
+	return s.ListApprovalsContext(context.Background())
+}
+
+func (s *SQLStore) ListApprovalsContext(ctx context.Context) ([]v1.ApprovalRequest, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT approval_json FROM approvals ORDER BY created_at DESC`)
+	if err != nil {
+		return nil, err
 	}
 	defer rows.Close()
 	var out []v1.ApprovalRequest
 	for rows.Next() {
 		var raw string
-		if rows.Scan(&raw) != nil {
-			continue
+		if err := rows.Scan(&raw); err != nil {
+			return nil, err
 		}
 		var ap v1.ApprovalRequest
-		if json.Unmarshal([]byte(raw), &ap) == nil {
-			out = append(out, ap)
+		if err := json.Unmarshal([]byte(raw), &ap); err != nil {
+			return nil, err
 		}
+		out = append(out, ap)
 	}
-	if rows.Err() != nil {
-		return nil
+	if err := rows.Err(); err != nil {
+		return nil, err
 	}
-	return out
+	return out, nil
 }
 
 func (s *SQLStore) DeleteArtifact(contentHash string) error {

@@ -194,6 +194,23 @@ func (s *RemoteStore) UpdateArtifactStateWithOutboxClaim(contentHash string, to 
 	return rec, nil
 }
 
+func (s *RemoteStore) RecordAttestation(contentHash string, expectedState model.ArtifactState, att v1.Attestation) error {
+	if strings.TrimSpace(contentHash) == "" {
+		return errors.New("content_hash is required")
+	}
+	status, msg, err := s.caller.doJSON(context.Background(), http.MethodPost, "/v1/internal/store/artifacts/"+url.PathEscape(contentHash)+"/attestations", recordAttestationReq{
+		ExpectedState: expectedState,
+		Attestation:   att,
+	}, nil)
+	if err != nil {
+		if status == http.StatusConflict {
+			return fmt.Errorf("%w: %s", store.ErrArtifactTransitionConflict, msg)
+		}
+		return err
+	}
+	return nil
+}
+
 func (s *RemoteStore) ListAttestations(contentHash string) []v1.Attestation {
 	if strings.TrimSpace(contentHash) == "" {
 		return nil
@@ -480,25 +497,61 @@ func (s *RemoteStore) PutApproval(req v1.ApprovalRequest) error {
 }
 
 func (s *RemoteStore) GetApproval(id string) (v1.ApprovalRequest, bool) {
-	if strings.TrimSpace(id) == "" {
-		return v1.ApprovalRequest{}, false
-	}
-	var ap v1.ApprovalRequest
-	status, _, err := s.caller.doJSON(context.Background(), http.MethodGet, "/v1/internal/store/approvals/"+url.PathEscape(id), nil, &ap)
-	if err != nil || status == http.StatusNotFound {
+	ap, ok, err := s.GetApprovalErr(id)
+	if err != nil || !ok {
 		return v1.ApprovalRequest{}, false
 	}
 	return ap, true
 }
 
+func (s *RemoteStore) GetApprovalErr(id string) (v1.ApprovalRequest, bool, error) {
+	if strings.TrimSpace(id) == "" {
+		return v1.ApprovalRequest{}, false, nil
+	}
+	var ap v1.ApprovalRequest
+	status, _, err := s.caller.doJSON(context.Background(), http.MethodGet, "/v1/internal/store/approvals/"+url.PathEscape(id), nil, &ap)
+	if status == http.StatusNotFound {
+		return v1.ApprovalRequest{}, false, nil
+	}
+	if err != nil {
+		return v1.ApprovalRequest{}, false, err
+	}
+	return ap, true, nil
+}
+
 func (s *RemoteStore) ListApprovals() []v1.ApprovalRequest {
+	out, err := s.ListApprovalsErr()
+	if err != nil {
+		return nil
+	}
+	return out
+}
+
+func (s *RemoteStore) ListApprovalsErr() ([]v1.ApprovalRequest, error) {
 	var resp struct {
 		Approvals []v1.ApprovalRequest `json:"approvals"`
 	}
 	if _, _, err := s.caller.doJSON(context.Background(), http.MethodGet, "/v1/internal/store/approvals", nil, &resp); err != nil {
-		return nil
+		return nil, err
 	}
-	return resp.Approvals
+	return resp.Approvals, nil
+}
+
+func (s *RemoteStore) UpdateApprovalCAS(expectedStatus string, updated v1.ApprovalRequest) error {
+	if strings.TrimSpace(updated.ID) == "" {
+		return errors.New("approval id is required")
+	}
+	status, msg, err := s.caller.doJSON(context.Background(), http.MethodPut, "/v1/internal/store/approvals/"+url.PathEscape(updated.ID)+"/cas", approvalCASReq{
+		ExpectedStatus: expectedStatus,
+		Approval:       updated,
+	}, nil)
+	if err != nil {
+		if status == http.StatusConflict {
+			return fmt.Errorf("%w: %s", store.ErrApprovalConflict, msg)
+		}
+		return err
+	}
+	return nil
 }
 
 func (s *RemoteStore) DeleteArtifact(contentHash string) error {

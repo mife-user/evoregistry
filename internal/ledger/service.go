@@ -225,6 +225,36 @@ func (s *Service) TransitionWithAttestation(
 	return rec, nil
 }
 
+// RecordAttestation 在保持制品预期状态不变的前提下追加证明记录（用于 ArtifactTesting 审批门禁等场景）。
+func (s *Service) RecordAttestation(
+	ctx context.Context,
+	contentHash string,
+	expectedState model.ArtifactState,
+	att v1.Attestation,
+) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if att.ID == "" {
+		att.ID = newAttestationID()
+	}
+	if att.IssuedAt.IsZero() {
+		att.IssuedAt = time.Now().UTC()
+	}
+	att.ContentHash = contentHash
+	if ar, ok := s.store.(store.AttestationRecorder); ok {
+		return ar.RecordAttestation(contentHash, expectedState, att)
+	}
+	rec, found := s.store.GetArtifact(contentHash)
+	if !found {
+		return fmt.Errorf("artifact %s not found", contentHash)
+	}
+	if expectedState != "" && rec.State != expectedState {
+		return fmt.Errorf("%w: artifact %s in state %s, want %s", store.ErrArtifactTransitionConflict, contentHash, rec.State, expectedState)
+	}
+	return fmt.Errorf("store does not support RecordAttestation for %s", contentHash)
+}
+
 // ValidateSkillReferences 强制校验 Skill DAG 仅可引用语义别名 (@Alias)，严禁硬编码底层哈希。
 func ValidateSkillReferences(skill v1.SkillSpec) error {
 	for _, n := range skill.Nodes {

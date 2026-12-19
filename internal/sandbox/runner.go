@@ -216,8 +216,18 @@ func (r *Runner) HandleAuditPassed(ctx context.Context, evt cloudevents.Event) e
 	}
 
 	// D5 门禁：若存在待审批安全清单工单，或为 non_idempotent 写工具，则在人工审批通过前阻断进入 ArtifactActive
+	var approvals []v1.ApprovalRequest
+	if ext, ok := r.store.(store.ApprovalStoreExt); ok {
+		var listErr error
+		approvals, listErr = ext.ListApprovalsErr()
+		if listErr != nil {
+			return fmt.Errorf("list approvals for D5 security gate: %w", listErr)
+		}
+	} else {
+		approvals = r.store.ListApprovals()
+	}
 	var pendingSecApproval bool
-	for _, ap := range r.store.ListApprovals() {
+	for _, ap := range approvals {
 		if ap.TargetHash == contentHash && ap.Action == "approve_security_manifest" && ap.Status == "pending" {
 			pendingSecApproval = true
 			break
@@ -237,10 +247,8 @@ func (r *Runner) HandleAuditPassed(ctx context.Context, evt cloudevents.Event) e
 			},
 			IssuedBy: "evoregistry-sandbox",
 		}
-		if _, err := r.ledger.TransitionWithAttestation(ctx, contentHash, model.ArtifactTesting, att, nil); err != nil {
-			if !errors.Is(err, store.ErrArtifactTransitionConflict) {
-				return err
-			}
+		if err := r.ledger.RecordAttestation(ctx, contentHash, model.ArtifactTesting, *att); err != nil {
+			return err
 		}
 		if bus := r.getBus(); bus != nil && pendingApproval != nil {
 			_ = bus.Publish(ctx, cloudevents.NewEvent(

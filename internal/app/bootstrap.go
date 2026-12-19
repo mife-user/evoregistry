@@ -2138,7 +2138,11 @@ func (a *Application) Handler() http.Handler {
 		}
 		a.approvalMu.Lock()
 		defer a.approvalMu.Unlock()
-		ap, ok := a.Store.GetApproval(r.PathValue("id"))
+		ap, ok, apErr := getApprovalFailClosed(a.Store, r.PathValue("id"))
+		if apErr != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": apErr.Error()})
+			return
+		}
 		if !ok {
 			if a.Authz != nil && a.Authz.Enabled() {
 				if _, err := a.Authz.Authenticate(r); err != nil {
@@ -2190,7 +2194,11 @@ func (a *Application) Handler() http.Handler {
 		ap.ReviewedBy = reviewer
 		ap.Comment = req.Comment
 		ap.ReviewedAt = &now
-		if err := a.Store.PutApproval(ap); err != nil {
+		if err := updateApprovalPendingCAS(a.Store, ap); err != nil {
+			if errors.Is(err, store.ErrApprovalConflict) {
+				writeJSON(w, http.StatusConflict, map[string]any{"error": fmt.Sprintf("approval %s is no longer pending", ap.ID)})
+				return
+			}
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 			return
 		}
@@ -2205,35 +2213,45 @@ func (a *Application) Handler() http.Handler {
 				updatedRoute = &rt
 			}
 		case "approve_security_manifest":
-			if ap.TargetHash != "" && !hasOtherPendingApproval(a.Store, ap.TargetHash, ap.ID) {
-				if rec, exists := a.Store.GetArtifact(ap.TargetHash); exists && rec.State == model.ArtifactTesting {
-					att := &v1.Attestation{
-						ContentHash: ap.TargetHash,
-						Stage:       "security_manifest_approval",
-						Verdict:     "approved",
-						Summary:     "security_manifest change approved by " + reviewer,
-						IssuedBy:    reviewer,
+			if ap.TargetHash != "" {
+				blocked, blkErr := hasOtherPendingApproval(a.Store, ap.TargetHash, ap.ID)
+				if blkErr != nil {
+					routeErr = blkErr
+				} else if !blocked {
+					if rec, exists := a.Store.GetArtifact(ap.TargetHash); exists && rec.State == model.ArtifactTesting {
+						att := &v1.Attestation{
+							ContentHash: ap.TargetHash,
+							Stage:       "security_manifest_approval",
+							Verdict:     "approved",
+							Summary:     "security_manifest change approved by " + reviewer,
+							IssuedBy:    reviewer,
+						}
+						_, routeErr = a.Ledger.TransitionWithAttestation(r.Context(), ap.TargetHash, model.ArtifactActive, att, nil)
 					}
-					_, routeErr = a.Ledger.TransitionWithAttestation(r.Context(), ap.TargetHash, model.ArtifactActive, att, nil)
 				}
 			}
 		default: // promote_write_tool
 			canRollout := false
-			if ap.TargetHash != "" && !hasOtherPendingApproval(a.Store, ap.TargetHash, ap.ID) {
-				if rec, exists := a.Store.GetArtifact(ap.TargetHash); exists {
-					if rec.State == model.ArtifactTesting {
-						att := &v1.Attestation{
-							ContentHash: ap.TargetHash,
-							Stage:       "write_tool_approval",
-							Verdict:     "approved",
-							Summary:     "non_idempotent write tool approved by " + reviewer,
-							IssuedBy:    reviewer,
-						}
-						if _, routeErr = a.Ledger.TransitionWithAttestation(r.Context(), ap.TargetHash, model.ArtifactActive, att, nil); routeErr == nil {
+			if ap.TargetHash != "" {
+				blocked, blkErr := hasOtherPendingApproval(a.Store, ap.TargetHash, ap.ID)
+				if blkErr != nil {
+					routeErr = blkErr
+				} else if !blocked {
+					if rec, exists := a.Store.GetArtifact(ap.TargetHash); exists {
+						if rec.State == model.ArtifactTesting {
+							att := &v1.Attestation{
+								ContentHash: ap.TargetHash,
+								Stage:       "write_tool_approval",
+								Verdict:     "approved",
+								Summary:     "non_idempotent write tool approved by " + reviewer,
+								IssuedBy:    reviewer,
+							}
+							if _, routeErr = a.Ledger.TransitionWithAttestation(r.Context(), ap.TargetHash, model.ArtifactActive, att, nil); routeErr == nil {
+								canRollout = true
+							}
+						} else if rec.State == model.ArtifactActive {
 							canRollout = true
 						}
-					} else if rec.State == model.ArtifactActive {
-						canRollout = true
 					}
 				}
 			}
@@ -2252,7 +2270,9 @@ func (a *Application) Handler() http.Handler {
 			}
 		}
 		if routeErr != nil {
-			_ = a.Store.PutApproval(prevAp)
+			if rbErr := a.Store.PutApproval(prevAp); rbErr != nil {
+				slog.Error("failed to rollback approval after route/ledger error", "approval_id", ap.ID, "error", rbErr)
+			}
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": routeErr.Error()})
 			return
 		}
@@ -2293,7 +2313,11 @@ func (a *Application) Handler() http.Handler {
 		}
 		a.approvalMu.Lock()
 		defer a.approvalMu.Unlock()
-		ap, ok := a.Store.GetApproval(r.PathValue("id"))
+		ap, ok, apErr := getApprovalFailClosed(a.Store, r.PathValue("id"))
+		if apErr != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": apErr.Error()})
+			return
+		}
 		if !ok {
 			if a.Authz != nil && a.Authz.Enabled() {
 				if _, err := a.Authz.Authenticate(r); err != nil {
@@ -2342,7 +2366,11 @@ func (a *Application) Handler() http.Handler {
 		ap.ReviewedBy = reviewer
 		ap.Comment = req.Comment
 		ap.ReviewedAt = &now
-		if err := a.Store.PutApproval(ap); err != nil {
+		if err := updateApprovalPendingCAS(a.Store, ap); err != nil {
+			if errors.Is(err, store.ErrApprovalConflict) {
+				writeJSON(w, http.StatusConflict, map[string]any{"error": fmt.Sprintf("approval %s is no longer pending", ap.ID)})
+				return
+			}
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 			return
 		}
@@ -2449,9 +2477,14 @@ func (a *Application) Handler() http.Handler {
 		}
 		a.approvalMu.Lock()
 		defer a.approvalMu.Unlock()
-		// SoD：检查待审批 unquarantine 工单不可自提自批
+		// SoD：检查待审批 unquarantine 工单不可自提自批（Fail-Closed）
 		if a.Authz != nil && a.Authz.Enabled() {
-			for _, ap := range a.Store.ListApprovals() {
+			approvals, listErr := listApprovalsFailClosed(a.Store)
+			if listErr != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": listErr.Error()})
+				return
+			}
+			for _, ap := range approvals {
 				if ap.Status == "pending" && ap.Action == "unquarantine" && ap.AliasURI == req.AliasURI &&
 					ap.RequestedBy != "" && strings.EqualFold(ap.RequestedBy, p.ID) {
 					a.recordAudit(p, routeNS, "route.unquarantine", req.AliasURI, "denied", map[string]any{"reason": "self-approval forbidden (SoD)"})
@@ -2988,21 +3021,48 @@ func authErrStatus(err error) int {
 	return http.StatusUnauthorized
 }
 
-func hasOtherPendingApproval(st store.Store, targetHash, excludeID string) bool {
-	if st == nil || targetHash == "" {
-		return false
+func getApprovalFailClosed(st store.Store, id string) (v1.ApprovalRequest, bool, error) {
+	if ext, ok := st.(store.ApprovalStoreExt); ok {
+		return ext.GetApprovalErr(id)
 	}
-	for _, ap := range st.ListApprovals() {
+	ap, found := st.GetApproval(id)
+	return ap, found, nil
+}
+
+func listApprovalsFailClosed(st store.Store) ([]v1.ApprovalRequest, error) {
+	if ext, ok := st.(store.ApprovalStoreExt); ok {
+		return ext.ListApprovalsErr()
+	}
+	return st.ListApprovals(), nil
+}
+
+func updateApprovalPendingCAS(st store.Store, ap v1.ApprovalRequest) error {
+	if ext, ok := st.(store.ApprovalStoreExt); ok {
+		return ext.UpdateApprovalCAS("pending", ap)
+	}
+	return st.PutApproval(ap)
+}
+
+func hasOtherPendingApproval(st store.Store, targetHash, excludeID string) (bool, error) {
+	if st == nil || targetHash == "" {
+		return false, nil
+	}
+	approvals, err := listApprovalsFailClosed(st)
+	if err != nil {
+		// Fail-Closed：读取审批列表失败时阻断上线
+		return true, err
+	}
+	for _, ap := range approvals {
 		if ap.ID == excludeID {
 			continue
 		}
 		// 同时拦截 pending 和 rejected 阻断工单，防止拒审后被另一角色绕过 D5 上线
 		if ap.TargetHash == targetHash && (ap.Status == "pending" || ap.Status == "rejected") &&
 			(ap.Action == "approve_security_manifest" || ap.Action == "promote_write_tool") {
-			return true
+			return true, nil
 		}
 	}
-	return false
+	return false, nil
 }
 
 func (a *Application) wrapMCPAuth(next http.Handler) http.Handler {

@@ -1317,16 +1317,26 @@ func (s *EmbeddedStore) PutApproval(req v1.ApprovalRequest) error {
 }
 
 func (s *EmbeddedStore) GetApproval(id string) (v1.ApprovalRequest, bool) {
+	ap, ok, _ := s.GetApprovalErr(id)
+	return ap, ok
+}
+
+func (s *EmbeddedStore) GetApprovalErr(id string) (v1.ApprovalRequest, bool, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	ap, ok := s.approvals[id]
 	if !ok {
-		return v1.ApprovalRequest{}, false
+		return v1.ApprovalRequest{}, false, nil
 	}
-	return cloneApprovalRequest(ap), true
+	return cloneApprovalRequest(ap), true, nil
 }
 
 func (s *EmbeddedStore) ListApprovals() []v1.ApprovalRequest {
+	out, _ := s.ListApprovalsErr()
+	return out
+}
+
+func (s *EmbeddedStore) ListApprovalsErr() ([]v1.ApprovalRequest, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	out := make([]v1.ApprovalRequest, 0, len(s.approvals))
@@ -1336,7 +1346,58 @@ func (s *EmbeddedStore) ListApprovals() []v1.ApprovalRequest {
 	sort.Slice(out, func(i, j int) bool {
 		return out[i].CreatedAt.After(out[j].CreatedAt)
 	})
-	return out
+	return out, nil
+}
+
+func (s *EmbeddedStore) UpdateApprovalCAS(expectedStatus string, updated v1.ApprovalRequest) error {
+	if strings.TrimSpace(updated.ID) == "" {
+		return errors.New("approval id is required")
+	}
+	if strings.TrimSpace(expectedStatus) == "" {
+		return errors.New("expected approval status is required")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cur, ok := s.approvals[updated.ID]
+	if !ok || cur.Status != expectedStatus {
+		return ErrApprovalConflict
+	}
+	cp := cloneApprovalRequest(updated)
+	if cp.CreatedAt.IsZero() {
+		cp.CreatedAt = cur.CreatedAt
+	}
+	if err := s.commitDeltaLocked(walRecord{kind: "approval", payload: cp}); err != nil {
+		return err
+	}
+	s.approvals[cp.ID] = cp
+	s.maybeAutoCompactLocked()
+	return nil
+}
+
+func (s *EmbeddedStore) RecordAttestation(contentHash string, expectedState model.ArtifactState, att v1.Attestation) error {
+	if strings.TrimSpace(contentHash) == "" {
+		return errors.New("content_hash is required")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rec, ok := s.artifacts[contentHash]
+	if !ok {
+		return fmt.Errorf("artifact %s not found", contentHash)
+	}
+	if expectedState != "" && rec.State != expectedState {
+		return fmt.Errorf("%w: artifact %s in state %s, want %s", ErrArtifactTransitionConflict, contentHash, rec.State, expectedState)
+	}
+	cp := cloneAttestation(att)
+	cp.ContentHash = contentHash
+	if cp.IssuedAt.IsZero() {
+		cp.IssuedAt = time.Now().UTC()
+	}
+	if err := s.commitDeltaLocked(walRecord{kind: "attestation", payload: cp}); err != nil {
+		return err
+	}
+	s.attestations[contentHash] = append(s.attestations[contentHash], cp)
+	s.maybeAutoCompactLocked()
+	return nil
 }
 
 func (s *EmbeddedStore) DeleteArtifact(contentHash string) error {

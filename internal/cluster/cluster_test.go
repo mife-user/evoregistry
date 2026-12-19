@@ -659,4 +659,36 @@ func TestClusterFencedOutboxHardening(t *testing.T) {
 	if rs.TryClaimOutboxOwned(evtU.ID, "owner-other", time.Second) {
 		t.Fatal("owner-other must not steal UpdateArtifactStateWithOutboxClaim lease")
 	}
+
+	// 5. H2-07: ApprovalStoreExt CAS & RecordAttestation over cluster RPC
+	ap := v1.ApprovalRequest{ID: "cl-apr-1", ToolName: "tool:cl", Action: "promote_write_tool", Status: "pending"}
+	if err := rs.PutApproval(ap); err != nil {
+		t.Fatal(err)
+	}
+	ap.Status = "approved"
+	if err := rs.UpdateApprovalCAS("pending", ap); err != nil {
+		t.Fatalf("RemoteStore UpdateApprovalCAS failed: %v", err)
+	}
+	if err := rs.UpdateApprovalCAS("pending", ap); !errors.Is(err, store.ErrApprovalConflict) {
+		t.Fatalf("expected ErrApprovalConflict via cluster RPC, got %v", err)
+	}
+	if got, ok, err := rs.GetApprovalErr("cl-apr-1"); err != nil || !ok || got.Status != "approved" {
+		t.Fatalf("RemoteStore GetApprovalErr mismatch: ok=%v err=%v ap=%+v", ok, err, got)
+	}
+	if list, err := rs.ListApprovalsErr(); err != nil || len(list) != 1 {
+		t.Fatalf("RemoteStore ListApprovalsErr mismatch: err=%v len=%d", err, len(list))
+	}
+	artT := v1.ToolArtifact{Name: "tool:clt", ContentHash: "sha256:clt1", ActorRole: v1.ActorHuman, CreatedBy: "h"}
+	if err := rs.PutArtifact(store.ArtifactRecord{Artifact: artT, State: model.ArtifactTesting}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := rs.RecordAttestation(artT.ContentHash, model.ArtifactTesting, v1.Attestation{ID: "cl-att-1", Verdict: "pending_approval"}); err != nil {
+		t.Fatalf("RemoteStore RecordAttestation failed: %v", err)
+	}
+	if err := rs.RecordAttestation(artT.ContentHash, model.ArtifactActive, v1.Attestation{ID: "cl-att-2"}); !errors.Is(err, store.ErrArtifactTransitionConflict) {
+		t.Fatalf("expected ErrArtifactTransitionConflict via cluster RPC, got %v", err)
+	}
+	if atts := rs.ListAttestations(artT.ContentHash); len(atts) != 1 || atts[0].Verdict != "pending_approval" {
+		t.Fatalf("expected persisted pending_approval attestation, got %+v", atts)
+	}
 }

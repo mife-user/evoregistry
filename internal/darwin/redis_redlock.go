@@ -253,6 +253,7 @@ type redlockLease struct {
 	expiresAt time.Time
 
 	mu       sync.Mutex
+	closing  bool
 	released []bool
 }
 
@@ -289,6 +290,13 @@ func (l *redlockLease) Renew(ctx context.Context, ttl time.Duration) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	l.mu.Lock()
+	if l.closing {
+		l.mu.Unlock()
+		return ErrLeaseLost
+	}
+	l.mu.Unlock()
+
 	ttlMS := ttl.Milliseconds()
 	if ttlMS <= 0 {
 		ttlMS = 1
@@ -319,9 +327,25 @@ func (l *redlockLease) Renew(ctx context.Context, ttl time.Duration) error {
 	drift := time.Duration(float64(ttl)*0.01) + 2*time.Millisecond
 	validity := ttl - elapsed - drift
 	if renewed < quorum || validity <= 0 {
+		// 部分节点续租成功但未达成多数派/有效时间耗尽：并行回滚解锁全部节点避免泄漏 TTL
+		rbCtx, rbCancel := context.WithTimeout(context.WithoutCancel(ctx), l.redlock.dialTimeout)
+		var rbWG sync.WaitGroup
+		for _, node := range l.nodes {
+			rbWG.Add(1)
+			go func(n RedisNodeConfig) {
+				defer rbWG.Done()
+				_ = l.redlock.unlockNode(rbCtx, n, l.key, l.token)
+			}(node)
+		}
+		rbWG.Wait()
+		rbCancel()
 		return ErrLeaseLost
 	}
 	l.mu.Lock()
+	if l.closing {
+		l.mu.Unlock()
+		return ErrLeaseLost
+	}
 	l.expiresAt = time.Now().UTC().Add(validity)
 	l.mu.Unlock()
 	return nil
@@ -331,7 +355,11 @@ func (l *redlockLease) Release(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	unlockCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+	defer cancel()
+
 	l.mu.Lock()
+	l.closing = true
 	var pending []int
 	for i := range l.nodes {
 		if !l.released[i] {
@@ -349,7 +377,7 @@ func (l *redlockLease) Release(ctx context.Context) error {
 		wg.Add(1)
 		go func(p, nodeIdx int) {
 			defer wg.Done()
-			errs[p] = l.redlock.unlockNode(ctx, l.nodes[nodeIdx], l.key, l.token)
+			errs[p] = l.redlock.unlockNode(unlockCtx, l.nodes[nodeIdx], l.key, l.token)
 		}(pos, idx)
 	}
 	wg.Wait()

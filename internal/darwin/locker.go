@@ -11,7 +11,6 @@ import (
 	"io"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/evoregistry/evoregistry/internal/store/pgwire"
@@ -208,7 +207,13 @@ func (p *PostgresAdvisoryLocker) TryAcquire(ctx context.Context, key string, ttl
 		ttl = defaultLockTTL
 	}
 
-	conn, err := p.db.Conn(ctx)
+	connTimeout := 5 * time.Second
+	if ttl < connTimeout {
+		connTimeout = ttl
+	}
+	connCtx, connCancel := context.WithTimeout(ctx, connTimeout)
+	conn, err := p.db.Conn(connCtx)
+	connCancel()
 	if err != nil {
 		return nil, false, fmt.Errorf("acquire pg conn for advisory lock: %w", err)
 	}
@@ -242,11 +247,12 @@ func (p *PostgresAdvisoryLocker) TryAcquire(ctx context.Context, key string, ttl
 		lockID:    lockID,
 		conn:      conn,
 		expiresAt: time.Now().UTC().Add(ttl),
+		timerGen:  1,
 	}
-	t := time.AfterFunc(ttl, func() {
-		_ = lease.Release(context.Background())
+	gen := lease.timerGen
+	lease.timer = time.AfterFunc(ttl, func() {
+		_ = lease.releaseIfGen(context.Background(), gen)
 	})
-	lease.timer.Store(t)
 	return lease, true, nil
 }
 
@@ -257,7 +263,8 @@ type pgAdvisoryLease struct {
 	lockID    int64
 	conn      *sql.Conn
 	expiresAt time.Time
-	timer     atomic.Pointer[time.Timer]
+	timer     *time.Timer
+	timerGen  uint64
 }
 
 func (l *pgAdvisoryLease) Key() string { return l.key }
@@ -276,6 +283,9 @@ func (l *pgAdvisoryLease) Renew(ctx context.Context, ttl time.Duration) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.released || l.conn == nil {
@@ -285,9 +295,14 @@ func (l *pgAdvisoryLease) Renew(ctx context.Context, ttl time.Duration) error {
 	defer cancel()
 	var alive int
 	if err := l.conn.QueryRowContext(pingCtx, `SELECT 1`).Scan(&alive); err != nil {
+		// 若调用方主动取消续租（如 releaseRunLease），不销毁健康物理连接
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		l.released = true
-		if t := l.timer.Load(); t != nil {
-			t.Stop()
+		if l.timer != nil {
+			l.timer.Stop()
+			l.timer = nil
 		}
 		discardBadPGConn(l.conn)
 		_ = l.conn.Close()
@@ -295,14 +310,24 @@ func (l *pgAdvisoryLease) Renew(ctx context.Context, ttl time.Duration) error {
 		return fmt.Errorf("%w: %v", ErrLeaseLost, err)
 	}
 	l.expiresAt = time.Now().UTC().Add(ttl)
-	if t := l.timer.Load(); t != nil {
-		t.Stop()
+	l.timerGen++
+	gen := l.timerGen
+	if l.timer != nil {
+		l.timer.Stop()
 	}
-	newTimer := time.AfterFunc(ttl, func() {
-		_ = l.Release(context.Background())
+	l.timer = time.AfterFunc(ttl, func() {
+		_ = l.releaseIfGen(context.Background(), gen)
 	})
-	l.timer.Store(newTimer)
 	return nil
+}
+
+func (l *pgAdvisoryLease) releaseIfGen(ctx context.Context, gen uint64) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.released || l.timerGen != gen {
+		return nil
+	}
+	return l.releaseLocked(ctx)
 }
 
 func (l *pgAdvisoryLease) Release(ctx context.Context) error {
@@ -311,9 +336,15 @@ func (l *pgAdvisoryLease) Release(ctx context.Context) error {
 	if l.released {
 		return nil
 	}
+	return l.releaseLocked(ctx)
+}
+
+func (l *pgAdvisoryLease) releaseLocked(ctx context.Context) error {
 	l.released = true
-	if t := l.timer.Load(); t != nil {
-		t.Stop()
+	l.timerGen++
+	if l.timer != nil {
+		l.timer.Stop()
+		l.timer = nil
 	}
 	if l.conn == nil {
 		return nil

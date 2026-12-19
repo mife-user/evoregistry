@@ -776,4 +776,37 @@ func TestH306PostgresAdvisoryLockerRenewAndBadConnDiscard(t *testing.T) {
 	if err := mLease.(RenewableLease).Renew(context.Background(), 500*time.Millisecond); !errors.Is(err, ErrLeaseLost) {
 		t.Fatalf("expected ErrLeaseLost after memory lease release, got %v", err)
 	}
+
+	// 5. 审查回归：stale timer generation 回调不得释放已续租的 pgAdvisoryLease
+	pgStaleLease := &pgAdvisoryLease{
+		key:       "gen-test",
+		timerGen:  2,
+		expiresAt: time.Now().UTC().Add(time.Second),
+	}
+	if err := pgStaleLease.releaseIfGen(context.Background(), 1); err != nil {
+		t.Fatalf("stale releaseIfGen returned error: %v", err)
+	}
+	if pgStaleLease.released {
+		t.Fatal("expected stale timer generation NOT to release renewed lease")
+	}
+
+	// 6. 审查回归：redlockLease.Release 在已取消 ctx 下仍须解锁节点，且释放后 Renew 返回 ErrLeaseLost
+	n1 := startMockRedisNode(t, "127.0.0.1:6394", "")
+	defer n1.close()
+	redlock, err := NewRedisRedlock([]RedisNodeConfig{{Addr: "127.0.0.1:6394", DialContext: n1.dialContext}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rLease, ok, err := redlock.TryAcquire(context.Background(), "rl-cancel-rel", 2*time.Second)
+	if err != nil || !ok {
+		t.Fatalf("redlock acquire failed: ok=%v err=%v", ok, err)
+	}
+	canceledCtx, cancelFn := context.WithCancel(context.Background())
+	cancelFn()
+	if err := rLease.Release(canceledCtx); err != nil {
+		t.Fatalf("expected redlock Release to succeed even with canceled ctx, got %v", err)
+	}
+	if err := rLease.(RenewableLease).Renew(context.Background(), time.Second); !errors.Is(err, ErrLeaseLost) {
+		t.Fatalf("expected ErrLeaseLost after redlock Release, got %v", err)
+	}
 }

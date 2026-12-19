@@ -576,4 +576,34 @@ func TestH305YAMLHardeningDepthBlockScalarQuotesEscapesAndDupKeys(t *testing.T) 
 		deepObj = map[string]any{"n": deepObj}
 	}
 	_ = ExpandEnvVars(deepObj)
+
+	// 7. 审查回归：\xC3 输出合法 UTF-8 Latin-1 字符（非非法裸字节）、|+ EOF 换行精确、普通标量冒号后引号不误触发
+	latinParsed, err := ParseYAML(`c: "\xC3"`)
+	if err != nil || latinParsed.(map[string]any)["c"] != "\u00c3" {
+		t.Fatalf("expected \\xC3 decoded as UTF-8 U+00C3, err=%v got=%#v", err, latinParsed)
+	}
+	keep1, err := ParseYAML("a: |+\n  line1\n")
+	if err != nil || keep1.(map[string]any)["a"] != "line1\n" {
+		t.Fatalf("expected |+ at EOF to keep single newline, err=%v got=%#v", err, keep1)
+	}
+	keepEmpty, err := ParseYAML("a: |+\n")
+	if err != nil || keepEmpty.(map[string]any)["a"] != "" {
+		t.Fatalf("expected empty |+ at EOF to be empty string, err=%v got=%#v", err, keepEmpty)
+	}
+	colonQuote, err := ParseYAML("msg: error:\"timeout # comment\narr: [error:\"timeout, ok]\n")
+	if err != nil {
+		t.Fatalf("expected colon-before-quote in plain scalar parsed cleanly: %v", err)
+	}
+	cqm := colonQuote.(map[string]any)
+	if cqm["msg"] != `error:"timeout` {
+		t.Fatalf("unexpected msg with colon-before-quote: %q", cqm["msg"])
+	}
+	cqArr := cqm["arr"].([]any)
+	if len(cqArr) != 2 || cqArr[0] != `error:"timeout` || cqArr[1] != "ok" {
+		t.Fatalf("unexpected arr with colon-before-quote: %+v", cqArr)
+	}
+	hugeFlow := "x: [" + strings.Repeat("1,", 50005) + "1]"
+	if _, err := ParseYAML(hugeFlow); err == nil || !strings.Contains(err.Error(), "budget") {
+		t.Fatalf("expected huge flow array rejected by node budget, got %v", err)
+	}
 }

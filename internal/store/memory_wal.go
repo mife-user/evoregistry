@@ -459,7 +459,7 @@ func (s *MemoryWALStore) PutArtifactWithOutboxClaim(rec ArtifactRecord, outbox *
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if _, exists := s.artifacts[rec.Artifact.ContentHash]; exists {
-		return fmt.Errorf("artifact %s already exists (immutable ledger)", rec.Artifact.ContentHash)
+		return fmt.Errorf("%w: artifact %s", ErrArtifactAlreadyExists, rec.Artifact.ContentHash)
 	}
 	now := time.Now().UTC()
 	stored := cloneArtifactRecord(rec)

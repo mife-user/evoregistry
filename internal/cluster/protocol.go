@@ -73,6 +73,12 @@ type putRouteCASReq struct {
 	ClaimTTLMS      int64              `json:"claim_ttl_ms,omitempty"`
 }
 
+// putEvolutionRunCASReq 是 PUT /v1/internal/store/evolution-runs/cas 的请求体。
+type putEvolutionRunCASReq struct {
+	ExpectedVersion int64           `json:"expected_version"`
+	Run             v1.EvolutionRun `json:"run"`
+}
+
 // deleteRouteOutboxReq 是 POST /v1/internal/store/routes/delete 的请求体。
 type deleteRouteOutboxReq struct {
 	AliasURI   string             `json:"alias_uri"`

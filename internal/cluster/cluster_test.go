@@ -721,4 +721,28 @@ func TestClusterFencedOutboxHardening(t *testing.T) {
 	if _, ok := rs.GetRoute("tool:clcas@stable"); ok {
 		t.Fatal("expected route deleted over cluster RPC")
 	}
+
+	// 7. H3-06: PutEvolutionRunCAS over cluster RPC
+	run1, err := rs.PutEvolutionRunCAS(0, v1.EvolutionRun{
+		RunID:      "cl-run-cas-1",
+		LockKey:    "k",
+		ToolName:   "tool:clcas",
+		ParentHash: "h1",
+		State:      "open",
+		CreatedAt:  time.Now().UTC(),
+	})
+	if err != nil || run1.Version != 1 {
+		t.Fatalf("RemoteStore PutEvolutionRunCAS v1 failed: run=%+v err=%v", run1, err)
+	}
+	if _, err := rs.PutEvolutionRunCAS(0, run1); !errors.Is(err, store.ErrEvolutionRunConflict) {
+		t.Fatalf("expected ErrEvolutionRunConflict on duplicate insert via cluster RPC, got %v", err)
+	}
+	run1.State = "mutating"
+	run2, err := rs.PutEvolutionRunCAS(1, run1)
+	if err != nil || run2.Version != 2 {
+		t.Fatalf("RemoteStore PutEvolutionRunCAS v2 failed: run=%+v err=%v", run2, err)
+	}
+	if _, err := rs.PutEvolutionRunCAS(1, run1); !errors.Is(err, store.ErrEvolutionRunConflict) {
+		t.Fatalf("expected ErrEvolutionRunConflict on stale version via cluster RPC, got %v", err)
+	}
 }

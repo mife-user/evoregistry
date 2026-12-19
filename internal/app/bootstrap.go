@@ -2585,8 +2585,31 @@ func (a *Application) Handler() http.Handler {
 		}
 		for _, run := range a.Store.ListEvolutionRuns() {
 			if run.AliasURI == req.AliasURI && run.State == string(model.RunQuarantined) {
-				run.LastFeedback = "unquarantined by " + approver + ": " + req.Reason
-				_ = a.Store.PutEvolutionRun(run)
+				runID := run.RunID
+				feedback := "unquarantined by " + approver + ": " + req.Reason
+				if casSt, ok := a.Store.(store.EvolutionRunCASStore); ok {
+					for retry := 0; retry < 3; retry++ {
+						cur, exists := a.Store.GetEvolutionRun(runID)
+						if !exists || cur.State != string(model.RunQuarantined) {
+							break
+						}
+						ver := cur.Version
+						if ver <= 0 {
+							ver = 1
+						}
+						cur.LastFeedback = feedback
+						if _, casErr := casSt.PutEvolutionRunCAS(ver, cur); casErr != nil {
+							if errors.Is(casErr, store.ErrEvolutionRunConflict) {
+								continue
+							}
+							slog.Warn("failed to update unquarantined evolution run via CAS", "run_id", runID, "error", casErr)
+						}
+						break
+					}
+				} else {
+					run.LastFeedback = feedback
+					_ = a.Store.PutEvolutionRun(run)
+				}
 			}
 		}
 		writeJSON(w, http.StatusOK, rt)

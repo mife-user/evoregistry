@@ -12,6 +12,9 @@ import (
 // ErrArtifactTransitionConflict 表示目标状态已被并发处理提交（附带证明或事件时视为幂等冲突）。
 var ErrArtifactTransitionConflict = errors.New("artifact state transition conflict")
 
+// ErrArtifactAlreadyExists 表示不可变账本中已存在相同 ContentHash 的制品。
+var ErrArtifactAlreadyExists = errors.New("artifact already exists (immutable ledger)")
+
 // ArtifactRecord 组合不可变制品体与其当前受控状态。
 type ArtifactRecord struct {
 	Artifact  v1.ToolArtifact     `json:"artifact"`

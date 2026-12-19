@@ -724,7 +724,7 @@ func (s *EmbeddedStore) PutArtifactWithOutboxClaim(rec ArtifactRecord, outbox *c
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if _, exists := s.artifacts[rec.Artifact.ContentHash]; exists {
-		return fmt.Errorf("artifact %s already exists (immutable ledger)", rec.Artifact.ContentHash)
+		return fmt.Errorf("%w: artifact %s", ErrArtifactAlreadyExists, rec.Artifact.ContentHash)
 	}
 	if outbox != nil {
 		if _, exists := s.outbox[outbox.ID]; exists {

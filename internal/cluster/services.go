@@ -644,6 +644,40 @@ func (s *CoreService) Handler() http.Handler {
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"status": "ok"})
 	})
+	mux.HandleFunc("PUT /v1/internal/store/evolution-runs/cas", func(w http.ResponseWriter, r *http.Request) {
+		if !authorizeBearer(w, r, s.cfg.InternalToken, s.cfg.AllowInsecureNoAuth) {
+			return
+		}
+		var req putEvolutionRunCASReq
+		if !decodeInternalJSON(w, r, &req) {
+			return
+		}
+		if strings.TrimSpace(req.Run.RunID) == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "evolution run_id is required"})
+			return
+		}
+		if req.ExpectedVersion < 0 {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "expected_version must be non-negative"})
+			return
+		}
+		casStore, ok := s.Store.(store.EvolutionRunCASStore)
+		if !ok {
+			writeJSON(w, http.StatusNotImplemented, map[string]any{"error": "store does not support PutEvolutionRunCAS"})
+			return
+		}
+		updated, err := casStore.PutEvolutionRunCAS(req.ExpectedVersion, req.Run)
+		if err != nil {
+			status := http.StatusInternalServerError
+			if errors.Is(err, store.ErrEvolutionRunConflict) {
+				status = http.StatusConflict
+			} else if strings.Contains(err.Error(), "required") || strings.Contains(err.Error(), "non-negative") {
+				status = http.StatusBadRequest
+			}
+			writeJSON(w, status, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, updated)
+	})
 	mux.HandleFunc("GET /v1/internal/store/evolution-runs", func(w http.ResponseWriter, r *http.Request) {
 		if !authorizeBearer(w, r, s.cfg.InternalToken, s.cfg.AllowInsecureNoAuth) {
 			return

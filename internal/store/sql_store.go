@@ -391,7 +391,7 @@ func (s *SQLStore) PutArtifactWithOutboxClaim(rec ArtifactRecord, outbox *cloude
 		return fmt.Errorf("check artifact insert rows affected: %w", err)
 	}
 	if affected == 0 {
-		return fmt.Errorf("artifact %s already exists (immutable ledger)", rec.Artifact.ContentHash)
+		return fmt.Errorf("%w: artifact %s", ErrArtifactAlreadyExists, rec.Artifact.ContentHash)
 	}
 
 	if outbox != nil {
@@ -1186,7 +1186,11 @@ func (s *SQLStore) PutEvolutionRunCASContext(ctx context.Context, expectedVersio
 	}
 	out := cloneEvolutionRun(run)
 	out.Version = nextVer
-	out.CreatedAt = createdAt.UTC()
+	if expectedVersion == 0 {
+		out.CreatedAt = createdAt.UTC()
+	} else if !run.CreatedAt.IsZero() {
+		out.CreatedAt = run.CreatedAt.UTC()
+	}
 	out.UpdatedAt = now
 	return out, nil
 }

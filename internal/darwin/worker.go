@@ -126,10 +126,19 @@ func NewWorker(provider LLMProvider, st store.Store, led *ledger.Service, rt *al
 	}
 }
 
-// SetLockTTL 设置分布式演化互斥锁租约 TTL（<=0 时忽略）。
+const (
+	minLockTTL        = 60 * time.Millisecond
+	maxLeaseDuration  = 10 * time.Minute
+	maxCASConflictNum = 5
+)
+
+// SetLockTTL 设置分布式演化互斥锁租约 TTL（<=0 时忽略，下限 60ms 确保续租间隔小于 TTL）。
 func (w *Worker) SetLockTTL(d time.Duration) {
 	if d <= 0 {
 		return
+	}
+	if d < minLockTTL {
+		d = minLockTTL
 	}
 	w.mu.Lock()
 	w.cooldown = d
@@ -251,18 +260,32 @@ func (w *Worker) HandleSLABreached(ctx context.Context, evt cloudevents.Event) e
 		return err
 	}
 
-	al := &activeRunLease{lease: lease}
+	attemptCtx, attemptCancel := context.WithCancel(ctx)
+	al := &activeRunLease{lease: lease, cancel: attemptCancel}
 	if rl, ok := lease.(RenewableLease); ok && cooldown > 0 {
 		renewInterval := cooldown / 3
 		if renewInterval < 20*time.Millisecond {
 			renewInterval = 20 * time.Millisecond
 		}
+		renewTimeout := renewInterval
+		if renewTimeout > 5*time.Second {
+			renewTimeout = 5 * time.Second
+		}
+		maxLife := maxLeaseDuration
+		if cooldown*10 > maxLife {
+			maxLife = cooldown * 10
+		}
+		deadline := time.Now().Add(maxLife)
 		renewCtx, renewCancel := context.WithCancel(context.Background())
 		done := make(chan struct{})
-		al.cancel = renewCancel
+		al.cancel = func() {
+			attemptCancel()
+			renewCancel()
+		}
 		al.done = done
 		go func() {
 			defer close(done)
+			defer renewCancel()
 			ticker := time.NewTicker(renewInterval)
 			defer ticker.Stop()
 			for {
@@ -270,12 +293,18 @@ func (w *Worker) HandleSLABreached(ctx context.Context, evt cloudevents.Event) e
 				case <-renewCtx.Done():
 					return
 				case <-ticker.C:
-					rCtx, rCancel := context.WithTimeout(renewCtx, cooldown)
+					if time.Now().After(deadline) {
+						slog.Warn("darwin lock lease max lifetime reached; canceling attempt", "run_id", runID, "lock_key", lockKey)
+						attemptCancel()
+						return
+					}
+					rCtx, rCancel := context.WithTimeout(renewCtx, renewTimeout)
 					rErr := rl.Renew(rCtx, cooldown)
 					rCancel()
 					if rErr != nil {
 						if renewCtx.Err() == nil {
-							slog.Warn("darwin lock lease renewal failed", "run_id", runID, "lock_key", lockKey, "error", rErr)
+							slog.Warn("darwin lock lease renewal failed; canceling attempt", "run_id", runID, "lock_key", lockKey, "error", rErr)
+							attemptCancel()
 						}
 						return
 					}
@@ -300,10 +329,14 @@ func (w *Worker) HandleSLABreached(ctx context.Context, evt cloudevents.Event) e
 		CreatedAt:    time.Now().UTC(),
 	}
 	if _, err := w.putRunCAS(0, run); err != nil {
-		w.releaseRunLease(ctx, runID)
+		w.releaseRunLease(context.Background(), runID)
 		return err
 	}
-	return w.executeNextAttempt(ctx, runID, "")
+	err = w.executeNextAttempt(attemptCtx, runID, "")
+	if err != nil {
+		w.releaseRunLease(context.Background(), runID)
+	}
+	return err
 }
 
 func (w *Worker) releaseRunLease(ctx context.Context, runID string) {
@@ -326,7 +359,12 @@ func (w *Worker) releaseRunLease(ctx context.Context, runID string) {
 		<-al.done
 	}
 	if al.lease != nil {
-		_ = al.lease.Release(ctx)
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		relCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+		_ = al.lease.Release(relCtx)
+		cancel()
 	}
 }
 
@@ -362,8 +400,9 @@ func (w *Worker) HandleAttemptFailure(ctx context.Context, evt cloudevents.Event
 	if runID == "" {
 		return nil
 	}
+	recordedEvent := false
 	if evt.ID != "" {
-		for attempt := 0; attempt < 3; attempt++ {
+		for attempt := 0; attempt < maxCASConflictNum; attempt++ {
 			w.runMu.Lock()
 			run, ok := w.store.GetEvolutionRun(runID)
 			if !ok {
@@ -379,19 +418,24 @@ func (w *Worker) HandleAttemptFailure(ctx context.Context, evt cloudevents.Event
 			_, err := w.putRunCAS(ver, run)
 			w.runMu.Unlock()
 			if errors.Is(err, store.ErrEvolutionRunConflict) {
+				time.Sleep(time.Duration(1<<attempt) * 2 * time.Millisecond)
 				continue
 			}
 			if err != nil {
 				return err
 			}
+			recordedEvent = true
 			break
+		}
+		if !recordedEvent {
+			return store.ErrEvolutionRunConflict
 		}
 	}
 	feedback := fmt.Sprintf("event=%s details=%v", evt.Type, evt.Data)
 	err := w.executeNextAttempt(ctx, runID, feedback)
-	if err != nil && ctx.Err() != nil && evt.ID != "" {
-		// 上下文取消/超时未消耗重试次数，CAS 回滚 ProcessedEventIDs 以便 Outbox 后续重投同一事件恢复推进
-		for retry := 0; retry < 3; retry++ {
+	if err != nil && recordedEvent {
+		// 未完成推进（上下文取消或瞬态错误），CAS 回滚 ProcessedEventIDs 以便 Outbox 后续重投恢复
+		for retry := 0; retry < maxCASConflictNum; retry++ {
 			w.runMu.Lock()
 			run, ok := w.store.GetEvolutionRun(runID)
 			if !ok {
@@ -421,20 +465,37 @@ func (w *Worker) HandleRoutePromoted(_ context.Context, evt cloudevents.Event) e
 	aliasURI, _ := evt.Data["alias_uri"].(string)
 	w.runMu.Lock()
 	var candidateIDs []string
+	var alreadyPromotedIDs []string
 	for _, run := range w.store.ListEvolutionRuns() {
-		if run.AliasURI == aliasURI && (run.State == string(model.RunVerifying) || run.State == string(model.RunMutating)) {
+		if run.AliasURI != aliasURI {
+			continue
+		}
+		if run.State == string(model.RunVerifying) || run.State == string(model.RunMutating) {
 			candidateIDs = append(candidateIDs, run.RunID)
+		} else if run.State == string(model.RunPromoted) {
+			alreadyPromotedIDs = append(alreadyPromotedIDs, run.RunID)
 		}
 	}
 	w.runMu.Unlock()
 
 	var unlockedRunIDs []string
+	unlockedRunIDs = append(unlockedRunIDs, alreadyPromotedIDs...)
+	var errs []error
 	for _, id := range candidateIDs {
-		for retry := 0; retry < 3; retry++ {
+		converged := false
+		for retry := 0; retry < maxCASConflictNum; retry++ {
 			w.runMu.Lock()
 			run, ok := w.store.GetEvolutionRun(id)
-			if !ok || (run.State != string(model.RunVerifying) && run.State != string(model.RunMutating)) {
+			if !ok {
 				w.runMu.Unlock()
+				unlockedRunIDs = append(unlockedRunIDs, id)
+				converged = true
+				break
+			}
+			if run.State == string(model.RunPromoted) || run.State == string(model.RunQuarantined) {
+				w.runMu.Unlock()
+				unlockedRunIDs = append(unlockedRunIDs, id)
+				converged = true
 				break
 			}
 			ver := runVersion(run)
@@ -442,23 +503,30 @@ func (w *Worker) HandleRoutePromoted(_ context.Context, evt cloudevents.Event) e
 			_, err := w.putRunCAS(ver, run)
 			w.runMu.Unlock()
 			if errors.Is(err, store.ErrEvolutionRunConflict) {
+				time.Sleep(time.Duration(1<<retry) * 2 * time.Millisecond)
 				continue
 			}
-			if err == nil {
+			if err != nil {
+				errs = append(errs, err)
+			} else {
 				unlockedRunIDs = append(unlockedRunIDs, id)
 			}
+			converged = true
 			break
+		}
+		if !converged {
+			errs = append(errs, fmt.Errorf("promote run %s: %w", id, store.ErrEvolutionRunConflict))
 		}
 	}
 
 	for _, id := range unlockedRunIDs {
 		w.releaseRunLease(context.Background(), id)
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 func (w *Worker) rollbackRunState(runID, targetState string, targetAttempt int, feedback string) {
-	for retry := 0; retry < 3; retry++ {
+	for retry := 0; retry < maxCASConflictNum; retry++ {
 		w.runMu.Lock()
 		cur, exists := w.store.GetEvolutionRun(runID)
 		if !exists || cur.State == string(model.RunQuarantined) || cur.State == string(model.RunPromoted) {
@@ -474,15 +542,22 @@ func (w *Worker) rollbackRunState(runID, targetState string, targetAttempt int, 
 		_, err := w.putRunCAS(ver, cur)
 		w.runMu.Unlock()
 		if !errors.Is(err, store.ErrEvolutionRunConflict) {
+			if err != nil {
+				slog.Error("darwin rollbackRunState failed", "run_id", runID, "target_state", targetState, "error", err)
+			}
 			return
 		}
+		time.Sleep(time.Duration(1<<retry) * 2 * time.Millisecond)
 	}
+	slog.Error("darwin rollbackRunState exhausted CAS retries", "run_id", runID, "target_state", targetState)
 }
 
 func (w *Worker) executeNextAttempt(ctx context.Context, runID, initialFeedback string) error {
 	feedback := initialFeedback
+	casConflicts := 0
 	for {
 		if err := ctx.Err(); err != nil {
+			w.releaseRunLease(context.Background(), runID)
 			return err
 		}
 
@@ -490,10 +565,12 @@ func (w *Worker) executeNextAttempt(ctx context.Context, runID, initialFeedback 
 		run, ok := w.store.GetEvolutionRun(runID)
 		if !ok {
 			w.runMu.Unlock()
+			w.releaseRunLease(context.Background(), runID)
 			return nil
 		}
 		if run.State == string(model.RunQuarantined) || run.State == string(model.RunPromoted) {
 			w.runMu.Unlock()
+			w.releaseRunLease(context.Background(), runID)
 			return nil
 		}
 
@@ -510,9 +587,19 @@ func (w *Worker) executeNextAttempt(ctx context.Context, runID, initialFeedback 
 			_, casErr := w.putRunCAS(ver, run)
 			w.runMu.Unlock()
 			if errors.Is(casErr, store.ErrEvolutionRunConflict) {
+				casConflicts++
+				if casConflicts >= maxCASConflictNum {
+					w.releaseRunLease(context.Background(), runID)
+					return store.ErrEvolutionRunConflict
+				}
+				time.Sleep(time.Duration(1<<casConflicts) * 2 * time.Millisecond)
 				continue
 			}
-			w.releaseRunLease(ctx, runID)
+			if casErr != nil {
+				w.releaseRunLease(context.Background(), runID)
+				return casErr
+			}
+			w.releaseRunLease(context.Background(), runID)
 
 			if w.router != nil && run.AliasURI != "" {
 				_, _ = w.router.InstantRollback(ctx, run.AliasURI, fmt.Sprintf("darwin exhausted max %d attempts", maxAttempts))
@@ -539,7 +626,7 @@ func (w *Worker) executeNextAttempt(ctx context.Context, runID, initialFeedback 
 		parentRec, ok := w.store.GetArtifact(run.ParentHash)
 		if !ok {
 			w.runMu.Unlock()
-			w.releaseRunLease(ctx, runID)
+			w.releaseRunLease(context.Background(), runID)
 			return fmt.Errorf("darwin: parent artifact %s not found", run.ParentHash)
 		}
 		snap, _ := w.store.GetSnapshot(run.SnapshotID)
@@ -550,15 +637,22 @@ func (w *Worker) executeNextAttempt(ctx context.Context, runID, initialFeedback 
 		ver := runVersion(run)
 		run.State = string(model.RunMutating)
 		run.LastFeedback = feedback
-		updated, casErr := w.putRunCAS(ver, run)
+		_, casErr := w.putRunCAS(ver, run)
 		w.runMu.Unlock()
 		if errors.Is(casErr, store.ErrEvolutionRunConflict) {
+			casConflicts++
+			if casConflicts >= maxCASConflictNum {
+				w.releaseRunLease(context.Background(), runID)
+				return store.ErrEvolutionRunConflict
+			}
+			time.Sleep(time.Duration(1<<casConflicts) * 2 * time.Millisecond)
 			continue
 		}
 		if casErr != nil {
+			w.releaseRunLease(context.Background(), runID)
 			return casErr
 		}
-		curVer := runVersion(updated)
+		casConflicts = 0
 
 		repairReq := RepairRequest{
 			ToolName:       run.ToolName,
@@ -575,14 +669,16 @@ func (w *Worker) executeNextAttempt(ctx context.Context, runID, initialFeedback 
 			var bErr error
 			res, bErr = budget.Reserve(run.ToolName, estPromptTokens)
 			if bErr != nil {
+				latestAttempt := run.AttemptCount
 				w.runMu.Lock()
 				if cur, exists := w.store.GetEvolutionRun(runID); exists && cur.State != string(model.RunQuarantined) && cur.State != string(model.RunPromoted) {
+					latestAttempt = cur.AttemptCount
 					cur.State = string(model.RunQuarantined)
 					cur.LastFeedback = bErr.Error()
 					_, _ = w.putRunCAS(runVersion(cur), cur)
 				}
 				w.runMu.Unlock()
-				w.releaseRunLease(ctx, runID)
+				w.releaseRunLease(context.Background(), runID)
 				if w.router != nil && run.AliasURI != "" {
 					_, _ = w.router.InstantRollback(ctx, run.AliasURI, bErr.Error())
 				}
@@ -596,7 +692,7 @@ func (w *Worker) executeNextAttempt(ctx context.Context, runID, initialFeedback 
 							"tool_name":     run.ToolName,
 							"alias_uri":     run.AliasURI,
 							"parent_hash":   run.ParentHash,
-							"attempt_count": run.AttemptCount,
+							"attempt_count": latestAttempt,
 							"last_error":    bErr.Error(),
 							"snapshot_id":   run.SnapshotID,
 						},
@@ -624,22 +720,41 @@ func (w *Worker) executeNextAttempt(ctx context.Context, runID, initialFeedback 
 			// 上下文取消或超时不得消耗重试次数或误触发熔断，回滚工单状态以便后续继续。
 			if ctx.Err() != nil {
 				w.rollbackRunState(runID, prevState, prevAttempt, feedback)
+				w.releaseRunLease(context.Background(), runID)
 				return ctx.Err()
 			}
 			errMsg := fmt.Sprintf("llm_error: %v", err)
-			w.runMu.Lock()
-			cur, exists := w.store.GetEvolutionRun(runID)
-			if !exists || cur.State == string(model.RunQuarantined) || cur.State == string(model.RunPromoted) {
+			recorded := false
+			for retry := 0; retry < maxCASConflictNum; retry++ {
+				w.runMu.Lock()
+				cur, exists := w.store.GetEvolutionRun(runID)
+				if !exists || cur.State == string(model.RunQuarantined) || cur.State == string(model.RunPromoted) {
+					w.runMu.Unlock()
+					w.releaseRunLease(context.Background(), runID)
+					return nil
+				}
+				if nextAttempt > cur.AttemptCount {
+					cur.AttemptCount = nextAttempt
+				} else {
+					cur.AttemptCount++
+				}
+				cur.LastFeedback = errMsg
+				_, casErr = w.putRunCAS(runVersion(cur), cur)
 				w.runMu.Unlock()
-				return nil
+				if errors.Is(casErr, store.ErrEvolutionRunConflict) {
+					time.Sleep(time.Duration(1<<retry) * 2 * time.Millisecond)
+					continue
+				}
+				if casErr != nil {
+					w.releaseRunLease(context.Background(), runID)
+					return casErr
+				}
+				recorded = true
+				break
 			}
-			cur.AttemptCount = nextAttempt
-			cur.LastFeedback = errMsg
-			_, casErr = w.putRunCAS(runVersion(cur), cur)
-			w.runMu.Unlock()
-			if errors.Is(casErr, store.ErrEvolutionRunConflict) {
-				feedback = errMsg
-				continue
+			if !recorded {
+				w.releaseRunLease(context.Background(), runID)
+				return store.ErrEvolutionRunConflict
 			}
 			// 非递归推进有界重试状态机直至满 maxAttempts 刚性熔断 quarantined，避免高 maxAttempts 栈溢出
 			feedback = errMsg
@@ -655,47 +770,62 @@ func (w *Worker) executeNextAttempt(ctx context.Context, runID, initialFeedback 
 		candidate.CreatedAt = time.Now().UTC()
 		candidate.Payload.SourceCode = patchedCode
 
-		w.runMu.Lock()
-		cur, exists := w.store.GetEvolutionRun(runID)
-		if !exists || cur.State == string(model.RunQuarantined) || cur.State == string(model.RunPromoted) {
+		// 在短 CAS 循环内原地重试写入 verifying 并复用已生成且已计费的 patchedCode，绝不重调 LLM
+		wroteVerifying := false
+		recordedAttempt := nextAttempt
+		for retry := 0; retry < maxCASConflictNum; retry++ {
+			w.runMu.Lock()
+			cur, exists := w.store.GetEvolutionRun(runID)
+			if !exists || cur.State == string(model.RunQuarantined) || cur.State == string(model.RunPromoted) {
+				w.runMu.Unlock()
+				w.releaseRunLease(context.Background(), runID)
+				return nil
+			}
+			if nextAttempt > cur.AttemptCount {
+				cur.AttemptCount = nextAttempt
+			} else {
+				cur.AttemptCount++
+			}
+			recordedAttempt = cur.AttemptCount
+			cur.State = string(model.RunVerifying)
+			_, casErr = w.putRunCAS(runVersion(cur), cur)
 			w.runMu.Unlock()
-			return nil
+			if errors.Is(casErr, store.ErrEvolutionRunConflict) {
+				time.Sleep(time.Duration(1<<retry) * 2 * time.Millisecond)
+				continue
+			}
+			if casErr != nil {
+				w.releaseRunLease(context.Background(), runID)
+				return casErr
+			}
+			wroteVerifying = true
+			break
 		}
-		cur.AttemptCount = nextAttempt
-		cur.State = string(model.RunVerifying)
-		verToUse := runVersion(cur)
-		if verToUse < curVer {
-			verToUse = curVer
-		}
-		_, casErr = w.putRunCAS(verToUse, cur)
-		w.runMu.Unlock()
-		if errors.Is(casErr, store.ErrEvolutionRunConflict) {
-			continue
-		}
-		if casErr != nil {
-			return casErr
+		if !wroteVerifying {
+			w.releaseRunLease(context.Background(), runID)
+			return store.ErrEvolutionRunConflict
 		}
 
 		rec, err := w.ledger.SubmitArtifact(ctx, candidate, run.RunID)
 		if err != nil {
 			if ctx.Err() != nil {
 				w.rollbackRunState(runID, prevState, prevAttempt, feedback)
+				w.releaseRunLease(context.Background(), runID)
 				return ctx.Err()
 			}
 			errMsg := fmt.Sprintf("submit_error: %v", err)
-			lowerErr := strings.ToLower(err.Error())
-			if errors.Is(err, store.ErrArtifactTransitionConflict) || strings.Contains(lowerErr, "duplicate") || strings.Contains(lowerErr, "conflict") {
-				w.rollbackRunState(runID, string(model.RunMutating), nextAttempt, errMsg)
+			if errors.Is(err, store.ErrArtifactAlreadyExists) || errors.Is(err, store.ErrArtifactTransitionConflict) {
+				w.rollbackRunState(runID, string(model.RunMutating), recordedAttempt, errMsg)
 				feedback = errMsg
 				continue
 			}
 			w.rollbackRunState(runID, prevState, prevAttempt, errMsg)
-			w.releaseRunLease(ctx, runID)
+			w.releaseRunLease(context.Background(), runID)
 			return err
 		}
 
 		// 回写本轮尝试产生的候选哈希（CAS 保护下追加，避免并发覆盖）
-		for retry := 0; retry < 3; retry++ {
+		for retry := 0; retry < maxCASConflictNum; retry++ {
 			w.runMu.Lock()
 			latestRun, exists := w.store.GetEvolutionRun(run.RunID)
 			if !exists {
@@ -712,6 +842,7 @@ func (w *Worker) executeNextAttempt(ctx context.Context, runID, initialFeedback 
 			if !errors.Is(casErr, store.ErrEvolutionRunConflict) {
 				break
 			}
+			time.Sleep(time.Duration(1<<retry) * 2 * time.Millisecond)
 		}
 		return nil
 	}

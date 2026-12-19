@@ -350,6 +350,24 @@ func (s *RemoteStore) PutEvolutionRun(run v1.EvolutionRun) error {
 	return err
 }
 
+func (s *RemoteStore) PutEvolutionRunCAS(expectedVersion int64, run v1.EvolutionRun) (v1.EvolutionRun, error) {
+	if strings.TrimSpace(run.RunID) == "" {
+		return v1.EvolutionRun{}, errors.New("evolution run_id is required")
+	}
+	var updated v1.EvolutionRun
+	status, msg, err := s.caller.doJSON(context.Background(), http.MethodPut, "/v1/internal/store/evolution-runs/cas", putEvolutionRunCASReq{
+		ExpectedVersion: expectedVersion,
+		Run:             run,
+	}, &updated)
+	if err != nil {
+		if status == http.StatusConflict {
+			return v1.EvolutionRun{}, fmt.Errorf("%w: %s", store.ErrEvolutionRunConflict, msg)
+		}
+		return v1.EvolutionRun{}, err
+	}
+	return updated, nil
+}
+
 func (s *RemoteStore) GetEvolutionRun(runID string) (v1.EvolutionRun, bool) {
 	if strings.TrimSpace(runID) == "" {
 		return v1.EvolutionRun{}, false

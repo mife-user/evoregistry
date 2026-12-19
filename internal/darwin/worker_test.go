@@ -331,3 +331,111 @@ func TestH306DarwinWorkerLeaseRenewCASSubmitRollbackAndIterativeRetry(t *testing
 		t.Fatal("expected 50-attempt run quarantined cleanly")
 	}
 }
+
+type failingRenewLocker struct {
+	canceled atomic.Bool
+}
+
+type failingRenewLease struct {
+	parent *failingRenewLocker
+	key    string
+}
+
+func (l *failingRenewLocker) TryAcquire(_ context.Context, key string, _ time.Duration) (LockLease, bool, error) {
+	return &failingRenewLease{parent: l, key: key}, true, nil
+}
+func (l *failingRenewLease) Key() string          { return l.key }
+func (l *failingRenewLease) ExpiresAt() time.Time { return time.Now().UTC().Add(time.Minute) }
+func (l *failingRenewLease) Release(context.Context) error {
+	return nil
+}
+func (l *failingRenewLease) Renew(context.Context, time.Duration) error {
+	return ErrLeaseLost
+}
+
+type ctxWatchProvider struct {
+	sawCancel atomic.Bool
+}
+
+func (p *ctxWatchProvider) Name() string { return "ctx-watch-provider" }
+func (p *ctxWatchProvider) GeneratePatch(ctx context.Context, _ RepairRequest) (string, error) {
+	<-ctx.Done()
+	p.sawCancel.Store(true)
+	return "", ctx.Err()
+}
+
+type duplicateCodeProvider struct {
+	calls atomic.Int32
+}
+
+func (p *duplicateCodeProvider) Name() string { return "dup-code-provider" }
+func (p *duplicateCodeProvider) GeneratePatch(_ context.Context, _ RepairRequest) (string, error) {
+	p.calls.Add(1)
+	return "def execute(p): return {}", nil // 与父版本完全相同，触发 ErrArtifactAlreadyExists
+}
+
+func TestH306ReviewFixesLeaseLossCancelsAndDuplicatePatchRetries(t *testing.T) {
+	st, err := store.NewMemoryWALStore("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bus := events.NewMemoryBus(64)
+	led := ledger.NewService(st, bus)
+	rt := alias.NewRouter(st, bus)
+
+	parentArt := v1.ToolArtifact{
+		Name:            "tool:h306_rev",
+		ActorRole:       v1.ActorHuman,
+		CreatedBy:       "human:test",
+		SideEffectLevel: v1.SideEffectReadOnly,
+		Payload:         v1.ToolPayload{Entrypoint: "main:execute", SourceCode: "def execute(p): return {}"},
+	}
+	parentRec, err := led.SeedActiveArtifact(parentArt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	aliasURI := "tool:h306_rev@stable"
+	_, _ = rt.BindDirect(aliasURI, parentArt.Name, parentRec.Artifact.ContentHash, parentArt.SideEffectLevel)
+
+	// 1. Renew 返回 ErrLeaseLost 时必须立即取消在途 attempt ctx
+	watchProv := &ctxWatchProvider{}
+	w1 := NewWorker(watchProv, st, led, rt, bus)
+	w1.SetLocker(&failingRenewLocker{})
+	w1.SetLockTTL(60 * time.Millisecond)
+	defer func() { _ = w1.Close() }()
+	err = w1.HandleSLABreached(context.Background(), cloudevents.NewEvent(
+		cloudevents.EventTelemetrySLABreached, "tel", parentRec.Artifact.ContentHash, map[string]any{
+			"tool_name": parentArt.Name, "alias_uri": aliasURI, "failed_hash": parentRec.Artifact.ContentHash,
+			"error_signature": "sig-lost", "snapshot_id": "snap-lost",
+		},
+	))
+	if !errors.Is(err, context.Canceled) || !watchProv.sawCancel.Load() {
+		t.Fatalf("expected attempt canceled on ErrLeaseLost, err=%v sawCancel=%v", err, watchProv.sawCancel.Load())
+	}
+
+	// 2. LLM 重复生成与父版本相同代码（ErrArtifactAlreadyExists）必须推进重试直至 quarantined
+	dupProv := &duplicateCodeProvider{}
+	w2 := NewWorker(dupProv, st, led, rt, bus)
+	w2.SetMaxAttempts(3)
+	defer func() { _ = w2.Close() }()
+	if err := w2.HandleSLABreached(context.Background(), cloudevents.NewEvent(
+		cloudevents.EventTelemetrySLABreached, "tel", parentRec.Artifact.ContentHash, map[string]any{
+			"tool_name": parentArt.Name, "alias_uri": aliasURI, "failed_hash": parentRec.Artifact.ContentHash,
+			"error_signature": "sig-dup", "snapshot_id": "snap-dup",
+		},
+	)); err != nil {
+		t.Fatalf("expected duplicate patch loop to quarantine cleanly, got %v", err)
+	}
+	if dupProv.calls.Load() != 3 {
+		t.Fatalf("expected 3 retry calls on ErrArtifactAlreadyExists, got %d", dupProv.calls.Load())
+	}
+	foundQ := false
+	for _, r := range st.ListEvolutionRuns() {
+		if r.LockKey == parentArt.Name+"|"+parentRec.Artifact.ContentHash+"|sig-dup" && r.State == string(model.RunQuarantined) {
+			foundQ = true
+		}
+	}
+	if !foundQ {
+		t.Fatal("expected run quarantined after 3 duplicate patches")
+	}
+}

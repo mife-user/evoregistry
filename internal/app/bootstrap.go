@@ -36,10 +36,12 @@ import (
 	"github.com/evoregistry/evoregistry/web/console"
 )
 
-const (
-	Version                    = "0.3.0-dev (arch-v4.0)"
-	defaultSkillMaxConcurrency = 16
+var (
+	// Version 可在 Release 构建时通过 -ldflags "-X github.com/evoregistry/evoregistry/internal/app.Version=..." 注入。
+	Version = "1.0.0"
 )
+
+const defaultSkillMaxConcurrency = 16
 
 // Application 聚合四平面六组件，支撑 --dev 单进程 All-in-One 模式与全链路端到端验证。
 type Application struct {

@@ -1,0 +1,79 @@
+{{- $fullname := include "evoregistry.fullname" . -}}
+{{- $coreURL := printf "http://%s:%v" $fullname .Values.service.port -}}
+{{- $workerList := list
+  (dict "name" "runtime" "enabled" .Values.workers.runtime.enabled "replicas" .Values.workers.runtime.replicaCount "args" (list "runtime" "--addr" (printf "0.0.0.0:%v" .Values.service.port) "--executor" .Values.workers.runtime.executor))
+  (dict "name" "gateway" "enabled" .Values.workers.gateway.enabled "replicas" .Values.workers.gateway.replicaCount "args" (list "gateway" "--addr" (printf "0.0.0.0:%v" .Values.service.port) "--target-core" $coreURL))
+  (dict "name" "sandbox" "enabled" .Values.workers.sandbox.enabled "replicas" .Values.workers.sandbox.replicaCount "args" (list "sandbox" "--addr" (printf "0.0.0.0:%v" .Values.service.port) "--target-core" $coreURL "--driver" .Values.workers.sandbox.driver))
+  (dict "name" "telemetry" "enabled" .Values.workers.telemetry.enabled "replicas" .Values.workers.telemetry.replicaCount "args" (list "telemetry" "--addr" (printf "0.0.0.0:%v" .Values.service.port) "--target-core" $coreURL))
+  (dict "name" "worker" "enabled" .Values.workers.darwinWorker.enabled "replicas" .Values.workers.darwinWorker.replicaCount "args" (list "worker" "--addr" (printf "0.0.0.0:%v" .Values.service.port) "--target-core" $coreURL "--max-attempts" (printf "%v" .Values.workers.darwinWorker.maxAttempts)))
+-}}
+{{- range $w := $workerList }}
+{{- if $w.enabled }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $fullname }}-{{ $w.name }}
+  labels:
+    {{- include "evoregistry.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: {{ $w.name }}
+spec:
+  replicas: {{ $w.replicas }}
+  selector:
+    matchLabels:
+      {{- include "evoregistry.selectorLabels" $ | nindent 6 }}
+      app.kubernetes.io/component: {{ $w.name }}
+  template:
+    metadata:
+      labels:
+        {{- include "evoregistry.selectorLabels" $ | nindent 8 }}
+        app.kubernetes.io/component: {{ $w.name }}
+    spec:
+      serviceAccountName: {{ include "evoregistry.serviceAccountName" $ }}
+      securityContext:
+        {{- toYaml $.Values.podSecurityContext | nindent 8 }}
+      containers:
+        - name: {{ $w.name }}
+          image: "{{ $.Values.image.repository }}:{{ $.Values.image.tag }}"
+          imagePullPolicy: {{ $.Values.image.pullPolicy }}
+          args:
+            {{- toYaml $w.args | nindent 12 }}
+          ports:
+            - name: http
+              containerPort: {{ $.Values.service.port }}
+              protocol: TCP
+          env:
+            - name: EVOREGISTRY_INTERNAL_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $.Values.auth.existingSecret }}
+                  key: {{ $.Values.auth.internalTokenKey }}
+            - name: EVOREGISTRY_WEBHOOK_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $.Values.auth.existingSecret }}
+                  key: {{ $.Values.auth.webhookSecretKey }}
+          livenessProbe:
+            httpGet:
+              path: /v1/health
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          readinessProbe:
+            httpGet:
+              path: /v1/health
+              port: http
+            initialDelaySeconds: 3
+            periodSeconds: 5
+          resources:
+            {{- toYaml $.Values.resources | nindent 12 }}
+          securityContext:
+            {{- toYaml $.Values.securityContext | nindent 12 }}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir: {}
+{{- end }}
+{{- end }}

@@ -466,4 +466,19 @@ observability:
 	if groups, ok := root["groups"].([]any); !ok || len(groups) == 0 {
 		t.Fatalf("expected non-empty groups in prometheus-alerts.yaml")
 	}
+
+	// 校验 Helm Chart.yaml、values.yaml 与 GitHub Release Workflow YAML 可合法解析
+	for _, rel := range []string{
+		filepath.Join("..", "..", "deployments", "helm", "evoregistry", "Chart.yaml"),
+		filepath.Join("..", "..", "deployments", "helm", "evoregistry", "values.yaml"),
+		filepath.Join("..", "..", ".github", "workflows", "release.yml"),
+	} {
+		raw, err := os.ReadFile(rel)
+		if err != nil {
+			t.Fatalf("read %s failed: %v", rel, err)
+		}
+		if _, err := ParseYAML(string(raw)); err != nil {
+			t.Fatalf("ParseYAML(%s) failed: %v", rel, err)
+		}
+	}
 }

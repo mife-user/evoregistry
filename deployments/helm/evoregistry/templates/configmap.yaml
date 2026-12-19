@@ -1,0 +1,27 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "evoregistry.fullname" . }}-config
+  labels:
+    {{- include "evoregistry.labels" . | nindent 4 }}
+data:
+  config.yaml: |
+    mode: production
+    server:
+      addr: "0.0.0.0:{{ .Values.service.port }}"
+      enable_console: false
+    storage:
+      driver: {{ .Values.storage.driver | quote }}
+      dsn: "${EVOREGISTRY_PG_DSN}"
+    event_bus:
+      driver: {{ .Values.eventBus.driver | quote }}
+      url: {{ .Values.eventBus.url | quote }}
+      stream: {{ .Values.eventBus.stream | quote }}
+    sandbox:
+      driver: {{ .Values.sandbox.driver | quote }}
+      microvm_backend: {{ .Values.sandbox.microvmBackend | quote }}
+    observability:
+      service_name: {{ .Values.observability.serviceName | quote }}
+      otlp_traces_endpoint: {{ .Values.observability.otlpTracesEndpoint | quote }}
+      otlp_metrics_endpoint: {{ .Values.observability.otlpMetricsEndpoint | quote }}
+      flush_interval_sec: {{ .Values.observability.flushIntervalSec }}

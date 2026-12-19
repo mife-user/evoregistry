@@ -1,0 +1,15 @@
+apiVersion: v2
+name: evoregistry
+description: EvoRegistry v4.0 — AI-native multi-agent tool asset ledger and bounded self-healing control plane
+type: application
+version: 1.0.0
+appVersion: "1.0.0"
+keywords:
+  - ai-agents
+  - mcp
+  - tool-registry
+  - self-healing
+  - opentelemetry
+home: https://github.com/evoregistry/evoregistry
+maintainers:
+  - name: EvoRegistry Maintainers

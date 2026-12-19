@@ -402,7 +402,11 @@ func TestServeStdioConcurrentNotificationsAndBackpressure(t *testing.T) {
 	srv, rt, _, _ := setupTestMCPServer(t)
 
 	// 1. 慢客户端背压测试：注册一个永不消费的订阅者，连续发送 > subscriberChannelDepth 通知不得阻塞路由晋升
-	slowSub, err := srv.addSubscriber("slow-sess", false)
+	slowSess, err := srv.createSession(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	slowSub, err := srv.addSubscriber(slowSess.id, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -950,6 +954,135 @@ func TestH303MCPShadowMirrorNonBlockingSemAndArgsDeepCopy(t *testing.T) {
 		if len(items) == 0 || items[0] != "clean" {
 			t.Fatalf("mirror %d slice polluted: %+v", i, ma)
 		}
+	}
+}
+
+func TestH303ReviewFixesOriginAllowlistLegacyAtomicityAndCloneGuards(t *testing.T) {
+	// 1. DNS Rebinding 防护：配置 AllowedHosts 后同时校验 Host 与 Origin（含无 Origin 头请求）
+	srv, rt, st, _ := setupTestMCPServer(t)
+	defer srv.Close()
+	srv.SetAllowedHosts([]string{"127.0.0.1", "localhost", "[::1]"})
+
+	rebindReq := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"ping"}`))
+	rebindReq.Host = "evil.attacker.example:8080"
+	rebindReq.Header.Set("Origin", "http://evil.attacker.example:8080")
+	rebindReq.Header.Set("Content-Type", "application/json")
+	recRebind := httptest.NewRecorder()
+	srv.ServeHTTP(recRebind, rebindReq)
+	if recRebind.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 on DNS rebinding Origin==Host outside allowlist, got %d", recRebind.Code)
+	}
+
+	noOriginRebindReq := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"ping"}`))
+	noOriginRebindReq.Host = "evil.attacker.example:8080"
+	noOriginRebindReq.Header.Set("Content-Type", "application/json")
+	recNoOriginRebind := httptest.NewRecorder()
+	srv.ServeHTTP(recNoOriginRebind, noOriginRebindReq)
+	if recNoOriginRebind.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 on Host outside allowlist even without Origin, got %d", recNoOriginRebind.Code)
+	}
+
+	// 多 Origin 头与纯空白 Origin 必须拒绝
+	multiOriginReq := httptest.NewRequest(http.MethodPost, "/mcp", nil)
+	multiOriginReq.Host = "127.0.0.1:8080"
+	multiOriginReq.Header.Add("Origin", "http://127.0.0.1:8080")
+	multiOriginReq.Header.Add("Origin", "https://evil.example")
+	if srv.validateMCPOrigin(multiOriginReq) {
+		t.Fatal("expected multiple Origin headers to be rejected")
+	}
+	blankOriginReq := httptest.NewRequest(http.MethodPost, "/mcp", nil)
+	blankOriginReq.Host = "127.0.0.1:8080"
+	blankOriginReq.Header.Set("Origin", "   ")
+	if srv.validateMCPOrigin(blankOriginReq) {
+		t.Fatal("expected whitespace-only Origin header to be rejected")
+	}
+
+	// IPv6 规范化等价与前导零端口/裸 IPv6/双尾点拒绝
+	v6Req := httptest.NewRequest(http.MethodPost, "/mcp", nil)
+	v6Req.Host = "[::1]:8443"
+	v6Req.Header.Set("Origin", "https://[0:0:0:0:0:0:0:1]:8443")
+	if !srv.validateMCPOrigin(v6Req) {
+		t.Fatal("expected canonicalized IPv6 Origin to match [::1]:8443")
+	}
+	bareV6Req := httptest.NewRequest(http.MethodPost, "/mcp", nil)
+	bareV6Req.Host = "::1"
+	bareV6Req.Header.Set("Origin", "http://[::1]")
+	if srv.validateMCPOrigin(bareV6Req) {
+		t.Fatal("expected bare unbracketed IPv6 Host to be rejected")
+	}
+	leadingZeroPortReq := httptest.NewRequest(http.MethodPost, "/mcp", nil)
+	leadingZeroPortReq.Host = "127.0.0.1:8080"
+	leadingZeroPortReq.Header.Set("Origin", "http://127.0.0.1:08080")
+	if srv.validateMCPOrigin(leadingZeroPortReq) {
+		t.Fatal("expected leading-zero port to be rejected")
+	}
+
+	// RequireHTTPS（TLS 终止反代后）阻断 http:// 降级
+	srv.SetRequireHTTPS(true)
+	downgradeReq := httptest.NewRequest(http.MethodPost, "/mcp", nil)
+	downgradeReq.Host = "127.0.0.1"
+	downgradeReq.Header.Set("Origin", "http://127.0.0.1")
+	if srv.validateMCPOrigin(downgradeReq) {
+		t.Fatal("expected http:// Origin to be rejected when RequireHTTPS is true")
+	}
+	srv.SetRequireHTTPS(false)
+
+	// 2. cloneMCPMap 拒绝循环 map 与超深 (>64) 嵌套，shadow_mirror 跳过且计入 DroppedMirrorCount
+	cyclicArgs := map[string]any{}
+	cyclicArgs["self"] = cyclicArgs
+	if _, err := cloneMCPMap(cyclicArgs); err == nil {
+		t.Fatal("expected cloneMCPMap to reject cyclic map")
+	}
+	deepArgs := map[string]any{"leaf": "ok"}
+	for i := 0; i < 80; i++ {
+		deepArgs = map[string]any{"nest": deepArgs}
+	}
+	if _, err := cloneMCPMap(deepArgs); err == nil {
+		t.Fatal("expected cloneMCPMap to reject nesting depth > 64")
+	}
+	v1Art := v1.ToolArtifact{
+		ContentHash:     "sha256:v1-deep-mirror",
+		Name:            "tool:deep_mirror",
+		ActorRole:       v1.ActorHuman,
+		SideEffectLevel: v1.SideEffectReadOnly,
+		Payload:         v1.ToolPayload{Entrypoint: "main:execute", SourceCode: "def execute(p): return {}"},
+	}
+	v2Art := v1Art
+	v2Art.ContentHash = "sha256:v2-deep-mirror"
+	_ = st.PutArtifact(store.ArtifactRecord{Artifact: v1Art, State: model.ArtifactActive}, nil)
+	_ = st.PutArtifact(store.ArtifactRecord{Artifact: v2Art, State: model.ArtifactActive}, nil)
+	_, _ = rt.BindDirect("tool:deep_mirror@stable", v1Art.Name, v1Art.ContentHash, v1.SideEffectReadOnly)
+	_, _ = rt.StartCandidateRollout(context.Background(), "tool:deep_mirror@stable", v2Art.ContentHash, true, 100)
+	beforeDrop := srv.DroppedMirrorCount()
+	if _, _, err := srv.callTool(context.Background(), "tool:deep_mirror@stable", deepArgs); err != nil {
+		t.Fatalf("expected primary callTool to succeed while dropping uncloneable mirror: %v", err)
+	}
+	if srv.DroppedMirrorCount() != beforeDrop+1 {
+		t.Fatalf("expected DroppedMirrorCount to increment on deep args mirror drop")
+	}
+
+	// 3. createLegacySessionAndSubscriber 在流满时不得淘汰既有会话，且 addSubscriber 拒绝不存在的会话
+	srv2, _, _, _ := setupTestMCPServer(t)
+	defer srv2.Close()
+	if _, err := srv2.addSubscriber("mcp-nonexistent", false); err == nil {
+		t.Fatal("expected addSubscriber to reject nonexistent sessionID")
+	}
+	srv2.SetMaxSessions(maxSSEStreams)
+	var keepSess *mcpSession
+	for i := 0; i < maxSSEStreams; i++ {
+		ss, _, err := srv2.createLegacySessionAndSubscriber()
+		if err != nil {
+			t.Fatalf("legacy session %d failed: %v", i, err)
+		}
+		if i == 0 {
+			keepSess = ss
+		}
+	}
+	if _, _, err := srv2.createLegacySessionAndSubscriber(); err == nil {
+		t.Fatal("expected createLegacySessionAndSubscriber to fail when streams full")
+	}
+	if _, ok := srv2.getSessionForMode(keepSess.id, true); !ok {
+		t.Fatal("expected existing legacy session to NOT be evicted when stream limit is full")
 	}
 }
 

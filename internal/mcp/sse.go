@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -29,79 +30,201 @@ const (
 	sseWriteDeadline       = 10 * time.Second
 )
 
-const maxMCPCloneDepth = 64
+const (
+	maxMCPCloneDepth = 64
+	maxMCPCloneNodes = 10000
+)
 
-func cloneMCPMap(m map[string]any) map[string]any {
+func cloneMCPMap(m map[string]any) (map[string]any, error) {
 	if m == nil {
-		return nil
+		return nil, nil
 	}
-	out, _ := cloneMCPValue(m, 0).(map[string]any)
-	return out
+	steps := 0
+	cloned, err := cloneMCPValue(m, 0, &steps, make(map[uintptr]bool))
+	if err != nil {
+		return nil, err
+	}
+	out, _ := cloned.(map[string]any)
+	return out, nil
 }
 
-func cloneMCPValue(v any, depth int) any {
-	if v == nil || depth > maxMCPCloneDepth {
-		return v
+func cloneMCPContainerPtr(v any) (uintptr, bool) {
+	if v == nil {
+		return 0, false
+	}
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
+	case reflect.Map:
+		if rv.IsNil() {
+			return 0, false
+		}
+		p := rv.Pointer()
+		return p, p != 0
+	case reflect.Slice:
+		if rv.IsNil() || rv.Len() == 0 {
+			return 0, false
+		}
+		p := rv.Pointer()
+		return p, p != 0
+	default:
+		return 0, false
+	}
+}
+
+func cloneMCPValue(v any, depth int, steps *int, active map[uintptr]bool) (any, error) {
+	if v == nil {
+		return nil, nil
+	}
+	*steps++
+	if *steps > maxMCPCloneNodes {
+		return nil, fmt.Errorf("argument clone node budget (%d) exceeded", maxMCPCloneNodes)
+	}
+	if depth > maxMCPCloneDepth {
+		return nil, fmt.Errorf("argument nesting depth (%d) exceeded", maxMCPCloneDepth)
 	}
 	switch tv := v.(type) {
 	case map[string]any:
 		if tv == nil {
-			return (map[string]any)(nil)
+			return (map[string]any)(nil), nil
+		}
+		if ptr, ok := cloneMCPContainerPtr(tv); ok {
+			if active[ptr] {
+				return nil, errors.New("cyclic map detected in arguments")
+			}
+			active[ptr] = true
+			defer delete(active, ptr)
 		}
 		cp := make(map[string]any, len(tv))
 		for k, val := range tv {
-			cp[k] = cloneMCPValue(val, depth+1)
+			cloned, err := cloneMCPValue(val, depth+1, steps, active)
+			if err != nil {
+				return nil, err
+			}
+			cp[k] = cloned
 		}
-		return cp
+		return cp, nil
 	case map[string]string:
 		if tv == nil {
-			return (map[string]string)(nil)
+			return (map[string]string)(nil), nil
 		}
 		cp := make(map[string]string, len(tv))
 		for k, val := range tv {
 			cp[k] = val
 		}
-		return cp
+		return cp, nil
 	case []any:
 		if tv == nil {
-			return ([]any)(nil)
+			return ([]any)(nil), nil
+		}
+		if ptr, ok := cloneMCPContainerPtr(tv); ok {
+			if active[ptr] {
+				return nil, errors.New("cyclic slice detected in arguments")
+			}
+			active[ptr] = true
+			defer delete(active, ptr)
 		}
 		cp := make([]any, len(tv))
 		for i, val := range tv {
-			cp[i] = cloneMCPValue(val, depth+1)
+			cloned, err := cloneMCPValue(val, depth+1, steps, active)
+			if err != nil {
+				return nil, err
+			}
+			cp[i] = cloned
 		}
-		return cp
+		return cp, nil
 	case []string:
 		if tv == nil {
-			return ([]string)(nil)
+			return ([]string)(nil), nil
 		}
-		return append([]string(nil), tv...)
+		return append([]string(nil), tv...), nil
 	case []int:
 		if tv == nil {
-			return ([]int)(nil)
+			return ([]int)(nil), nil
 		}
-		return append([]int(nil), tv...)
+		return append([]int(nil), tv...), nil
 	case []float64:
 		if tv == nil {
-			return ([]float64)(nil)
+			return ([]float64)(nil), nil
 		}
-		return append([]float64(nil), tv...)
+		return append([]float64(nil), tv...), nil
 	case []map[string]any:
 		if tv == nil {
-			return ([]map[string]any)(nil)
+			return ([]map[string]any)(nil), nil
+		}
+		if ptr, ok := cloneMCPContainerPtr(tv); ok {
+			if active[ptr] {
+				return nil, errors.New("cyclic slice detected in arguments")
+			}
+			active[ptr] = true
+			defer delete(active, ptr)
 		}
 		cp := make([]map[string]any, len(tv))
 		for i, m := range tv {
-			cp[i], _ = cloneMCPValue(m, depth+1).(map[string]any)
+			cloned, err := cloneMCPValue(m, depth+1, steps, active)
+			if err != nil {
+				return nil, err
+			}
+			cp[i], _ = cloned.(map[string]any)
 		}
-		return cp
+		return cp, nil
 	case []byte:
 		if tv == nil {
-			return ([]byte)(nil)
+			return ([]byte)(nil), nil
 		}
-		return append([]byte(nil), tv...)
+		return append([]byte(nil), tv...), nil
 	default:
-		return v
+		rv := reflect.ValueOf(v)
+		switch rv.Kind() {
+		case reflect.Map:
+			if rv.IsNil() {
+				return v, nil
+			}
+			if ptr, ok := cloneMCPContainerPtr(v); ok {
+				if active[ptr] {
+					return nil, errors.New("cyclic map detected in arguments")
+				}
+				active[ptr] = true
+				defer delete(active, ptr)
+			}
+			cp := reflect.MakeMapWithSize(rv.Type(), rv.Len())
+			iter := rv.MapRange()
+			for iter.Next() {
+				val, err := cloneMCPValue(iter.Value().Interface(), depth+1, steps, active)
+				if err != nil {
+					return nil, err
+				}
+				if val == nil {
+					cp.SetMapIndex(iter.Key(), reflect.Zero(rv.Type().Elem()))
+				} else {
+					cp.SetMapIndex(iter.Key(), reflect.ValueOf(val))
+				}
+			}
+			return cp.Interface(), nil
+		case reflect.Slice:
+			if rv.IsNil() {
+				return v, nil
+			}
+			if ptr, ok := cloneMCPContainerPtr(v); ok {
+				if active[ptr] {
+					return nil, errors.New("cyclic slice detected in arguments")
+				}
+				active[ptr] = true
+				defer delete(active, ptr)
+			}
+			cp := reflect.MakeSlice(rv.Type(), rv.Len(), rv.Len())
+			for i := 0; i < rv.Len(); i++ {
+				val, err := cloneMCPValue(rv.Index(i).Interface(), depth+1, steps, active)
+				if err != nil {
+					return nil, err
+				}
+				if val != nil {
+					cp.Index(i).Set(reflect.ValueOf(val))
+				}
+			}
+			return cp.Interface(), nil
+		default:
+			return v, nil
+		}
 	}
 }
 
@@ -151,39 +274,27 @@ func (s *Server) evictSessionLocked(id string) []*sseSubscriber {
 	return toClose
 }
 
-func (s *Server) createSession(legacy bool) (*mcpSession, error) {
-	id, err := newSessionID()
-	if err != nil {
-		return nil, err
+type evictedSessionInfo struct {
+	id     string
+	legacy bool
+	limit  int
+}
+
+func (s *Server) makeRoomForSessionLocked(now time.Time) ([]*sseSubscriber, []evictedSessionInfo) {
+	capLimit := s.maxSessions
+	if capLimit <= 0 {
+		capLimit = defaultMaxMCPSessions
 	}
-	now := time.Now().UTC()
-	sess := &mcpSession{
-		id:       id,
-		legacy:   legacy,
-		lastSeen: now,
-	}
-	type evictedInfo struct {
-		id     string
-		legacy bool
-		limit  int
+	if len(s.sessions) < capLimit {
+		return nil, nil
 	}
 	var toClose []*sseSubscriber
-	var evicted []evictedInfo
-
-	s.mu.Lock()
-	if s.closedFlag {
-		s.mu.Unlock()
-		return nil, errors.New("mcp server closed")
-	}
-	// 先清扫过期非 legacy 会话并同步关闭其关联 SSE 流
+	var evicted []evictedSessionInfo
+	// 仅在触达容量上限时清扫过期非 legacy 会话并同步关闭其关联 SSE 流
 	for sid, cur := range s.sessions {
 		if !cur.legacy && now.Sub(cur.lastSeen) > defaultSessionTTL {
 			toClose = append(toClose, s.evictSessionLocked(sid)...)
 		}
-	}
-	capLimit := s.maxSessions
-	if capLimit <= 0 {
-		capLimit = defaultMaxMCPSessions
 	}
 	// 若仍达容量上限，执行 LRU 淘汰：优先淘汰非 legacy 最久未活跃会话，其次 legacy 最久未活跃会话
 	for len(s.sessions) >= capLimit {
@@ -216,8 +327,29 @@ func (s *Server) createSession(legacy bool) (*mcpSession, error) {
 			break
 		}
 		toClose = append(toClose, s.evictSessionLocked(victimID)...)
-		evicted = append(evicted, evictedInfo{id: victimID, legacy: victimLegacy, limit: capLimit})
+		evicted = append(evicted, evictedSessionInfo{id: victimID, legacy: victimLegacy, limit: capLimit})
 	}
+	return toClose, evicted
+}
+
+func (s *Server) createSession(legacy bool) (*mcpSession, error) {
+	id, err := newSessionID()
+	if err != nil {
+		return nil, err
+	}
+	now := time.Now().UTC()
+	sess := &mcpSession{
+		id:       id,
+		legacy:   legacy,
+		lastSeen: now,
+	}
+
+	s.mu.Lock()
+	if s.closedFlag {
+		s.mu.Unlock()
+		return nil, errors.New("mcp server closed")
+	}
+	toClose, evicted := s.makeRoomForSessionLocked(now)
 	s.sessions[sess.id] = sess
 	s.mu.Unlock()
 
@@ -228,6 +360,68 @@ func (s *Server) createSession(legacy bool) (*mcpSession, error) {
 		slog.Warn("mcp session evicted due to capacity limit", "evicted_session_id", ev.id, "legacy", ev.legacy, "limit", ev.limit)
 	}
 	return sess, nil
+}
+
+// createLegacySessionAndSubscriber 在单把锁内原子检查流上限、淘汰/建会话并登记订阅者，
+// 防止流满时误淘汰存量活跃会话，也避免建会话与订阅之间出现孤儿 SSE 流竞态。
+func (s *Server) createLegacySessionAndSubscriber() (*mcpSession, *sseSubscriber, error) {
+	sessID, err := newSessionID()
+	if err != nil {
+		return nil, nil, err
+	}
+	subID, err := newStreamID()
+	if err != nil {
+		return nil, nil, err
+	}
+	now := time.Now().UTC()
+	sess := &mcpSession{
+		id:       sessID,
+		legacy:   true,
+		lastSeen: now,
+	}
+	sub := &sseSubscriber{
+		id:        subID,
+		sessionID: sessID,
+		legacy:    true,
+		ch:        make(chan sseFrame, subscriberChannelDepth),
+		done:      make(chan struct{}),
+	}
+
+	s.mu.Lock()
+	if s.closedFlag {
+		s.mu.Unlock()
+		sub.close()
+		return nil, nil, errors.New("mcp server closed")
+	}
+	if len(s.streams) >= maxSSEStreams {
+		s.mu.Unlock()
+		sub.close()
+		return nil, nil, errors.New("too many active SSE subscribers")
+	}
+	toClose, evicted := s.makeRoomForSessionLocked(now)
+	s.sessions[sess.id] = sess
+	s.streams[sub.id] = sub
+	s.mu.Unlock()
+
+	for _, old := range toClose {
+		old.close()
+	}
+	for _, ev := range evicted {
+		slog.Warn("mcp session evicted due to capacity limit", "evicted_session_id", ev.id, "legacy", ev.legacy, "limit", ev.limit)
+	}
+	return sess, sub, nil
+}
+
+func (s *Server) touchSession(id string) {
+	if id == "" {
+		return
+	}
+	now := time.Now().UTC()
+	s.mu.Lock()
+	if sess, ok := s.sessions[id]; ok {
+		sess.lastSeen = now
+	}
+	s.mu.Unlock()
 }
 
 func (s *Server) getSessionForMode(id string, wantLegacy bool) (*mcpSession, bool) {
@@ -291,6 +485,13 @@ func (s *Server) addSubscriber(sessionID string, legacy bool) (*sseSubscriber, e
 	if s.closedFlag {
 		sub.close()
 		return nil, errors.New("mcp server closed")
+	}
+	if sessionID != "" {
+		sess, ok := s.sessions[sessionID]
+		if !ok || sess.legacy != legacy {
+			sub.close()
+			return nil, errors.New("session not found")
+		}
 	}
 	if len(s.streams) >= maxSSEStreams {
 		sub.close()
@@ -388,7 +589,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "mcp server closed", http.StatusServiceUnavailable)
 		return
 	}
-	if !validateMCPOrigin(r) {
+	if !s.validateMCPOrigin(r) {
 		http.Error(w, "forbidden origin", http.StatusForbidden)
 		return
 	}
@@ -410,7 +611,7 @@ func (s *Server) ServeLegacySSE(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "mcp server closed", http.StatusServiceUnavailable)
 		return
 	}
-	if !validateMCPOrigin(r) {
+	if !s.validateMCPOrigin(r) {
 		http.Error(w, "forbidden origin", http.StatusForbidden)
 		return
 	}
@@ -424,14 +625,8 @@ func (s *Server) ServeLegacySSE(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	sess, err := s.createSession(true)
+	sess, sub, err := s.createLegacySessionAndSubscriber()
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusServiceUnavailable)
-		return
-	}
-	sub, err := s.addSubscriber(sess.id, true)
-	if err != nil {
-		s.deleteSessionForMode(sess.id, true)
 		http.Error(w, err.Error(), http.StatusServiceUnavailable)
 		return
 	}
@@ -583,6 +778,10 @@ func (s *Server) handleGetMCP(w http.ResponseWriter, r *http.Request) {
 
 	sub, err := s.addSubscriber(sessionID, false)
 	if err != nil {
+		if err.Error() == "session not found" {
+			http.Error(w, "session not found", http.StatusNotFound)
+			return
+		}
 		http.Error(w, err.Error(), http.StatusServiceUnavailable)
 		return
 	}
@@ -642,10 +841,12 @@ func (s *Server) streamSubscriber(w http.ResponseWriter, flusher http.Flusher, r
 			if err := writeSSEFrameWithDeadline(w, flusher, msg); err != nil {
 				return
 			}
+			s.touchSession(sub.sessionID)
 		case <-ticker.C:
 			if err := writeSSEFrameWithDeadline(w, flusher, ": ping\n\n"); err != nil {
 				return
 			}
+			s.touchSession(sub.sessionID)
 		}
 	}
 }
@@ -667,12 +868,43 @@ func setSSEHeaders(w http.ResponseWriter) {
 	w.Header().Set("X-Accel-Buffering", "no")
 }
 
+func (s *Server) validateMCPOrigin(r *http.Request) bool {
+	s.mu.RLock()
+	allowedHosts := s.allowedHosts
+	requireHTTPS := s.requireHTTPS
+	s.mu.RUnlock()
+	return validateMCPOriginWithPolicy(r, allowedHosts, requireHTTPS)
+}
+
 func validateMCPOrigin(r *http.Request) bool {
-	origin := strings.TrimSpace(r.Header.Get("Origin"))
-	if origin == "" {
-		return true
+	return validateMCPOriginWithPolicy(r, nil, false)
+}
+
+func validateMCPOriginWithPolicy(r *http.Request, allowedHosts map[string]struct{}, requireHTTPS bool) bool {
+	effectiveHTTPS := r.TLS != nil || requireHTTPS
+	defaultReqPort := "80"
+	if effectiveHTTPS {
+		defaultReqPort = "443"
 	}
-	if strings.EqualFold(origin, "null") {
+
+	origins := r.Header.Values("Origin")
+	// 若配置了 Host 白名单，即使无 Origin 头也校验 r.Host，防御 DNS Rebinding
+	if len(origins) == 0 {
+		if len(allowedHosts) == 0 {
+			return true
+		}
+		reqHost, _, ok := parseHostAndPort(strings.TrimSpace(r.Host), defaultReqPort)
+		if !ok {
+			return false
+		}
+		_, allowed := allowedHosts[reqHost]
+		return allowed
+	}
+	if len(origins) > 1 {
+		return false
+	}
+	origin := strings.TrimSpace(origins[0])
+	if origin == "" || strings.EqualFold(origin, "null") {
 		return false
 	}
 	for i := 0; i < len(origin); i++ {
@@ -691,20 +923,34 @@ func validateMCPOrigin(r *http.Request) bool {
 	if scheme != "http" && scheme != "https" {
 		return false
 	}
-	if r.TLS != nil && scheme != "https" {
+	if effectiveHTTPS && scheme != "https" {
 		return false
 	}
-	defaultPort := "80"
+	originDefaultPort := "80"
 	if scheme == "https" {
-		defaultPort = "443"
+		originDefaultPort = "443"
 	}
-	originHost, originPort, ok := parseHostAndPort(u.Host, defaultPort)
+	originHost, originPort, ok := parseHostAndPort(u.Host, originDefaultPort)
 	if !ok {
 		return false
 	}
-	reqHost, reqPort, ok := parseHostAndPort(strings.TrimSpace(r.Host), defaultPort)
+	if len(allowedHosts) > 0 {
+		if _, allowed := allowedHosts[originHost]; !allowed {
+			return false
+		}
+	}
+	reqDefaultPort := originDefaultPort
+	if effectiveHTTPS {
+		reqDefaultPort = "443"
+	}
+	reqHost, reqPort, ok := parseHostAndPort(strings.TrimSpace(r.Host), reqDefaultPort)
 	if !ok {
 		return false
+	}
+	if len(allowedHosts) > 0 {
+		if _, allowed := allowedHosts[reqHost]; !allowed {
+			return false
+		}
 	}
 	return originHost == reqHost && originPort == reqPort
 }
@@ -728,12 +974,13 @@ func parseHostAndPort(hostport, defaultPort string) (host, port string, ok bool)
 		if h == "" || !strings.Contains(h, ":") {
 			return "", "", false
 		}
-		if ip := net.ParseIP(h); ip == nil {
+		ip := net.ParseIP(h)
+		if ip == nil {
 			return "", "", false
 		}
 		rest := hostport[end+1:]
 		if rest == "" {
-			return strings.ToLower(h), defaultPort, true
+			return ip.String(), defaultPort, true
 		}
 		if !strings.HasPrefix(rest, ":") {
 			return "", "", false
@@ -742,17 +989,13 @@ func parseHostAndPort(hostport, defaultPort string) (host, port string, ok bool)
 		if !isValidPort(p) {
 			return "", "", false
 		}
-		return strings.ToLower(h), p, true
-	}
-	// Bare IPv6 address (e.g. "::1")
-	if strings.Count(hostport, ":") > 1 {
-		if ip := net.ParseIP(hostport); ip == nil {
-			return "", "", false
-		}
-		return strings.ToLower(hostport), defaultPort, true
+		return ip.String(), p, true
 	}
 	if h, p, splitErr := net.SplitHostPort(hostport); splitErr == nil {
 		if h == "" || !isValidPort(p) {
+			return "", "", false
+		}
+		if strings.HasSuffix(h, "..") {
 			return "", "", false
 		}
 		h = strings.ToLower(strings.TrimSuffix(h, "."))
@@ -762,7 +1005,10 @@ func parseHostAndPort(hostport, defaultPort string) (host, port string, ok bool)
 		return h, p, true
 	}
 	if strings.Contains(hostport, ":") {
-		// Reject trailing empty port like "example.com:" or malformed host:port
+		// Reject bare IPv6 (must be bracketed per RFC 9110), trailing empty port, or malformed host:port
+		return "", "", false
+	}
+	if strings.HasSuffix(hostport, "..") {
 		return "", "", false
 	}
 	h := strings.ToLower(strings.TrimSuffix(hostport, "."))
@@ -773,7 +1019,7 @@ func parseHostAndPort(hostport, defaultPort string) (host, port string, ok bool)
 }
 
 func isValidPort(p string) bool {
-	if p == "" || len(p) > 5 {
+	if p == "" || len(p) > 5 || p[0] == '0' {
 		return false
 	}
 	for i := 0; i < len(p); i++ {

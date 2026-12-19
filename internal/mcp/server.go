@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net/http"
 	"reflect"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -91,6 +92,8 @@ type Server struct {
 	mirrorSem      chan struct{}
 	droppedMirrors atomic.Int64
 	maxSessions    int
+	allowedHosts   map[string]struct{}
+	requireHTTPS   bool
 }
 
 func NewServer(st store.Store, rt *alias.Router, exec runtime.ToolExecutor, tel TelemetryRecorder) *Server {
@@ -123,8 +126,37 @@ func (s *Server) SetMaxSessions(n int) {
 	if n <= 0 {
 		return
 	}
+	if n < maxSSEStreams {
+		slog.Warn("mcp maxSessions set below maxSSEStreams", "max_sessions", n, "max_sse_streams", maxSSEStreams)
+	}
 	s.mu.Lock()
 	s.maxSessions = n
+	s.mu.Unlock()
+}
+
+// SetAllowedHosts 配置允许的 Host / Origin 主机名白名单（防御 DNS Rebinding）。
+// 传入空切片清空限制（回退至严格同源 Origin==Host 校验）。
+func (s *Server) SetAllowedHosts(hosts []string) {
+	var m map[string]struct{}
+	if len(hosts) > 0 {
+		m = make(map[string]struct{}, len(hosts))
+		for _, raw := range hosts {
+			h, _, ok := parseHostAndPort(strings.TrimSpace(raw), "80")
+			if !ok {
+				continue
+			}
+			m[h] = struct{}{}
+		}
+	}
+	s.mu.Lock()
+	s.allowedHosts = m
+	s.mu.Unlock()
+}
+
+// SetRequireHTTPS 强制 Origin 使用 https 协议并默认按 443 端口归一化（适用于 TLS 终止反向代理后）。
+func (s *Server) SetRequireHTTPS(require bool) {
+	s.mu.Lock()
+	s.requireHTTPS = require
 	s.mu.Unlock()
 }
 
@@ -394,9 +426,21 @@ func (s *Server) callTool(ctx context.Context, aliasURI string, args map[string]
 	hasMirror := false
 	if dec.MirrorHash != "" && rec.Artifact.SideEffectLevel == v1.SideEffectReadOnly {
 		if mirrorRec, ok := s.store.GetArtifact(dec.MirrorHash); ok && mirrorRec.Artifact.SideEffectLevel == v1.SideEffectReadOnly {
-			mirrorArt = mirrorRec.Artifact
-			mirrorArgs = cloneMCPMap(args)
-			hasMirror = true
+			// 快速路径：服务已关闭或信号量已满时避免对大入参执行无谓深拷贝
+			if !s.isClosed() && len(s.mirrorSem) < cap(s.mirrorSem) {
+				copied, cloneErr := cloneMCPMap(args)
+				if cloneErr != nil {
+					s.droppedMirrors.Add(1)
+					slog.Warn("mcp shadow_mirror dropped: failed to deep-copy arguments", "alias", dec.AliasURI, "mirror_hash", mirrorRec.Artifact.ContentHash, "error", cloneErr)
+				} else {
+					mirrorArt = mirrorRec.Artifact
+					mirrorArgs = copied
+					hasMirror = true
+				}
+			} else if !s.isClosed() {
+				s.droppedMirrors.Add(1)
+				slog.Warn("mcp shadow_mirror dropped: concurrency semaphore saturated", "alias", dec.AliasURI, "mirror_hash", mirrorRec.Artifact.ContentHash)
+			}
 		}
 	}
 
@@ -417,6 +461,11 @@ func (s *Server) callTool(ctx context.Context, aliasURI string, args map[string]
 				go func(art v1.ToolArtifact, copiedArgs map[string]any) {
 					defer s.mirrorWG.Done()
 					defer func() { <-s.mirrorSem }()
+					defer func() {
+						if r := recover(); r != nil {
+							slog.Error("mcp shadow_mirror panic recovered", "alias", dec.AliasURI, "mirror_hash", art.ContentHash, "panic", r)
+						}
+					}()
 					if s.baseCtx.Err() != nil {
 						return
 					}

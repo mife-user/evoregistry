@@ -5,6 +5,7 @@ import (
 	"flag"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -256,19 +257,26 @@ func runServer(args []string) {
 		os.Exit(1)
 	}
 
+	if application.MCP != nil {
+		if isLoopbackListenAddr(cfg.ListenAddr) {
+			application.MCP.SetAllowedHosts([]string{"127.0.0.1", "localhost", "[::1]"})
+		}
+	}
+
 	srv := &http.Server{
 		Addr:              cfg.ListenAddr,
-		Handler:           application.Handler(),
+		Handler:           withNonSSEWriteTimeout(application.Handler(), 60*time.Second),
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,
 		IdleTimeout:       120 * time.Second,
 		MaxHeaderBytes:    1 << 20, // 1 MiB
-		// 不设置全局 WriteTimeout，避免切断 /mcp 与 /mcp/sse 长连接 SSE 流；SSE 逐帧写超时由 sse.go 控制。
+		// 不设置全局 WriteTimeout，避免切断 /mcp 与 /mcp/sse 长连接 SSE 流；非 SSE 路由由中间件施加写超时。
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	listenErrCh := make(chan error, 1)
 	go func() {
 		slog.Info("EvoRegistry 服务已启动",
 			"mode", cfg.Mode,
@@ -279,20 +287,29 @@ func runServer(args []string) {
 			"mcp_endpoint", "http://"+cfg.ListenAddr+"/mcp",
 		)
 		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			slog.Error("HTTP 服务异常退出", "error", err)
-			shutdownCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-			_ = application.Close(shutdownCtx)
-			cancel()
-			stop()
-			os.Exit(1)
+			listenErrCh <- err
 		}
 	}()
 
-	<-ctx.Done()
+	exitCode := 0
+	select {
+	case <-ctx.Done():
+	case err := <-listenErrCh:
+		slog.Error("HTTP 服务异常退出", "error", err)
+		exitCode = 1
+	}
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	_ = srv.Shutdown(shutdownCtx)
-	_ = application.Close(shutdownCtx)
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		slog.Warn("HTTP 服务优雅关闭失败", "error", err)
+	}
+	if err := application.Close(shutdownCtx); err != nil {
+		slog.Warn("应用资源关闭失败", "error", err)
+	}
+	if exitCode != 0 {
+		stop()
+		os.Exit(exitCode)
+	}
 	slog.Info("EvoRegistry 已安全退出")
 }
 
@@ -483,41 +500,75 @@ func runSplitComponent(component string, args []string) {
 
 	srv := &http.Server{
 		Addr:              *addr,
-		Handler:           svc.Handler(),
+		Handler:           withNonSSEWriteTimeout(svc.Handler(), 60*time.Second),
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,
 		IdleTimeout:       120 * time.Second,
 		MaxHeaderBytes:    1 << 20, // 1 MiB
-		// 不设置全局 WriteTimeout，避免切断 /mcp 与 /mcp/sse 长连接 SSE 流；SSE 逐帧写超时由 sse.go 控制。
+		// 不设置全局 WriteTimeout，避免切断 /mcp 与 /mcp/sse 长连接 SSE 流；非 SSE 路由由中间件施加写超时。
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	listenErrCh := make(chan error, 1)
 	go func() {
 		slog.Info("EvoRegistry 微服务已启动", "component", component, "addr", *addr, "target_core", *targetCore)
 		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			slog.Error("微服务 HTTP 异常退出", "component", component, "error", err)
-			shutdownCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-			_ = svc.Close(shutdownCtx)
-			if closer, ok := sharedBus.(interface{ Close() error }); ok && sharedBus != nil {
-				_ = closer.Close()
-			}
-			cancel()
-			stop()
-			os.Exit(1)
+			listenErrCh <- err
 		}
 	}()
 
-	<-ctx.Done()
+	exitCode := 0
+	select {
+	case <-ctx.Done():
+	case err := <-listenErrCh:
+		slog.Error("微服务 HTTP 异常退出", "component", component, "error", err)
+		exitCode = 1
+	}
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	_ = srv.Shutdown(shutdownCtx)
-	_ = svc.Close(shutdownCtx)
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		slog.Warn("微服务 HTTP 优雅关闭失败", "component", component, "error", err)
+	}
+	if err := svc.Close(shutdownCtx); err != nil {
+		slog.Warn("微服务资源关闭失败", "component", component, "error", err)
+	}
 	if closer, ok := sharedBus.(interface{ Close() error }); ok && sharedBus != nil {
-		_ = closer.Close()
+		if err := closer.Close(); err != nil {
+			slog.Warn("事件总线关闭失败", "component", component, "error", err)
+		}
+	}
+	if exitCode != 0 {
+		stop()
+		os.Exit(exitCode)
 	}
 	slog.Info("EvoRegistry 微服务已安全退出", "component", component)
+}
+
+func isLoopbackListenAddr(addr string) bool {
+	host, _, err := net.SplitHostPort(strings.TrimSpace(addr))
+	if err != nil {
+		host = strings.TrimSpace(addr)
+	}
+	host = strings.Trim(strings.ToLower(host), "[]")
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+func withNonSSEWriteTimeout(next http.Handler, timeout time.Duration) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		p := r.URL.Path
+		isSSE := p == "/mcp/sse" || (p == "/mcp" && (r.Method == http.MethodGet || strings.Contains(strings.ToLower(r.Header.Get("Accept")), "text/event-stream")))
+		if !isSSE && timeout > 0 {
+			rc := http.NewResponseController(w)
+			_ = rc.SetWriteDeadline(time.Now().Add(timeout))
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 func printUsage() {

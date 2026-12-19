@@ -292,8 +292,9 @@ func TestSchemaSecurityBoundariesPrecisionAndDraft202012EdgeCases(t *testing.T) 
 		t.Fatalf("Compile exponential schema failed: %v", err)
 	}
 	expErrs := csExp.Validate("x")
-	if len(expErrs) == 0 || !strings.Contains(FormatErrors(expErrs), "budget") {
-		t.Fatalf("expected evaluation budget error on exponential $ref fanout, got %+v", expErrs)
+	expMsg := FormatErrors(expErrs)
+	if len(expErrs) == 0 || (!strings.Contains(expMsg, "budget") && !strings.Contains(expMsg, "depth")) {
+		t.Fatalf("expected evaluation budget/depth limit error on exponential $ref fanout, got %+v", expErrs)
 	}
 
 	// 2. multipleOf 大商值高精度有理数校验
@@ -535,16 +536,90 @@ func TestH304SchemaAntiDoSBigRatDepthCycleAndBudget(t *testing.T) {
 		t.Fatalf("expected budget error on 2000-item uniqueItems array, got %+v", uBudgetErrs)
 	}
 
-	bigEnum := make([]any, 12000)
-	for i := range bigEnum {
-		bigEnum[i] = i
+	// 超大 enum（超过 maxCloneNodes）必须在 Compile 阶段拒绝
+	oversizedEnum := make([]any, 12000)
+	for i := range oversizedEnum {
+		oversizedEnum[i] = i
 	}
-	enumSc, err := Compile(map[string]any{"enum": bigEnum})
+	if _, err := Compile(map[string]any{"enum": oversizedEnum}); err == nil {
+		t.Fatal("expected Compile to reject oversized enum exceeding clone node budget")
+	}
+	// 中等嵌套 enum（低于 maxCloneNodes）在 Validate 阶段必须触发 evalBudget（切片保证确定顺序比较至末项）
+	nestedEnum := make([]any, 1100)
+	for i := range nestedEnum {
+		nestedEnum[i] = []any{0, 0, 0, 0, 0, 0, 0, i}
+	}
+	enumSc, err := Compile(map[string]any{"enum": nestedEnum})
 	if err != nil {
 		t.Fatal(err)
 	}
-	eBudgetErrs := enumSc.Validate("not-present")
+	eBudgetErrs := enumSc.Validate([]any{0, 0, 0, 0, 0, 0, 0, -1})
 	if len(eBudgetErrs) == 0 || eBudgetErrs[0].Keyword != "budget" {
-		t.Fatalf("expected budget error on oversized enum, got %+v", eBudgetErrs)
+		t.Fatalf("expected budget error on nested enum exhausting evalBudget, got %+v", eBudgetErrs)
+	}
+
+	// 7. 审查回归：not / if / anyOf 不得吞掉 cycle / depth 限制错误（防校验绕过）
+	notSc, err := Compile(map[string]any{"not": map[string]any{"const": map[string]any{"self": map[string]any{}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	notErrs := notSc.Validate(cyclicInst)
+	if len(notErrs) == 0 || notErrs[0].Keyword != "cycle" {
+		t.Fatalf("expected not clause to propagate cycle limit error instead of passing, got %+v", notErrs)
+	}
+	ifSc, err := Compile(map[string]any{
+		"if":   map[string]any{"const": map[string]any{"self": map[string]any{}}},
+		"else": true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ifErrs := ifSc.Validate(cyclicInst)
+	if len(ifErrs) == 0 || ifErrs[0].Keyword != "cycle" {
+		t.Fatalf("expected if clause to propagate cycle limit error instead of taking else branch, got %+v", ifErrs)
+	}
+
+	// 8. 审查回归：非环共享 map DAG 在 Compile 阶段必须被节点预算截断（防 2^30 CPU DoS）
+	dag := map[string]any{"type": "string"}
+	for i := 0; i < 30; i++ {
+		dag = map[string]any{"properties": map[string]any{"a": dag, "b": dag}}
+	}
+	if _, err := Compile(dag); err == nil || !strings.Contains(err.Error(), "node count") {
+		t.Fatalf("expected Compile to reject exponential DAG schema, got %v", err)
+	}
+
+	// 9. 审查回归：[]map[string]any 自环与 map[int]any 自环均不得绕过环检测
+	msMap := map[string]any{}
+	msSlice := []map[string]any{msMap}
+	msMap["self"] = msSlice
+	if _, err := Compile(map[string]any{"const": msSlice}); err == nil || !strings.Contains(err.Error(), "cyclic") {
+		t.Fatalf("expected Compile to reject cyclic []map[string]any in const, got %v", err)
+	}
+	mi := map[int]any{}
+	mi[1] = mi
+	eq, limitKind := jsonEqualBounded(mi, mi, 0, nil, make(map[uintptr]bool), make(map[uintptr]bool))
+	if eq || limitKind != "cycle" {
+		t.Fatalf("expected jsonEqualBounded to detect cycle in map[int]any, got eq=%v limit=%q", eq, limitKind)
+	}
+
+	// 10. 审查回归：propertyNames 耗尽预算时不得误报为 additionalProperties 错误
+	pnProps := map[string]any{}
+	for i := 0; i < 60; i++ {
+		pnProps[string(rune('a'+i%26))+string(rune('0'+i/26))] = 1
+	}
+	pnSc, err := Compile(map[string]any{
+		"type":                 "object",
+		"propertyNames":        map[string]any{"allOf": []any{map[string]any{"$ref": "#/$defs/Boom"}}},
+		"additionalProperties": false,
+		"$defs": map[string]any{
+			"Boom": map[string]any{"allOf": []any{map[string]any{"$ref": "#/$defs/Boom"}, map[string]any{"$ref": "#/$defs/Boom"}}},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pnErrs := pnSc.Validate(map[string]any{"x": 1})
+	if len(pnErrs) == 0 || strings.Contains(FormatErrors(pnErrs), "additionalProperties") {
+		t.Fatalf("expected budget error without false additionalProperties error, got %+v", pnErrs)
 	}
 }

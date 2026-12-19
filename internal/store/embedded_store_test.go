@@ -1,9 +1,11 @@
 package store
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -106,6 +108,9 @@ func TestEmbeddedStoreRelationalConstraintsCRC32CompactAndRecovery(t *testing.T)
 	// 末尾无换行的断电残帧应被安全忽略并补齐换行
 	_, _ = f.WriteString(`{"crc32":999,"payload":{"seq":1000`)
 	_ = f.Close()
+	if err := st1.Close(); err != nil {
+		t.Fatal(err)
+	}
 
 	// 重启恢复：从 snapshot.json + delta.wal 完整还原全部 7 张表并自动修复末尾换行
 	st2, err := NewEmbeddedStore(EmbeddedConfig{DataDir: dataDir, DisableFsync: true})
@@ -129,10 +134,14 @@ func TestEmbeddedStoreRelationalConstraintsCRC32CompactAndRecovery(t *testing.T)
 	if err := st2.PutRoute(v1.AliasRoute{AliasURI: "tool:emb_post@stable", ToolName: "tool:emb_post", PrimaryHash: "sha256:emb-v1", Mode: string(model.RouteModeDirect)}); err != nil {
 		t.Fatalf("post-recovery PutRoute failed: %v", err)
 	}
+	if err := st2.Close(); err != nil {
+		t.Fatal(err)
+	}
 	st3, err := NewEmbeddedStore(EmbeddedConfig{DataDir: dataDir, DisableFsync: true})
 	if err != nil {
 		t.Fatalf("second recovery failed: %v", err)
 	}
+	defer st3.Close()
 	if _, ok := st3.GetRoute("tool:emb_post@stable"); !ok {
 		t.Fatal("expected post-recovery write to persist across second restart")
 	}
@@ -171,6 +180,7 @@ func TestEmbeddedStoreConstraintsCorruptionAndDeepCopyRace(t *testing.T) {
 	if err := os.WriteFile(deltaFile, []byte(corrupted), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	_ = stMid.Close()
 	if _, err := NewEmbeddedStore(EmbeddedConfig{DataDir: midDir, DisableFsync: true}); err == nil {
 		t.Fatal("expected error when middle delta frame is corrupted")
 	}
@@ -254,10 +264,12 @@ func TestEmbeddedStoreConstraintsCorruptionAndDeepCopyRace(t *testing.T) {
 		t.Fatalf("expected GetArtifact deep copy isolation, got %v", got2.Artifact.Contract.InputSchema["type"])
 	}
 
+	_ = st.Close()
 	stRestart, err := NewEmbeddedStore(EmbeddedConfig{DataDir: dataDir, DisableFsync: true})
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer stRestart.Close()
 	if atts := stRestart.ListAttestations("sha256:c1"); len(atts) != 1 || atts[0].ContentHash != "sha256:c1" {
 		t.Fatalf("expected backfilled attestation restored after restart, got %+v", atts)
 	}
@@ -299,10 +311,12 @@ func TestEmbeddedStoreAutoCompactAndConcurrentRace(t *testing.T) {
 	}
 	wg.Wait()
 
+	_ = st.Close()
 	stReload, err := NewEmbeddedStore(EmbeddedConfig{DataDir: dataDir, DisableFsync: true})
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer stReload.Close()
 	if arts := stReload.ListArtifacts(); len(arts) != 8 {
 		t.Fatalf("expected 8 artifacts persisted across auto-compaction, got %d", len(arts))
 	}
@@ -341,13 +355,74 @@ func TestEmbeddedStoreDeleteAndRecover(t *testing.T) {
 		}
 	}
 
+	_ = st.Close()
 	reloaded, err := NewEmbeddedStore(EmbeddedConfig{DataDir: dataDir, DisableFsync: true})
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer reloaded.Close()
 	if len(reloaded.ListArtifacts()) != 0 || len(reloaded.ListRoutes()) != 0 || len(reloaded.ListSkills()) != 0 ||
 		len(reloaded.ListSnapshots()) != 0 || len(reloaded.ListEvolutionRuns()) != 0 || len(reloaded.ListApprovals()) != 0 ||
 		len(reloaded.ListOutbox()) != 0 {
 		t.Fatalf("expected all deleted records absent after embedded store recovery")
 	}
+}
+
+func TestEmbeddedStoreLockNonMonotonicSeqAndDeadLetterMonotonicity(t *testing.T) {
+	// 1. 排他文件锁：同一目录重复打开必须失败，Close() 后可重新打开
+	lockDir := t.TempDir()
+	st1, err := NewEmbeddedStore(EmbeddedConfig{DataDir: lockDir, DisableFsync: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewEmbeddedStore(EmbeddedConfig{DataDir: lockDir, DisableFsync: true}); err == nil {
+		t.Fatal("expected second open on same DataDir to fail due to exclusive lock")
+	}
+	if err := st1.PutRoute(v1.AliasRoute{AliasURI: "tool:l1@stable", ToolName: "tool:l1", PrimaryHash: "h1", Mode: "direct"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st1.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := st1.PutRoute(v1.AliasRoute{AliasURI: "tool:after@stable", ToolName: "tool:after", PrimaryHash: "h1", Mode: "direct"}); err == nil {
+		t.Fatal("expected write after Close to fail")
+	}
+
+	// 2. 非单调重复 Seq 帧必须被 recover() 拒绝
+	deltaPath := filepath.Join(lockDir, embeddedDeltaFile)
+	rawDelta, err := os.ReadFile(deltaPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 追加一模一样的 seq=1 帧
+	if err := os.WriteFile(deltaPath, append(rawDelta, rawDelta...), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewEmbeddedStore(EmbeddedConfig{DataDir: lockDir, DisableFsync: true}); err == nil || !strings.Contains(err.Error(), "non-monotonic") {
+		t.Fatalf("expected non-monotonic seq error, got %v", err)
+	}
+
+	// 3. dead_letter 单调性：旧时间戳 pending 不得覆盖 dead_letter
+	dlDir := t.TempDir()
+	stDL, err := NewEmbeddedStore(EmbeddedConfig{DataDir: dlDir, DisableFsync: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t0 := time.Now().UTC()
+	evt := cloudevents.NewEvent(cloudevents.EventArtifactDraftCreated, "test", "sha256:dl1", nil)
+	stDL.applyEntryLocked(walEntry{Kind: "outbox", Data: mustJSON(OutboxRecord{Event: evt, Status: OutboxStatusDeadLetter, UpdatedAt: t0})})
+	stDL.applyEntryLocked(walEntry{Kind: "outbox", Data: mustJSON(OutboxRecord{Event: evt, Status: OutboxStatusPending, UpdatedAt: t0.Add(-time.Second)})})
+	if ob, ok := stDL.GetOutbox(evt.ID); !ok || ob.Status != OutboxStatusDeadLetter {
+		t.Fatalf("expected dead_letter preserved against older pending, got %+v", ob)
+	}
+	stDL.applyEntryLocked(walEntry{Kind: "outbox", Data: mustJSON(OutboxRecord{Event: evt, Status: OutboxStatusPending, UpdatedAt: t0.Add(time.Second)})})
+	if ob, ok := stDL.GetOutbox(evt.ID); !ok || ob.Status != OutboxStatusPending {
+		t.Fatalf("expected newer requeued pending to transition from dead_letter, got %+v", ob)
+	}
+	_ = stDL.Close()
+}
+
+func mustJSON(v any) json.RawMessage {
+	b, _ := json.Marshal(v)
+	return b
 }

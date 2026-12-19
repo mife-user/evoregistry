@@ -70,6 +70,8 @@ type EmbeddedStore struct {
 	cfg          EmbeddedConfig
 	snapshotPath string
 	deltaPath    string
+	lock         *fileLock
+	closed       bool
 	seq          uint64
 	opsSinceComp int
 	artifacts    map[string]ArtifactRecord
@@ -96,10 +98,15 @@ func NewEmbeddedStore(cfg EmbeddedConfig) (*EmbeddedStore, error) {
 	if err := os.MkdirAll(cfg.DataDir, 0o755); err != nil {
 		return nil, fmt.Errorf("create embedded data dir: %w", err)
 	}
+	lock, err := acquireFileLock(filepath.Join(cfg.DataDir, "LOCK"))
+	if err != nil {
+		return nil, err
+	}
 	s := &EmbeddedStore{
 		cfg:          cfg,
 		snapshotPath: filepath.Join(cfg.DataDir, embeddedSnapshotFile),
 		deltaPath:    filepath.Join(cfg.DataDir, embeddedDeltaFile),
+		lock:         lock,
 		artifacts:    make(map[string]ArtifactRecord),
 		attestations: make(map[string][]v1.Attestation),
 		seenAtt:      make(map[string]bool),
@@ -113,17 +120,55 @@ func NewEmbeddedStore(cfg EmbeddedConfig) (*EmbeddedStore, error) {
 		outboxLeases: make(map[string]time.Time),
 	}
 	if err := s.recover(); err != nil {
+		_ = lock.Release()
 		return nil, err
 	}
 	return s, nil
 }
 
+// Close 关闭存储实例并释放目录排他文件锁。
+func (s *EmbeddedStore) Close() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil
+	}
+	s.closed = true
+	if s.lock != nil {
+		err := s.lock.Release()
+		s.lock = nil
+		return err
+	}
+	return nil
+}
+
 func (s *EmbeddedStore) recover() error {
 	var checkpointSeq uint64
-	rawSnap, err := os.ReadFile(s.snapshotPath)
+	snapFile, err := os.Open(s.snapshotPath)
 	if err == nil {
-		if len(rawSnap) == 0 {
+		snapInfo, statErr := snapFile.Stat()
+		if statErr != nil {
+			_ = snapFile.Close()
+			return statErr
+		}
+		if snapInfo.Size() == 0 {
+			_ = snapFile.Close()
 			return fmt.Errorf("corrupt embedded snapshot: empty file")
+		}
+		if snapInfo.Size() > maxSnapshotFileBytes {
+			_ = snapFile.Close()
+			return fmt.Errorf("embedded snapshot exceeds size limit (%d > %d bytes)", snapInfo.Size(), maxSnapshotFileBytes)
+		}
+		rawSnap, readErr := io.ReadAll(io.LimitReader(snapFile, maxSnapshotFileBytes+1))
+		closeErr := snapFile.Close()
+		if readErr != nil {
+			return readErr
+		}
+		if closeErr != nil {
+			return closeErr
+		}
+		if len(rawSnap) > maxSnapshotFileBytes {
+			return fmt.Errorf("embedded snapshot exceeds size limit (%d bytes)", maxSnapshotFileBytes)
 		}
 		var env embeddedSnapshotEnvelope
 		if uErr := json.Unmarshal(rawSnap, &env); uErr != nil {
@@ -207,23 +252,22 @@ func (s *EmbeddedStore) recover() error {
 	needTruncate := false
 	lastValidEndedWithNewline := true
 	for {
-		rawLine, readErr := r.ReadBytes('\n')
-		if readErr != nil && !errors.Is(readErr, io.EOF) {
+		rawLine, isEOF, readErr := readLineBounded(r, maxWALFrameBytes)
+		if readErr != nil {
 			_ = f.Close()
 			return readErr
 		}
 		trimmed := bytes.TrimSpace(rawLine)
 		if len(trimmed) > 0 {
 			lineNo++
-			isEOF := errors.Is(readErr, io.EOF)
 			frame, parseErr := decodeDeltaFrame(trimmed)
 			if parseErr != nil {
 				if isEOF {
 					needTruncate = true
 					break
 				}
-				tail, tailErr := io.ReadAll(r)
-				if tailErr == nil && len(bytes.TrimSpace(tail)) == 0 {
+				onlyWS, wsErr := isOnlyWhitespaceRemaining(r)
+				if wsErr == nil && onlyWS {
 					// 仅当末尾残帧位于文件尾部时容忍断电截断并在恢复后裁除尾部残字节
 					needTruncate = true
 					break
@@ -232,9 +276,11 @@ func (s *EmbeddedStore) recover() error {
 				return fmt.Errorf("corrupt embedded delta frame at line %d: %w", lineNo, parseErr)
 			}
 			if frame.Seq > checkpointSeq {
-				if frame.Seq > s.seq {
-					s.seq = frame.Seq
+				if frame.Seq <= s.seq {
+					_ = f.Close()
+					return fmt.Errorf("non-monotonic embedded delta seq at line %d: got %d <= %d", lineNo, frame.Seq, s.seq)
 				}
+				s.seq = frame.Seq
 				for _, e := range frame.Batch {
 					s.applyEntryLocked(e)
 				}
@@ -246,7 +292,7 @@ func (s *EmbeddedStore) recover() error {
 		if len(rawLine) > 0 {
 			lastValidEndedWithNewline = rawLine[len(rawLine)-1] == '\n'
 		}
-		if errors.Is(readErr, io.EOF) {
+		if isEOF {
 			break
 		}
 	}
@@ -284,10 +330,26 @@ func (s *EmbeddedStore) recover() error {
 		if cErr != nil {
 			return cErr
 		}
+		if !s.cfg.DisableFsync {
+			if dirErr := syncDir(s.cfg.DataDir); dirErr != nil {
+				return dirErr
+			}
+		}
 	} else if needTruncate && !s.cfg.DisableFsync {
-		if wf, openErr := os.OpenFile(s.deltaPath, os.O_RDWR, 0o644); openErr == nil {
-			_ = wf.Sync()
-			_ = wf.Close()
+		wf, openErr := os.OpenFile(s.deltaPath, os.O_RDWR, 0o644)
+		if openErr != nil {
+			return openErr
+		}
+		syncErr := wf.Sync()
+		cErr := wf.Close()
+		if syncErr != nil {
+			return syncErr
+		}
+		if cErr != nil {
+			return cErr
+		}
+		if dirErr := syncDir(s.cfg.DataDir); dirErr != nil {
+			return dirErr
 		}
 	}
 	return nil
@@ -404,8 +466,13 @@ func (s *EmbeddedStore) applyEntryLocked(e walEntry) {
 	case "outbox":
 		var ob OutboxRecord
 		if json.Unmarshal(e.Data, &ob) == nil && ob.Event.ID != "" {
-			if existing, ok := s.outbox[ob.Event.ID]; ok && existing.Status == OutboxStatusDispatched && ob.Status != OutboxStatusDispatched {
-				return
+			if existing, ok := s.outbox[ob.Event.ID]; ok {
+				if existing.Status == OutboxStatusDispatched && ob.Status != OutboxStatusDispatched {
+					return
+				}
+				if existing.Status == OutboxStatusDeadLetter && ob.Status == OutboxStatusPending && !ob.UpdatedAt.After(existing.UpdatedAt) {
+					return
+				}
 			}
 			s.outbox[ob.Event.ID] = cloneOutboxRecord(ob)
 		}
@@ -413,6 +480,9 @@ func (s *EmbeddedStore) applyEntryLocked(e walEntry) {
 }
 
 func (s *EmbeddedStore) commitDeltaLocked(records ...walRecord) error {
+	if s.closed {
+		return errors.New("embedded store is closed")
+	}
 	if len(records) == 0 {
 		return nil
 	}
@@ -424,7 +494,9 @@ func (s *EmbeddedStore) commitDeltaLocked(records ...walRecord) error {
 		}
 		entries = append(entries, walEntry{Kind: r.kind, Data: raw})
 	}
-	nextSeq := s.seq + 1
+	// 先单调推进 seq，防止写入或 Sync 失败后下次复用同 seq 导致“幻影提交”
+	s.seq++
+	nextSeq := s.seq
 	payload := embeddedDeltaPayload{
 		Seq:   nextSeq,
 		Batch: entries,
@@ -442,25 +514,49 @@ func (s *EmbeddedStore) commitDeltaLocked(records ...walRecord) error {
 		return err
 	}
 	line = append(line, '\n')
+	if len(line) > maxWALFrameBytes {
+		return fmt.Errorf("%w (%d > %d bytes)", errWALLineTooLong, len(line), maxWALFrameBytes)
+	}
 
-	f, err := os.OpenFile(s.deltaPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	_, statErr := os.Stat(s.deltaPath)
+	created := errors.Is(statErr, os.ErrNotExist)
+
+	f, err := os.OpenFile(s.deltaPath, os.O_CREATE|os.O_APPEND|os.O_RDWR, 0o644)
 	if err != nil {
 		return err
 	}
-	if _, wErr := f.Write(line); wErr != nil {
+	var origSize int64
+	if info, iErr := f.Stat(); iErr == nil {
+		origSize = info.Size()
+	} else {
 		_ = f.Close()
+		return iErr
+	}
+	rollback := func() {
+		_ = f.Truncate(origSize)
+		if !s.cfg.DisableFsync {
+			_ = f.Sync()
+		}
+		_ = f.Close()
+	}
+	if _, wErr := f.Write(line); wErr != nil {
+		rollback()
 		return wErr
 	}
 	if !s.cfg.DisableFsync {
 		if syncErr := f.Sync(); syncErr != nil {
-			_ = f.Close()
+			rollback()
 			return syncErr
 		}
 	}
 	if cErr := f.Close(); cErr != nil {
 		return cErr
 	}
-	s.seq = nextSeq
+	if created && !s.cfg.DisableFsync {
+		if dirErr := syncDir(s.cfg.DataDir); dirErr != nil {
+			return dirErr
+		}
+	}
 	s.opsSinceComp++
 	return nil
 }
@@ -473,6 +569,9 @@ func (s *EmbeddedStore) Compact() error {
 }
 
 func (s *EmbeddedStore) compactLocked() error {
+	if s.closed {
+		return errors.New("embedded store is closed")
+	}
 	payload := embeddedSnapshotPayload{
 		CheckpointSeq: s.seq,
 		Artifacts:     s.artifacts,
@@ -498,30 +597,36 @@ func (s *EmbeddedStore) compactLocked() error {
 		return err
 	}
 
-	tmpPath := s.snapshotPath + ".tmp"
-	f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o644)
+	tmpFile, err := os.CreateTemp(s.cfg.DataDir, "snapshot.*.tmp")
 	if err != nil {
 		return err
 	}
-	if _, wErr := f.Write(envBytes); wErr != nil {
-		_ = f.Close()
+	tmpPath := tmpFile.Name()
+	if _, wErr := tmpFile.Write(envBytes); wErr != nil {
+		_ = tmpFile.Close()
 		_ = os.Remove(tmpPath)
 		return wErr
 	}
 	if !s.cfg.DisableFsync {
-		if syncErr := f.Sync(); syncErr != nil {
-			_ = f.Close()
+		if syncErr := tmpFile.Sync(); syncErr != nil {
+			_ = tmpFile.Close()
 			_ = os.Remove(tmpPath)
 			return syncErr
 		}
 	}
-	if cErr := f.Close(); cErr != nil {
+	if cErr := tmpFile.Close(); cErr != nil {
 		_ = os.Remove(tmpPath)
 		return cErr
 	}
 	if err := os.Rename(tmpPath, s.snapshotPath); err != nil {
 		_ = os.Remove(tmpPath)
 		return err
+	}
+	// POSIX 崩溃安全关键步骤：必须先 fsync 父目录使新 snapshot rename 持久化，再截断 delta.wal
+	if !s.cfg.DisableFsync {
+		if dirErr := syncDir(s.cfg.DataDir); dirErr != nil {
+			return dirErr
+		}
 	}
 
 	df, err := os.OpenFile(s.deltaPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o644)
@@ -536,6 +641,11 @@ func (s *EmbeddedStore) compactLocked() error {
 	}
 	if cErr := df.Close(); cErr != nil {
 		return cErr
+	}
+	if !s.cfg.DisableFsync {
+		if dirErr := syncDir(s.cfg.DataDir); dirErr != nil {
+			return dirErr
+		}
 	}
 	s.opsSinceComp = 0
 	return nil

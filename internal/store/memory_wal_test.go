@@ -3,6 +3,7 @@ package store
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -344,5 +345,72 @@ func TestMemoryWALDeleteAndReplay(t *testing.T) {
 		len(reloaded.ListSnapshots()) != 0 || len(reloaded.ListEvolutionRuns()) != 0 || len(reloaded.ListApprovals()) != 0 ||
 		len(reloaded.ListOutbox()) != 0 {
 		t.Fatalf("expected all deleted records absent after WAL replay")
+	}
+}
+
+func TestMemoryWALH204LargeFrameCorruptionAndDeepCopy(t *testing.T) {
+	// 1. 超过旧 4 MiB Scanner 硬限的帧可正常落盘与重放
+	walPath := filepath.Join(t.TempDir(), "large.wal")
+	st, err := NewMemoryWALStoreWithOptions(walPath, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bigSrc := strings.Repeat("a", 5<<20)
+	art := ArtifactRecord{
+		Artifact: v1.ToolArtifact{
+			ContentHash: "sha256:big-5mb",
+			Name:        "tool:big",
+			CreatedAt:   time.Now().UTC(),
+			Contract:    v1.ContractSpec{InputSchema: map[string]any{"type": "object"}},
+			Payload:     v1.ToolPayload{Entrypoint: "main:execute", SourceCode: bigSrc},
+		},
+		State: model.ArtifactPendingAudit,
+	}
+	if err := st.PutArtifact(art, nil); err != nil {
+		t.Fatalf("PutArtifact 5MB failed: %v", err)
+	}
+	stSnap := v1.ForensicSnapshot{IncidentID: "inc-dc", ToolName: "tool:big", FailedHash: "sha256:big-5mb", InputPayload: map[string]any{"k": "v"}}
+	if err := st.PutSnapshot(stSnap); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. 深拷贝隔离：修改返回值的 map 不污染存储内部
+	gotArt, ok := st.GetArtifact("sha256:big-5mb")
+	if !ok {
+		t.Fatal("expected artifact present")
+	}
+	gotArt.Artifact.Contract.InputSchema["type"] = "mutated"
+	if checkArt, _ := st.GetArtifact("sha256:big-5mb"); checkArt.Artifact.Contract.InputSchema["type"] != "object" {
+		t.Fatal("MemoryWALStore GetArtifact leaked mutable map reference")
+	}
+	gotSnap, _ := st.GetSnapshot("inc-dc")
+	gotSnap.InputPayload["k"] = "mutated"
+	if checkSnap, _ := st.GetSnapshot("inc-dc"); checkSnap.InputPayload["k"] != "v" {
+		t.Fatal("MemoryWALStore GetSnapshot leaked mutable map reference")
+	}
+
+	// 重启重放 >4MB 载荷
+	reloaded, err := NewMemoryWALStoreWithOptions(walPath, true)
+	if err != nil {
+		t.Fatalf("expected >4MB WAL replay success, got %v", err)
+	}
+	if gotBig, ok := reloaded.GetArtifact("sha256:big-5mb"); !ok || len(gotBig.Artifact.Payload.SourceCode) != len(bigSrc) {
+		t.Fatalf("expected 5MB source restored intact, ok=%v len=%d", ok, len(gotBig.Artifact.Payload.SourceCode))
+	}
+
+	// 3. 文件中间损坏必须拒绝重启（不得静默 continue 吞错）
+	midWAL := filepath.Join(t.TempDir(), "mid.wal")
+	sm, err := NewMemoryWALStoreWithOptions(midWAL, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = sm.PutRoute(v1.AliasRoute{AliasURI: "tool:m1@stable", ToolName: "m1", PrimaryHash: "h1", Mode: "direct"})
+	raw, _ := os.ReadFile(midWAL)
+	badMid := append([]byte(`{"crc32":123,"payload":[{"kind":"route","data":{}}]}`+"\n"), raw...)
+	if err := os.WriteFile(midWAL, badMid, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewMemoryWALStoreWithOptions(midWAL, true); err == nil {
+		t.Fatal("expected error when middle WAL batch frame CRC is corrupted")
 	}
 }

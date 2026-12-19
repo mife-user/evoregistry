@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"reflect"
 	"sync"
@@ -84,10 +85,12 @@ type Server struct {
 	closed            chan struct{}
 	closeOnce         sync.Once
 
-	baseCtx    context.Context
-	baseCancel context.CancelFunc
-	mirrorWG   sync.WaitGroup
-	mirrorSem  chan struct{}
+	baseCtx        context.Context
+	baseCancel     context.CancelFunc
+	mirrorWG       sync.WaitGroup
+	mirrorSem      chan struct{}
+	droppedMirrors atomic.Int64
+	maxSessions    int
 }
 
 func NewServer(st store.Store, rt *alias.Router, exec runtime.ToolExecutor, tel TelemetryRecorder) *Server {
@@ -111,7 +114,23 @@ func NewServer(st store.Store, rt *alias.Router, exec runtime.ToolExecutor, tel 
 		baseCtx:           baseCtx,
 		baseCancel:        baseCancel,
 		mirrorSem:         make(chan struct{}, maxShadowMirrorConcurrency),
+		maxSessions:       defaultMaxMCPSessions,
 	}
+}
+
+// SetMaxSessions 设置 MCP 活跃会话最大容量（<=0 时忽略），用于运行期调优或测试 LRU 淘汰。
+func (s *Server) SetMaxSessions(n int) {
+	if n <= 0 {
+		return
+	}
+	s.mu.Lock()
+	s.maxSessions = n
+	s.mu.Unlock()
+}
+
+// DroppedMirrorCount 返回因影子镜像并发槽位饱和而被非阻塞丢弃的请求累计次数。
+func (s *Server) DroppedMirrorCount() int64 {
+	return s.droppedMirrors.Load()
 }
 
 // SetHeartbeatInterval 设置 SSE 保活心跳周期（用于测试加速或生产调优）。
@@ -370,37 +389,52 @@ func (s *Server) callTool(ctx context.Context, aliasURI string, args map[string]
 		}
 	}
 
+	var mirrorArt v1.ToolArtifact
+	var mirrorArgs map[string]any
+	hasMirror := false
+	if dec.MirrorHash != "" && rec.Artifact.SideEffectLevel == v1.SideEffectReadOnly {
+		if mirrorRec, ok := s.store.GetArtifact(dec.MirrorHash); ok && mirrorRec.Artifact.SideEffectLevel == v1.SideEffectReadOnly {
+			mirrorArt = mirrorRec.Artifact
+			mirrorArgs = cloneMCPMap(args)
+			hasMirror = true
+		}
+	}
+
 	execRes := s.executor.Execute(ctx, rec.Artifact, args)
 	if s.telemetry != nil {
 		s.telemetry.RecordExecution(ctx, dec.AliasURI, rec.Artifact.Name, rec.Artifact.ContentHash, dec.IsCandidate, args, execRes)
 	}
 
-	// 若命中 read_only 影子镜像策略，在锁保护下登记 mirrorWG 后后台受控执行并复核候选版副作用等级
-	if dec.MirrorHash != "" && rec.Artifact.SideEffectLevel == v1.SideEffectReadOnly {
-		if mirrorRec, ok := s.store.GetArtifact(dec.MirrorHash); ok && mirrorRec.Artifact.SideEffectLevel == v1.SideEffectReadOnly {
-			s.mu.RLock()
-			closed := s.closedFlag
-			if !closed {
+	// 若命中 read_only 影子镜像策略，先非阻塞抢占信号量再派生 goroutine，并使用深拷贝 args 防并发竞态
+	if hasMirror {
+		dropped := false
+		s.mu.RLock()
+		closed := s.closedFlag
+		if !closed {
+			select {
+			case s.mirrorSem <- struct{}{}:
 				s.mirrorWG.Add(1)
-			}
-			s.mu.RUnlock()
-			if !closed {
-				go func(art v1.ToolArtifact) {
+				go func(art v1.ToolArtifact, copiedArgs map[string]any) {
 					defer s.mirrorWG.Done()
-					select {
-					case s.mirrorSem <- struct{}{}:
-						defer func() { <-s.mirrorSem }()
-					case <-s.baseCtx.Done():
+					defer func() { <-s.mirrorSem }()
+					if s.baseCtx.Err() != nil {
 						return
 					}
 					mCtx, cancel := context.WithTimeout(s.baseCtx, 15*time.Second)
 					defer cancel()
-					mRes := s.executor.Execute(mCtx, art, args)
+					mRes := s.executor.Execute(mCtx, art, copiedArgs)
 					if s.telemetry != nil && s.baseCtx.Err() == nil {
-						s.telemetry.RecordExecution(mCtx, dec.AliasURI, art.Name, art.ContentHash, true, args, mRes)
+						s.telemetry.RecordExecution(mCtx, dec.AliasURI, art.Name, art.ContentHash, true, copiedArgs, mRes)
 					}
-				}(mirrorRec.Artifact)
+				}(mirrorArt, mirrorArgs)
+			default:
+				dropped = true
 			}
+		}
+		s.mu.RUnlock()
+		if dropped {
+			s.droppedMirrors.Add(1)
+			slog.Warn("mcp shadow_mirror dropped: concurrency semaphore saturated", "alias", dec.AliasURI, "mirror_hash", mirrorArt.ContentHash)
 		}
 	}
 

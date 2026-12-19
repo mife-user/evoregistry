@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"mime"
 	"net"
 	"net/http"
@@ -23,9 +24,86 @@ const (
 	mcpSessionHeader       = "Mcp-Session-Id"
 	subscriberChannelDepth = 32
 	maxSSEStreams          = 256
+	defaultMaxMCPSessions  = 1024
 	defaultSessionTTL      = 30 * time.Minute
 	sseWriteDeadline       = 10 * time.Second
 )
+
+const maxMCPCloneDepth = 64
+
+func cloneMCPMap(m map[string]any) map[string]any {
+	if m == nil {
+		return nil
+	}
+	out, _ := cloneMCPValue(m, 0).(map[string]any)
+	return out
+}
+
+func cloneMCPValue(v any, depth int) any {
+	if v == nil || depth > maxMCPCloneDepth {
+		return v
+	}
+	switch tv := v.(type) {
+	case map[string]any:
+		if tv == nil {
+			return (map[string]any)(nil)
+		}
+		cp := make(map[string]any, len(tv))
+		for k, val := range tv {
+			cp[k] = cloneMCPValue(val, depth+1)
+		}
+		return cp
+	case map[string]string:
+		if tv == nil {
+			return (map[string]string)(nil)
+		}
+		cp := make(map[string]string, len(tv))
+		for k, val := range tv {
+			cp[k] = val
+		}
+		return cp
+	case []any:
+		if tv == nil {
+			return ([]any)(nil)
+		}
+		cp := make([]any, len(tv))
+		for i, val := range tv {
+			cp[i] = cloneMCPValue(val, depth+1)
+		}
+		return cp
+	case []string:
+		if tv == nil {
+			return ([]string)(nil)
+		}
+		return append([]string(nil), tv...)
+	case []int:
+		if tv == nil {
+			return ([]int)(nil)
+		}
+		return append([]int(nil), tv...)
+	case []float64:
+		if tv == nil {
+			return ([]float64)(nil)
+		}
+		return append([]float64(nil), tv...)
+	case []map[string]any:
+		if tv == nil {
+			return ([]map[string]any)(nil)
+		}
+		cp := make([]map[string]any, len(tv))
+		for i, m := range tv {
+			cp[i], _ = cloneMCPValue(m, depth+1).(map[string]any)
+		}
+		return cp
+	case []byte:
+		if tv == nil {
+			return ([]byte)(nil)
+		}
+		return append([]byte(nil), tv...)
+	default:
+		return v
+	}
+}
 
 type sseFrame struct {
 	id      uint64
@@ -61,25 +139,95 @@ func (s *Server) isClosed() bool {
 	return closed
 }
 
-func (s *Server) createSession(legacy bool) *mcpSession {
+func (s *Server) evictSessionLocked(id string) []*sseSubscriber {
+	delete(s.sessions, id)
+	var toClose []*sseSubscriber
+	for subID, sub := range s.streams {
+		if sub.sessionID == id {
+			toClose = append(toClose, sub)
+			delete(s.streams, subID)
+		}
+	}
+	return toClose
+}
+
+func (s *Server) createSession(legacy bool) (*mcpSession, error) {
+	id, err := newSessionID()
+	if err != nil {
+		return nil, err
+	}
 	now := time.Now().UTC()
 	sess := &mcpSession{
-		id:       newSessionID(),
+		id:       id,
 		legacy:   legacy,
 		lastSeen: now,
 	}
+	type evictedInfo struct {
+		id     string
+		legacy bool
+		limit  int
+	}
+	var toClose []*sseSubscriber
+	var evicted []evictedInfo
+
 	s.mu.Lock()
-	if !s.closedFlag {
-		// 惰性淘汰过期会话，防止长期运行内存泄漏
-		for id, cur := range s.sessions {
-			if !cur.legacy && now.Sub(cur.lastSeen) > defaultSessionTTL {
-				delete(s.sessions, id)
+	if s.closedFlag {
+		s.mu.Unlock()
+		return nil, errors.New("mcp server closed")
+	}
+	// 先清扫过期非 legacy 会话并同步关闭其关联 SSE 流
+	for sid, cur := range s.sessions {
+		if !cur.legacy && now.Sub(cur.lastSeen) > defaultSessionTTL {
+			toClose = append(toClose, s.evictSessionLocked(sid)...)
+		}
+	}
+	capLimit := s.maxSessions
+	if capLimit <= 0 {
+		capLimit = defaultMaxMCPSessions
+	}
+	// 若仍达容量上限，执行 LRU 淘汰：优先淘汰非 legacy 最久未活跃会话，其次 legacy 最久未活跃会话
+	for len(s.sessions) >= capLimit {
+		var victimID string
+		var victimLegacy bool
+		var victimSeen time.Time
+		found := false
+		for sid, cur := range s.sessions {
+			if cur.legacy {
+				continue
+			}
+			if !found || cur.lastSeen.Before(victimSeen) || (cur.lastSeen.Equal(victimSeen) && sid < victimID) {
+				victimID = sid
+				victimLegacy = false
+				victimSeen = cur.lastSeen
+				found = true
 			}
 		}
-		s.sessions[sess.id] = sess
+		if !found {
+			for sid, cur := range s.sessions {
+				if !found || cur.lastSeen.Before(victimSeen) || (cur.lastSeen.Equal(victimSeen) && sid < victimID) {
+					victimID = sid
+					victimLegacy = cur.legacy
+					victimSeen = cur.lastSeen
+					found = true
+				}
+			}
+		}
+		if !found {
+			break
+		}
+		toClose = append(toClose, s.evictSessionLocked(victimID)...)
+		evicted = append(evicted, evictedInfo{id: victimID, legacy: victimLegacy, limit: capLimit})
 	}
+	s.sessions[sess.id] = sess
 	s.mu.Unlock()
-	return sess
+
+	for _, sub := range toClose {
+		sub.close()
+	}
+	for _, ev := range evicted {
+		slog.Warn("mcp session evicted due to capacity limit", "evicted_session_id", ev.id, "legacy", ev.legacy, "limit", ev.limit)
+	}
+	return sess, nil
 }
 
 func (s *Server) getSessionForMode(id string, wantLegacy bool) (*mcpSession, bool) {
@@ -87,17 +235,23 @@ func (s *Server) getSessionForMode(id string, wantLegacy bool) (*mcpSession, boo
 		return nil, false
 	}
 	now := time.Now().UTC()
+	var toClose []*sseSubscriber
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	sess, ok := s.sessions[id]
 	if !ok || sess.legacy != wantLegacy {
+		s.mu.Unlock()
 		return nil, false
 	}
 	if !sess.legacy && now.Sub(sess.lastSeen) > defaultSessionTTL {
-		delete(s.sessions, id)
+		toClose = s.evictSessionLocked(id)
+		s.mu.Unlock()
+		for _, sub := range toClose {
+			sub.close()
+		}
 		return nil, false
 	}
 	sess.lastSeen = now
+	s.mu.Unlock()
 	return sess, true
 }
 
@@ -111,14 +265,7 @@ func (s *Server) deleteSessionForMode(id string, wantLegacy bool) bool {
 		s.mu.Unlock()
 		return false
 	}
-	delete(s.sessions, id)
-	var toClose []*sseSubscriber
-	for subID, sub := range s.streams {
-		if sub.sessionID == id {
-			toClose = append(toClose, sub)
-			delete(s.streams, subID)
-		}
-	}
+	toClose := s.evictSessionLocked(id)
 	s.mu.Unlock()
 
 	for _, sub := range toClose {
@@ -128,8 +275,12 @@ func (s *Server) deleteSessionForMode(id string, wantLegacy bool) bool {
 }
 
 func (s *Server) addSubscriber(sessionID string, legacy bool) (*sseSubscriber, error) {
+	id, err := newStreamID()
+	if err != nil {
+		return nil, err
+	}
 	sub := &sseSubscriber{
-		id:        newStreamID(),
+		id:        id,
 		sessionID: sessionID,
 		legacy:    legacy,
 		ch:        make(chan sseFrame, subscriberChannelDepth),
@@ -273,7 +424,11 @@ func (s *Server) ServeLegacySSE(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	sess := s.createSession(true)
+	sess, err := s.createSession(true)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusServiceUnavailable)
+		return
+	}
 	sub, err := s.addSubscriber(sess.id, true)
 	if err != nil {
 		s.deleteSessionForMode(sess.id, true)
@@ -385,7 +540,11 @@ func (s *Server) handlePostMCP(w http.ResponseWriter, r *http.Request) {
 
 	resp := s.HandleRequest(r.Context(), req)
 	if req.Method == "initialize" && resp.Error == nil {
-		sess := s.createSession(false)
+		sess, err := s.createSession(false)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusServiceUnavailable)
+			return
+		}
 		w.Header().Set(mcpSessionHeader, sess.id)
 	}
 
@@ -513,19 +672,117 @@ func validateMCPOrigin(r *http.Request) bool {
 	if origin == "" {
 		return true
 	}
-	u, err := url.Parse(origin)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+	if strings.EqualFold(origin, "null") {
 		return false
 	}
-	originHost := strings.ToLower(u.Hostname())
-	if originHost == "127.0.0.1" || originHost == "localhost" || originHost == "::1" {
-		return true
+	for i := 0; i < len(origin); i++ {
+		if origin[i] <= 0x20 || origin[i] == 0x7f {
+			return false
+		}
 	}
-	reqHost := r.Host
-	if h, _, splitErr := net.SplitHostPort(reqHost); splitErr == nil {
-		reqHost = h
+	u, err := url.Parse(origin)
+	if err != nil || u.Host == "" {
+		return false
 	}
-	return strings.EqualFold(originHost, strings.Trim(reqHost, "[]"))
+	if u.User != nil || u.Opaque != "" || u.Path != "" || u.RawPath != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+		return false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return false
+	}
+	if r.TLS != nil && scheme != "https" {
+		return false
+	}
+	defaultPort := "80"
+	if scheme == "https" {
+		defaultPort = "443"
+	}
+	originHost, originPort, ok := parseHostAndPort(u.Host, defaultPort)
+	if !ok {
+		return false
+	}
+	reqHost, reqPort, ok := parseHostAndPort(strings.TrimSpace(r.Host), defaultPort)
+	if !ok {
+		return false
+	}
+	return originHost == reqHost && originPort == reqPort
+}
+
+func parseHostAndPort(hostport, defaultPort string) (host, port string, ok bool) {
+	if hostport == "" {
+		return "", "", false
+	}
+	for i := 0; i < len(hostport); i++ {
+		c := hostport[i]
+		if c <= 0x20 || c == 0x7f || c == '/' || c == '\\' || c == '@' || c == '?' || c == '#' {
+			return "", "", false
+		}
+	}
+	if strings.HasPrefix(hostport, "[") {
+		end := strings.IndexByte(hostport, ']')
+		if end < 0 {
+			return "", "", false
+		}
+		h := hostport[1:end]
+		if h == "" || !strings.Contains(h, ":") {
+			return "", "", false
+		}
+		if ip := net.ParseIP(h); ip == nil {
+			return "", "", false
+		}
+		rest := hostport[end+1:]
+		if rest == "" {
+			return strings.ToLower(h), defaultPort, true
+		}
+		if !strings.HasPrefix(rest, ":") {
+			return "", "", false
+		}
+		p := rest[1:]
+		if !isValidPort(p) {
+			return "", "", false
+		}
+		return strings.ToLower(h), p, true
+	}
+	// Bare IPv6 address (e.g. "::1")
+	if strings.Count(hostport, ":") > 1 {
+		if ip := net.ParseIP(hostport); ip == nil {
+			return "", "", false
+		}
+		return strings.ToLower(hostport), defaultPort, true
+	}
+	if h, p, splitErr := net.SplitHostPort(hostport); splitErr == nil {
+		if h == "" || !isValidPort(p) {
+			return "", "", false
+		}
+		h = strings.ToLower(strings.TrimSuffix(h, "."))
+		if h == "" {
+			return "", "", false
+		}
+		return h, p, true
+	}
+	if strings.Contains(hostport, ":") {
+		// Reject trailing empty port like "example.com:" or malformed host:port
+		return "", "", false
+	}
+	h := strings.ToLower(strings.TrimSuffix(hostport, "."))
+	if h == "" {
+		return "", "", false
+	}
+	return h, defaultPort, true
+}
+
+func isValidPort(p string) bool {
+	if p == "" || len(p) > 5 {
+		return false
+	}
+	for i := 0; i < len(p); i++ {
+		if p[i] < '0' || p[i] > '9' {
+			return false
+		}
+	}
+	n, err := strconv.Atoi(p)
+	return err == nil && n >= 1 && n <= 65535
 }
 
 func isJSONContentType(ct string) bool {
@@ -627,18 +884,18 @@ func prefersSSEOnly(accept string) bool {
 	return sseOK && (!jsonOK || sseQ > jsonQ)
 }
 
-func newSessionID() string {
-	var b [12]byte
+func newSessionID() (string, error) {
+	var b [16]byte
 	if _, err := rand.Read(b[:]); err != nil {
-		return fmt.Sprintf("mcp-sess-%d", time.Now().UnixNano())
+		return "", fmt.Errorf("generate mcp session id: %w", err)
 	}
-	return "mcp-" + hex.EncodeToString(b[:])
+	return "mcp-" + hex.EncodeToString(b[:]), nil
 }
 
-func newStreamID() string {
-	var b [8]byte
+func newStreamID() (string, error) {
+	var b [16]byte
 	if _, err := rand.Read(b[:]); err != nil {
-		return fmt.Sprintf("stream-%d", time.Now().UnixNano())
+		return "", fmt.Errorf("generate mcp stream id: %w", err)
 	}
-	return "sse-" + hex.EncodeToString(b[:])
+	return "sse-" + hex.EncodeToString(b[:]), nil
 }

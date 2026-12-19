@@ -4,7 +4,9 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -539,7 +541,10 @@ func TestMCPShadowMirrorCloseRaceQuarantineListAndBackpressure(t *testing.T) {
 	}
 
 	// 验证 legacy SSE 通道满时返回 503 而非静默丢弃 RPC 响应
-	legSess := srv.createSession(true)
+	legSess, err := srv.createSession(true)
+	if err != nil {
+		t.Fatal(err)
+	}
 	legSub, err := srv.addSubscriber(legSess.id, true)
 	if err != nil {
 		t.Fatal(err)
@@ -678,6 +683,273 @@ func TestMCPToolCallInputSchemaEnforcementNoTelemetryPollution(t *testing.T) {
 	corruptResp := srv.HandleRequest(context.Background(), RPCRequest{JSONRPC: "2.0", ID: 103, Method: "tools/call", Params: corruptParams})
 	if corruptResp.Error == nil || corruptResp.Error.Code != -32603 {
 		t.Fatalf("expected JSON-RPC -32603 on stored corrupt schema, got %+v", corruptResp)
+	}
+}
+
+func TestH303MCPSessionCapLRUEvictionAndStreamCleanup(t *testing.T) {
+	srv, _, _, _ := setupTestMCPServer(t)
+	defer srv.Close()
+	srv.SetMaxSessions(3)
+
+	s1, err := srv.createSession(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(s1.id) != len("mcp-")+32 {
+		t.Fatalf("expected 128-bit session id (32 hex chars), got %q", s1.id)
+	}
+	sub1, err := srv.addSubscriber(s1.id, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sub1.id) != len("sse-")+32 {
+		t.Fatalf("expected 128-bit stream id (32 hex chars), got %q", sub1.id)
+	}
+
+	// s2 较旧，s3 较新；触摸 s1 使其比 s2 更新，插入 s4 时必须淘汰 s2 而非 s1
+	s2, err := srv.createSession(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sub2, err := srv.addSubscriber(s2.id, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s3, err := srv.createSession(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	srv.mu.Lock()
+	srv.sessions[s1.id].lastSeen = time.Now().UTC().Add(-2 * time.Minute)
+	srv.sessions[s2.id].lastSeen = time.Now().UTC().Add(-5 * time.Minute)
+	srv.sessions[s3.id].lastSeen = time.Now().UTC().Add(-1 * time.Minute)
+	srv.mu.Unlock()
+
+	if _, ok := srv.getSessionForMode(s1.id, false); !ok {
+		t.Fatal("expected s1 to exist")
+	}
+
+	s4, err := srv.createSession(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := srv.getSessionForMode(s2.id, false); ok {
+		t.Fatalf("expected LRU session s2 (%s) to be evicted", s2.id)
+	}
+	select {
+	case <-sub2.done:
+	case <-time.After(time.Second):
+		t.Fatal("expected evicted session s2 SSE stream to be closed")
+	}
+	if _, ok := srv.getSessionForMode(s1.id, false); !ok {
+		t.Fatal("expected recently touched s1 to survive LRU eviction")
+	}
+	if _, ok := srv.getSessionForMode(s4.id, false); !ok {
+		t.Fatal("expected newly created s4 to exist")
+	}
+
+	// 过期非 legacy 会话必须优先于未过期的旧会话被淘汰
+	srv.mu.Lock()
+	srv.sessions[s3.id].lastSeen = time.Now().UTC().Add(-(defaultSessionTTL + time.Minute))
+	srv.mu.Unlock()
+	if _, err := srv.createSession(false); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := srv.getSessionForMode(s3.id, false); ok {
+		t.Fatal("expected expired session s3 to be swept before LRU eviction")
+	}
+	select {
+	case <-sub1.done:
+		t.Fatal("expected surviving s1 stream to stay open")
+	default:
+	}
+
+	// 全为 legacy 会话时，超上限仍须淘汰最老 legacy 会话
+	srv.SetMaxSessions(2)
+	leg1, err := srv.createSession(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legSub1, err := srv.addSubscriber(leg1.id, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leg2, err := srv.createSession(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.mu.Lock()
+	srv.sessions[leg1.id].lastSeen = time.Now().UTC().Add(-10 * time.Minute)
+	srv.sessions[leg2.id].lastSeen = time.Now().UTC().Add(-1 * time.Minute)
+	srv.mu.Unlock()
+	if _, err := srv.createSession(true); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := srv.getSessionForMode(leg1.id, true); ok {
+		t.Fatal("expected oldest legacy session leg1 to be evicted at capacity")
+	}
+	select {
+	case <-legSub1.done:
+	case <-time.After(time.Second):
+		t.Fatal("expected evicted legacy session stream to close")
+	}
+}
+
+func TestH303MCPValidateOriginStrictAntiDNSRebinding(t *testing.T) {
+	cases := []struct {
+		name   string
+		origin string
+		host   string
+		isTLS  bool
+		want   bool
+	}{
+		{"empty origin allowed for CLI", "", "127.0.0.1:8080", false, true},
+		{"exact loopback match", "http://127.0.0.1:18080", "127.0.0.1:18080", false, true},
+		{"exact domain default https port", "https://mcp.example.com", "mcp.example.com", true, true},
+		{"exact domain explicit default https port", "https://mcp.example.com:443", "mcp.example.com", true, true},
+		{"exact domain explicit default http port", "http://mcp.example.com:80", "mcp.example.com", false, true},
+		{"exact ipv6 match", "https://[::1]:8443", "[::1]:8443", true, true},
+		{"case and trailing dot normalized", "HTTPS://MCP.EXAMPLE.COM.", "mcp.example.com:443", true, true},
+		{"reject localhost vs 127.0.0.1", "http://localhost:18080", "127.0.0.1:18080", false, false},
+		{"reject loopback cross-port", "http://127.0.0.1:9999", "127.0.0.1:18080", false, false},
+		{"reject loopback origin to prod host", "http://127.0.0.1:18080", "prod.internal:8080", false, false},
+		{"reject DNS rebinding evil host", "https://evil.attacker.example", "mcp.example.com", true, false},
+		{"reject http origin on TLS server", "http://mcp.example.com:443", "mcp.example.com:443", true, false},
+		{"reject origin null", "null", "127.0.0.1:18080", false, false},
+		{"reject origin with userinfo", "http://user:pass@127.0.0.1:18080", "127.0.0.1:18080", false, false},
+		{"reject origin with path", "http://127.0.0.1:18080/api", "127.0.0.1:18080", false, false},
+		{"reject origin with query", "http://127.0.0.1:18080?x=1", "127.0.0.1:18080", false, false},
+		{"reject origin with fragment", "http://127.0.0.1:18080#top", "127.0.0.1:18080", false, false},
+		{"reject origin with trailing colon", "http://127.0.0.1:", "127.0.0.1:80", false, false},
+		{"reject empty request Host", "http://127.0.0.1:18080", "", false, false},
+		{"reject malformed request Host port", "http://127.0.0.1:18080", "127.0.0.1:99999", false, false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "/mcp", nil)
+			req.Host = tc.host
+			if tc.origin != "" {
+				req.Header.Set("Origin", tc.origin)
+			}
+			if tc.isTLS {
+				req.TLS = &tls.ConnectionState{}
+			}
+			if got := validateMCPOrigin(req); got != tc.want {
+				t.Fatalf("validateMCPOrigin(origin=%q, host=%q, tls=%v) = %v, want %v", tc.origin, tc.host, tc.isTLS, got, tc.want)
+			}
+		})
+	}
+}
+
+type mirrorTestExecutor struct {
+	mu           sync.Mutex
+	mirrorGate   chan struct{}
+	mirrorArgs   []map[string]any
+	mirrorCalled chan struct{}
+}
+
+func (e *mirrorTestExecutor) Execute(ctx context.Context, art v1.ToolArtifact, input map[string]any) runtime.ExecutionResult {
+	if art.ContentHash == "sha256:v1-primary" {
+		// 故意原地篡改入参 map 与嵌套 slice/map，验证镜像收到的是深拷贝副本且无竞态
+		if input != nil {
+			input["mutated"] = true
+			if nested, ok := input["nested"].(map[string]any); ok {
+				nested["flag"] = "corrupted"
+			}
+			if items, ok := input["items"].([]any); ok && len(items) > 0 {
+				items[0] = "corrupted"
+			}
+		}
+		return runtime.ExecutionResult{Success: true, Output: map[string]any{"primary": true}, DurationMS: 1}
+	}
+	e.mu.Lock()
+	e.mirrorArgs = append(e.mirrorArgs, input)
+	e.mu.Unlock()
+	if e.mirrorCalled != nil {
+		select {
+		case e.mirrorCalled <- struct{}{}:
+		default:
+		}
+	}
+	if e.mirrorGate != nil {
+		select {
+		case <-e.mirrorGate:
+		case <-ctx.Done():
+			return runtime.ExecutionResult{Success: false, ErrorType: "canceled"}
+		}
+	}
+	return runtime.ExecutionResult{Success: true, Output: map[string]any{"mirror": true}, DurationMS: 1}
+}
+
+func TestH303MCPShadowMirrorNonBlockingSemAndArgsDeepCopy(t *testing.T) {
+	st, err := store.NewMemoryWALStore("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bus := events.NewMemoryBus(32)
+	rt := alias.NewRouter(st, bus)
+	exec := &mirrorTestExecutor{
+		mirrorGate:   make(chan struct{}),
+		mirrorCalled: make(chan struct{}, 64),
+	}
+	srv := NewServer(st, rt, exec, nil)
+
+	v1Art := v1.ToolArtifact{
+		ContentHash:     "sha256:v1-primary",
+		Name:            "tool:mirror_guard",
+		ActorRole:       v1.ActorHuman,
+		SideEffectLevel: v1.SideEffectReadOnly,
+		Payload:         v1.ToolPayload{Entrypoint: "main:execute", SourceCode: "def execute(p): return {}"},
+	}
+	v2Art := v1Art
+	v2Art.ContentHash = "sha256:v2-shadow"
+	_ = st.PutArtifact(store.ArtifactRecord{Artifact: v1Art, State: model.ArtifactActive}, nil)
+	_ = st.PutArtifact(store.ArtifactRecord{Artifact: v2Art, State: model.ArtifactActive}, nil)
+	_, _ = rt.BindDirect("tool:mirror_guard@stable", v1Art.Name, v1Art.ContentHash, v1.SideEffectReadOnly)
+	_, _ = rt.StartCandidateRollout(context.Background(), "tool:mirror_guard@stable", v2Art.ContentHash, true, 100)
+
+	totalCalls := maxShadowMirrorConcurrency + 10
+	for i := 0; i < totalCalls; i++ {
+		params, _ := json.Marshal(map[string]any{
+			"name": "tool:mirror_guard@stable",
+			"arguments": map[string]any{
+				"idx":    i,
+				"nested": map[string]any{"flag": "clean"},
+				"items":  []any{"clean", fmt.Sprintf("item-%d", i)},
+			},
+		})
+		resp := srv.HandleRequest(context.Background(), RPCRequest{JSONRPC: "2.0", ID: i + 1, Method: "tools/call", Params: params})
+		if resp.Error != nil {
+			t.Fatalf("call %d failed: %+v", i, resp.Error)
+		}
+	}
+
+	// 必须立即非阻塞丢弃超出 maxShadowMirrorConcurrency 的镜像请求
+	if dropped := srv.DroppedMirrorCount(); dropped != 10 {
+		t.Fatalf("expected exactly 10 dropped shadow mirrors, got %d", dropped)
+	}
+	close(exec.mirrorGate)
+	_ = srv.Close()
+
+	exec.mu.Lock()
+	defer exec.mu.Unlock()
+	if len(exec.mirrorArgs) != maxShadowMirrorConcurrency {
+		t.Fatalf("expected %d mirror executions, got %d", maxShadowMirrorConcurrency, len(exec.mirrorArgs))
+	}
+	for i, ma := range exec.mirrorArgs {
+		if _, polluted := ma["mutated"]; polluted {
+			t.Fatalf("mirror %d args polluted by primary executor mutation: %+v", i, ma)
+		}
+		nested, _ := ma["nested"].(map[string]any)
+		if nested["flag"] != "clean" {
+			t.Fatalf("mirror %d nested map polluted: %+v", i, ma)
+		}
+		items, _ := ma["items"].([]any)
+		if len(items) == 0 || items[0] != "clean" {
+			t.Fatalf("mirror %d slice polluted: %+v", i, ma)
+		}
 	}
 }
 

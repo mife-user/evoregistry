@@ -17,8 +17,12 @@ import (
 )
 
 const (
-	maxRefDepth        = 64
+	maxSchemaDepth     = 64
+	maxRefDepth        = maxSchemaDepth
 	maxValidationSteps = 10000
+	maxBigRatInputLen  = 256
+	minBigRatExponent  = -324
+	maxBigRatExponent  = 308
 )
 
 // ValidationError 描述 JSON Schema 校验失败的精确 JSON Pointer 路径、触发关键字与人类可读错误。
@@ -195,17 +199,19 @@ func (c *Cache) Validate(key string, raw any, instance any) ([]ValidationError, 
 }
 
 type compileContext struct {
-	rawRoot any
-	byPtr   map[string]*Schema
+	rawRoot    any
+	byPtr      map[string]*Schema
+	activeMaps map[uintptr]bool
 }
 
 // Compile 编译并预校验 JSON Schema（支持 Draft 2020-12 布尔/对象模式、$defs/$ref、正则表达式与数值约束）。
 func Compile(raw any) (*Schema, error) {
 	ctx := &compileContext{
-		rawRoot: raw,
-		byPtr:   make(map[string]*Schema),
+		rawRoot:    raw,
+		byPtr:      make(map[string]*Schema),
+		activeMaps: make(map[uintptr]bool),
 	}
-	return compileNode(ctx, raw, "#")
+	return compileNode(ctx, raw, "#", 0)
 }
 
 // Validate 编译并校验单个实例；若 Schema 本身非法则返回 compile error。
@@ -226,9 +232,12 @@ func (s *Schema) Validate(instance any) []ValidationError {
 	return s.validate(instance, "", 0, budget)
 }
 
-func compileNode(ctx *compileContext, raw any, ptr string) (*Schema, error) {
+func compileNode(ctx *compileContext, raw any, ptr string, depth int) (*Schema, error) {
 	if existing, ok := ctx.byPtr[ptr]; ok {
 		return existing, nil
+	}
+	if depth > maxSchemaDepth {
+		return nil, fmt.Errorf("schema at %s exceeds maximum nesting depth %d", ptr, maxSchemaDepth)
 	}
 	if raw == nil {
 		// 仅允许根级 nil ContractSchema 代表“未配置约束，默认放行”；嵌套子 Schema 为 null 违反 Draft 2020-12
@@ -243,9 +252,16 @@ func compileNode(ctx *compileContext, raw any, ptr string) (*Schema, error) {
 		ctx.byPtr[ptr] = sc
 		return sc, nil
 	case map[string]any:
+		if ptrID, ok := containerPtr(tv); ok {
+			if ctx.activeMaps[ptrID] {
+				return nil, fmt.Errorf("schema at %s contains a cyclic object reference", ptr)
+			}
+			ctx.activeMaps[ptrID] = true
+			defer delete(ctx.activeMaps, ptrID)
+		}
 		sc := &Schema{}
 		ctx.byPtr[ptr] = sc
-		if err := compileObjectSchema(ctx, sc, tv, ptr); err != nil {
+		if err := compileObjectSchema(ctx, sc, tv, ptr, depth); err != nil {
 			delete(ctx.byPtr, ptr)
 			return nil, err
 		}
@@ -255,7 +271,7 @@ func compileNode(ctx *compileContext, raw any, ptr string) (*Schema, error) {
 	}
 }
 
-func compileObjectSchema(ctx *compileContext, sc *Schema, m map[string]any, ptr string) error {
+func compileObjectSchema(ctx *compileContext, sc *Schema, m map[string]any, ptr string, depth int) error {
 	// 先预编译 $defs 与 Draft-07 兼容 definitions
 	for _, defKey := range []string{"$defs", "definitions"} {
 		if rawDefs, exists := m[defKey]; exists {
@@ -266,7 +282,7 @@ func compileObjectSchema(ctx *compileContext, sc *Schema, m map[string]any, ptr 
 			keys := sortedMapKeys(defsMap)
 			for _, k := range keys {
 				defPtr := ptr + "/" + escapeJSONPointer(defKey) + "/" + escapeJSONPointer(k)
-				if _, err := compileNode(ctx, defsMap[k], defPtr); err != nil {
+				if _, err := compileNode(ctx, defsMap[k], defPtr, depth+1); err != nil {
 					return err
 				}
 			}
@@ -282,7 +298,7 @@ func compileObjectSchema(ctx *compileContext, sc *Schema, m map[string]any, ptr 
 		if err != nil {
 			return fmt.Errorf("%s/$ref %q: %w", ptr, refStr, err)
 		}
-		refNode, err := compileNode(ctx, targetRaw, normRef)
+		refNode, err := compileNode(ctx, targetRaw, normRef, depth+1)
 		if err != nil {
 			return fmt.Errorf("%s/$ref target %q: %w", ptr, refStr, err)
 		}
@@ -304,12 +320,20 @@ func compileObjectSchema(ctx *compileContext, sc *Schema, m map[string]any, ptr 
 		if !ok || len(vals) == 0 {
 			return fmt.Errorf("%s/enum must be a non-empty array", ptr)
 		}
+		cloned, err := cloneSchemaAnySlice(vals, 0, make(map[uintptr]bool))
+		if err != nil {
+			return fmt.Errorf("%s/enum: %w", ptr, err)
+		}
 		sc.hasEnum = true
-		sc.enumVals = cloneSchemaAnySlice(vals)
+		sc.enumVals = cloned
 	}
 	if constVal, exists := m["const"]; exists {
+		cloned, err := cloneSchemaAnyValue(constVal, 0, make(map[uintptr]bool))
+		if err != nil {
+			return fmt.Errorf("%s/const: %w", ptr, err)
+		}
 		sc.hasConst = true
-		sc.constVal = cloneSchemaAnyValue(constVal)
+		sc.constVal = cloned
 	}
 
 	if v, ok, err := parseFloatKeyword(m, "minimum"); err != nil {
@@ -397,7 +421,7 @@ func compileObjectSchema(ctx *compileContext, sc *Schema, m map[string]any, ptr 
 		}
 		sc.properties = make(map[string]*Schema, len(propsMap))
 		for _, k := range sortedMapKeys(propsMap) {
-			sub, err := compileNode(ctx, propsMap[k], ptr+"/properties/"+escapeJSONPointer(k))
+			sub, err := compileNode(ctx, propsMap[k], ptr+"/properties/"+escapeJSONPointer(k), depth+1)
 			if err != nil {
 				return err
 			}
@@ -414,7 +438,7 @@ func compileObjectSchema(ctx *compileContext, sc *Schema, m map[string]any, ptr 
 			if err != nil {
 				return fmt.Errorf("%s/patternProperties[%q] invalid regexp: %w", ptr, pat, err)
 			}
-			sub, err := compileNode(ctx, ppMap[pat], ptr+"/patternProperties/"+escapeJSONPointer(pat))
+			sub, err := compileNode(ctx, ppMap[pat], ptr+"/patternProperties/"+escapeJSONPointer(pat), depth+1)
 			if err != nil {
 				return err
 			}
@@ -422,7 +446,7 @@ func compileObjectSchema(ctx *compileContext, sc *Schema, m map[string]any, ptr 
 		}
 	}
 	if rawAddProps, exists := m["additionalProperties"]; exists {
-		sub, err := compileNode(ctx, rawAddProps, ptr+"/additionalProperties")
+		sub, err := compileNode(ctx, rawAddProps, ptr+"/additionalProperties", depth+1)
 		if err != nil {
 			return err
 		}
@@ -441,7 +465,7 @@ func compileObjectSchema(ctx *compileContext, sc *Schema, m map[string]any, ptr 
 		sc.maxProps = v
 	}
 	if rawPropNames, exists := m["propertyNames"]; exists {
-		sub, err := compileNode(ctx, rawPropNames, ptr+"/propertyNames")
+		sub, err := compileNode(ctx, rawPropNames, ptr+"/propertyNames", depth+1)
 		if err != nil {
 			return err
 		}
@@ -470,7 +494,7 @@ func compileObjectSchema(ctx *compileContext, sc *Schema, m map[string]any, ptr 
 		}
 		sc.prefixItems = make([]*Schema, len(arr))
 		for i, item := range arr {
-			sub, err := compileNode(ctx, item, fmt.Sprintf("%s/prefixItems/%d", ptr, i))
+			sub, err := compileNode(ctx, item, fmt.Sprintf("%s/prefixItems/%d", ptr, i), depth+1)
 			if err != nil {
 				return err
 			}
@@ -478,7 +502,7 @@ func compileObjectSchema(ctx *compileContext, sc *Schema, m map[string]any, ptr 
 		}
 	}
 	if rawItems, exists := m["items"]; exists {
-		sub, err := compileNode(ctx, rawItems, ptr+"/items")
+		sub, err := compileNode(ctx, rawItems, ptr+"/items", depth+1)
 		if err != nil {
 			return err
 		}
@@ -504,7 +528,7 @@ func compileObjectSchema(ctx *compileContext, sc *Schema, m map[string]any, ptr 
 		sc.uniqueItems = b
 	}
 	if rawContains, exists := m["contains"]; exists {
-		sub, err := compileNode(ctx, rawContains, ptr+"/contains")
+		sub, err := compileNode(ctx, rawContains, ptr+"/contains", depth+1)
 		if err != nil {
 			return err
 		}
@@ -523,44 +547,44 @@ func compileObjectSchema(ctx *compileContext, sc *Schema, m map[string]any, ptr 
 		sc.maxContains = v
 	}
 
-	if subs, err := compileSchemaArray(ctx, m, "allOf", ptr); err != nil {
+	if subs, err := compileSchemaArray(ctx, m, "allOf", ptr, depth+1); err != nil {
 		return err
 	} else {
 		sc.allOf = subs
 	}
-	if subs, err := compileSchemaArray(ctx, m, "anyOf", ptr); err != nil {
+	if subs, err := compileSchemaArray(ctx, m, "anyOf", ptr, depth+1); err != nil {
 		return err
 	} else {
 		sc.anyOf = subs
 	}
-	if subs, err := compileSchemaArray(ctx, m, "oneOf", ptr); err != nil {
+	if subs, err := compileSchemaArray(ctx, m, "oneOf", ptr, depth+1); err != nil {
 		return err
 	} else {
 		sc.oneOf = subs
 	}
 	if rawNot, exists := m["not"]; exists {
-		sub, err := compileNode(ctx, rawNot, ptr+"/not")
+		sub, err := compileNode(ctx, rawNot, ptr+"/not", depth+1)
 		if err != nil {
 			return err
 		}
 		sc.not = sub
 	}
 	if rawIf, exists := m["if"]; exists {
-		sub, err := compileNode(ctx, rawIf, ptr+"/if")
+		sub, err := compileNode(ctx, rawIf, ptr+"/if", depth+1)
 		if err != nil {
 			return err
 		}
 		sc.ifNode = sub
 	}
 	if rawThen, exists := m["then"]; exists {
-		sub, err := compileNode(ctx, rawThen, ptr+"/then")
+		sub, err := compileNode(ctx, rawThen, ptr+"/then", depth+1)
 		if err != nil {
 			return err
 		}
 		sc.thenNode = sub
 	}
 	if rawElse, exists := m["else"]; exists {
-		sub, err := compileNode(ctx, rawElse, ptr+"/else")
+		sub, err := compileNode(ctx, rawElse, ptr+"/else", depth+1)
 		if err != nil {
 			return err
 		}
@@ -569,7 +593,7 @@ func compileObjectSchema(ctx *compileContext, sc *Schema, m map[string]any, ptr 
 	return nil
 }
 
-func compileSchemaArray(ctx *compileContext, m map[string]any, key, ptr string) ([]*Schema, error) {
+func compileSchemaArray(ctx *compileContext, m map[string]any, key, ptr string, depth int) ([]*Schema, error) {
 	rawArr, exists := m[key]
 	if !exists {
 		return nil, nil
@@ -580,7 +604,7 @@ func compileSchemaArray(ctx *compileContext, m map[string]any, key, ptr string) 
 	}
 	out := make([]*Schema, len(arr))
 	for i, item := range arr {
-		sub, err := compileNode(ctx, item, fmt.Sprintf("%s/%s/%d", ptr, key, i))
+		sub, err := compileNode(ctx, item, fmt.Sprintf("%s/%s/%d", ptr, key, i), depth)
 		if err != nil {
 			return nil, err
 		}
@@ -589,13 +613,37 @@ func compileSchemaArray(ctx *compileContext, m map[string]any, key, ptr string) 
 	return out, nil
 }
 
+func limitValidationError(path, kind string) ValidationError {
+	switch kind {
+	case "budget":
+		return ValidationError{
+			Path:    path,
+			Keyword: "budget",
+			Message: fmt.Sprintf("max schema evaluation budget (%d steps) exceeded", maxValidationSteps),
+		}
+	case "depth":
+		return ValidationError{
+			Path:    path,
+			Keyword: "depth",
+			Message: fmt.Sprintf("maximum validation depth (%d) exceeded", maxSchemaDepth),
+		}
+	case "cycle":
+		return ValidationError{
+			Path:    path,
+			Keyword: "cycle",
+			Message: "cyclic reference detected in value",
+		}
+	default:
+		return ValidationError{Path: path, Keyword: kind, Message: "validation limit exceeded"}
+	}
+}
+
 func (s *Schema) validate(instance any, path string, depth int, budget *evalBudget) []ValidationError {
 	if !budget.step() {
-		return []ValidationError{{
-			Path:    path,
-			Keyword: "$ref",
-			Message: fmt.Sprintf("max schema evaluation budget (%d steps) exceeded", maxValidationSteps),
-		}}
+		return []ValidationError{limitValidationError(path, "budget")}
+	}
+	if depth > maxSchemaDepth {
+		return []ValidationError{limitValidationError(path, "depth")}
 	}
 	if s.isBool {
 		if !s.boolVal {
@@ -626,8 +674,17 @@ func (s *Schema) validate(instance any, path string, depth int, budget *evalBudg
 
 	if s.hasEnum {
 		matched := false
+		activeA := make(map[uintptr]bool)
+		activeB := make(map[uintptr]bool)
 		for _, candidate := range s.enumVals {
-			if jsonEqual(instance, candidate) {
+			if !budget.step() {
+				return append(errs, limitValidationError(path, "budget"))
+			}
+			eq, limitKind := jsonEqualBounded(instance, candidate, depth+1, budget, activeA, activeB)
+			if limitKind != "" {
+				return append(errs, limitValidationError(path, limitKind))
+			}
+			if eq {
 				matched = true
 				break
 			}
@@ -637,8 +694,14 @@ func (s *Schema) validate(instance any, path string, depth int, budget *evalBudg
 		}
 	}
 
-	if s.hasConst && !jsonEqual(instance, s.constVal) {
-		errs = append(errs, ValidationError{Path: path, Keyword: "const", Message: "value does not match const constraint"})
+	if s.hasConst {
+		eq, limitKind := jsonEqualBounded(instance, s.constVal, depth+1, budget, make(map[uintptr]bool), make(map[uintptr]bool))
+		if limitKind != "" {
+			return append(errs, limitValidationError(path, limitKind))
+		}
+		if !eq {
+			errs = append(errs, ValidationError{Path: path, Keyword: "const", Message: "value does not match const constraint"})
+		}
 	}
 
 	// 数值约束仅在实例为数字时生效
@@ -724,21 +787,24 @@ func (s *Schema) validate(instance any, path string, depth int, budget *evalBudg
 				childPath := joinPointer(path, k)
 
 				if s.propertyNames != nil {
-					errs = append(errs, s.propertyNames.validate(k, childPath, depth, budget)...)
+					errs = append(errs, s.propertyNames.validate(k, childPath, depth+1, budget)...)
 				}
 				matchedPropOrPat := false
 				if propSchema, ok := s.properties[k]; ok {
 					matchedPropOrPat = true
-					errs = append(errs, propSchema.validate(v, childPath, depth, budget)...)
+					errs = append(errs, propSchema.validate(v, childPath, depth+1, budget)...)
 				}
 				for _, rule := range s.patternProperties {
 					if rule.re.MatchString(k) {
 						matchedPropOrPat = true
-						errs = append(errs, rule.schema.validate(v, childPath, depth, budget)...)
+						errs = append(errs, rule.schema.validate(v, childPath, depth+1, budget)...)
+					}
+					if budget.exceeded {
+						return errs
 					}
 				}
 				if !matchedPropOrPat && s.additionalProps != nil {
-					addErrs := s.additionalProps.validate(v, childPath, depth, budget)
+					addErrs := s.additionalProps.validate(v, childPath, depth+1, budget)
 					if len(addErrs) > 0 && s.additionalProps.isBool && !s.additionalProps.boolVal {
 						errs = append(errs, ValidationError{
 							Path:    childPath,
@@ -765,10 +831,22 @@ func (s *Schema) validate(instance any, path string, depth int, budget *evalBudg
 			errs = append(errs, ValidationError{Path: path, Keyword: "maxItems", Message: fmt.Sprintf("array length %d > maxItems %d", len(arr), s.maxItems)})
 		}
 		if s.uniqueItems {
+			activeA := make(map[uintptr]bool)
+			activeB := make(map[uintptr]bool)
 			for i := 0; i < len(arr); i++ {
+				if !budget.step() {
+					return append(errs, limitValidationError(path, "budget"))
+				}
 				dupFound := false
 				for j := i + 1; j < len(arr); j++ {
-					if jsonEqual(arr[i], arr[j]) {
+					if !budget.step() {
+						return append(errs, limitValidationError(fmt.Sprintf("%s/%d", path, j), "budget"))
+					}
+					eq, limitKind := jsonEqualBounded(arr[i], arr[j], depth+1, budget, activeA, activeB)
+					if limitKind != "" {
+						return append(errs, limitValidationError(fmt.Sprintf("%s/%d", path, j), limitKind))
+					}
+					if eq {
 						errs = append(errs, ValidationError{
 							Path:    fmt.Sprintf("%s/%d", path, j),
 							Keyword: "uniqueItems",
@@ -792,7 +870,7 @@ func (s *Schema) validate(instance any, path string, depth int, budget *evalBudg
 				limit = len(s.prefixItems)
 			}
 			for i := 0; i < limit; i++ {
-				errs = append(errs, s.prefixItems[i].validate(arr[i], fmt.Sprintf("%s/%d", path, i), depth, budget)...)
+				errs = append(errs, s.prefixItems[i].validate(arr[i], fmt.Sprintf("%s/%d", path, i), depth+1, budget)...)
 				if budget.exceeded {
 					return errs
 				}
@@ -801,7 +879,7 @@ func (s *Schema) validate(instance any, path string, depth int, budget *evalBudg
 		}
 		if s.items != nil {
 			for i := itemStart; i < len(arr); i++ {
-				errs = append(errs, s.items.validate(arr[i], fmt.Sprintf("%s/%d", path, i), depth, budget)...)
+				errs = append(errs, s.items.validate(arr[i], fmt.Sprintf("%s/%d", path, i), depth+1, budget)...)
 				if budget.exceeded {
 					return errs
 				}
@@ -811,11 +889,11 @@ func (s *Schema) validate(instance any, path string, depth int, budget *evalBudg
 		if s.contains != nil {
 			matches := 0
 			for _, elem := range arr {
-				if len(s.contains.validate(elem, path, depth, budget)) == 0 {
+				if len(s.contains.validate(elem, path, depth+1, budget)) == 0 && !budget.exceeded {
 					matches++
 				}
 				if budget.exceeded {
-					return errs
+					return append(errs, limitValidationError(path, "budget"))
 				}
 			}
 			minReq := 1
@@ -835,7 +913,7 @@ func (s *Schema) validate(instance any, path string, depth int, budget *evalBudg
 
 	// 组合子句
 	for _, sub := range s.allOf {
-		errs = append(errs, sub.validate(instance, path, depth, budget)...)
+		errs = append(errs, sub.validate(instance, path, depth+1, budget)...)
 		if budget.exceeded {
 			return errs
 		}
@@ -843,12 +921,12 @@ func (s *Schema) validate(instance any, path string, depth int, budget *evalBudg
 	if len(s.anyOf) > 0 {
 		matched := false
 		for _, sub := range s.anyOf {
-			if len(sub.validate(instance, path, depth, budget)) == 0 && !budget.exceeded {
+			if len(sub.validate(instance, path, depth+1, budget)) == 0 && !budget.exceeded {
 				matched = true
 				break
 			}
 			if budget.exceeded {
-				return append(errs, ValidationError{Path: path, Keyword: "$ref", Message: fmt.Sprintf("max schema evaluation budget (%d steps) exceeded", maxValidationSteps)})
+				return append(errs, limitValidationError(path, "budget"))
 			}
 		}
 		if !matched {
@@ -858,11 +936,11 @@ func (s *Schema) validate(instance any, path string, depth int, budget *evalBudg
 	if len(s.oneOf) > 0 {
 		count := 0
 		for _, sub := range s.oneOf {
-			if len(sub.validate(instance, path, depth, budget)) == 0 && !budget.exceeded {
+			if len(sub.validate(instance, path, depth+1, budget)) == 0 && !budget.exceeded {
 				count++
 			}
 			if budget.exceeded {
-				return append(errs, ValidationError{Path: path, Keyword: "$ref", Message: fmt.Sprintf("max schema evaluation budget (%d steps) exceeded", maxValidationSteps)})
+				return append(errs, limitValidationError(path, "budget"))
 			}
 		}
 		if count != 1 {
@@ -870,25 +948,25 @@ func (s *Schema) validate(instance any, path string, depth int, budget *evalBudg
 		}
 	}
 	if s.not != nil {
-		notErrs := s.not.validate(instance, path, depth, budget)
+		notErrs := s.not.validate(instance, path, depth+1, budget)
 		if budget.exceeded {
-			return append(errs, ValidationError{Path: path, Keyword: "$ref", Message: fmt.Sprintf("max schema evaluation budget (%d steps) exceeded", maxValidationSteps)})
+			return append(errs, limitValidationError(path, "budget"))
 		}
 		if len(notErrs) == 0 {
 			errs = append(errs, ValidationError{Path: path, Keyword: "not", Message: "value must not satisfy schema in not"})
 		}
 	}
 	if s.ifNode != nil {
-		ifErrs := s.ifNode.validate(instance, path, depth, budget)
+		ifErrs := s.ifNode.validate(instance, path, depth+1, budget)
 		if budget.exceeded {
-			return append(errs, ValidationError{Path: path, Keyword: "$ref", Message: fmt.Sprintf("max schema evaluation budget (%d steps) exceeded", maxValidationSteps)})
+			return append(errs, limitValidationError(path, "budget"))
 		}
 		if len(ifErrs) == 0 {
 			if s.thenNode != nil {
-				errs = append(errs, s.thenNode.validate(instance, path, depth, budget)...)
+				errs = append(errs, s.thenNode.validate(instance, path, depth+1, budget)...)
 			}
 		} else if s.elseNode != nil {
-			errs = append(errs, s.elseNode.validate(instance, path, depth, budget)...)
+			errs = append(errs, s.elseNode.validate(instance, path, depth+1, budget)...)
 		}
 	}
 
@@ -1263,7 +1341,7 @@ func toBigRat(v any) (*big.Rat, bool) {
 		return r, ok
 	case json.Number:
 		s := strings.TrimSpace(tv.String())
-		if len(s) > 256 {
+		if !isSafeJSONNumberForBigRat(s) {
 			return nil, false
 		}
 		r, ok := new(big.Rat).SetString(s)
@@ -1271,6 +1349,79 @@ func toBigRat(v any) (*big.Rat, bool) {
 	default:
 		return nil, false
 	}
+}
+
+func isSafeJSONNumberForBigRat(s string) bool {
+	if len(s) == 0 || len(s) > maxBigRatInputLen {
+		return false
+	}
+	i := 0
+	if s[i] == '-' {
+		i++
+		if i >= len(s) {
+			return false
+		}
+	}
+	intStart := i
+	if s[i] == '0' {
+		i++
+	} else if s[i] >= '1' && s[i] <= '9' {
+		for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+			i++
+		}
+	} else {
+		return false
+	}
+	if i == intStart {
+		return false
+	}
+	if i < len(s) && s[i] == '.' {
+		i++
+		fracStart := i
+		for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+			i++
+		}
+		if i == fracStart {
+			return false
+		}
+	}
+	if i < len(s) && (s[i] == 'e' || s[i] == 'E') {
+		i++
+		if i >= len(s) {
+			return false
+		}
+		neg := false
+		if s[i] == '+' || s[i] == '-' {
+			neg = s[i] == '-'
+			i++
+		}
+		expStart := i
+		exp := 0
+		for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+			d := int(s[i] - '0')
+			if exp < 100000 {
+				exp = exp*10 + d
+			}
+			i++
+		}
+		if i == expStart {
+			return false
+		}
+		if neg {
+			exp = -exp
+		}
+		if exp < minBigRatExponent || exp > maxBigRatExponent {
+			return false
+		}
+	}
+	if i != len(s) {
+		return false
+	}
+	f, err := strconv.ParseFloat(s, 64)
+	if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
+		return false
+	}
+	return true
 }
 
 func asObjectMap(v any) (map[string]any, bool) {
@@ -1335,76 +1486,172 @@ func normalizeSlice(v any) ([]any, bool) {
 	}
 }
 
+func containerPtr(v any) (uintptr, bool) {
+	if v == nil {
+		return 0, false
+	}
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
+	case reflect.Map:
+		if rv.IsNil() {
+			return 0, false
+		}
+		p := rv.Pointer()
+		return p, p != 0
+	case reflect.Slice:
+		if rv.IsNil() || rv.Len() == 0 {
+			return 0, false
+		}
+		p := rv.Pointer()
+		return p, p != 0
+	default:
+		return 0, false
+	}
+}
+
 func jsonEqual(a, b any) bool {
+	eq, limitKind := jsonEqualBounded(a, b, 0, nil, make(map[uintptr]bool), make(map[uintptr]bool))
+	return limitKind == "" && eq
+}
+
+func jsonEqualBounded(a, b any, depth int, budget *evalBudget, activeA, activeB map[uintptr]bool) (bool, string) {
+	if budget != nil && !budget.step() {
+		return false, "budget"
+	}
+	if depth > maxSchemaDepth {
+		return false, "depth"
+	}
 	if isNullValue(a) || isNullValue(b) {
-		return isNullValue(a) && isNullValue(b)
+		return isNullValue(a) && isNullValue(b), ""
 	}
 	if ra, oka := toBigRat(a); oka {
 		if rb, okb := toBigRat(b); okb {
-			return ra.Cmp(rb) == 0
+			return ra.Cmp(rb) == 0, ""
 		}
-		return false
+		return false, ""
+	}
+	if ptrA, ok := containerPtr(a); ok {
+		if activeA[ptrA] {
+			return false, "cycle"
+		}
+		activeA[ptrA] = true
+		defer delete(activeA, ptrA)
+	}
+	if ptrB, ok := containerPtr(b); ok {
+		if activeB[ptrB] {
+			return false, "cycle"
+		}
+		activeB[ptrB] = true
+		defer delete(activeB, ptrB)
 	}
 	if sa, oka := normalizeSlice(a); oka {
 		sb, okb := normalizeSlice(b)
 		if !okb || len(sa) != len(sb) {
-			return false
+			return false, ""
 		}
 		for i := range sa {
-			if !jsonEqual(sa[i], sb[i]) {
-				return false
+			eq, limitKind := jsonEqualBounded(sa[i], sb[i], depth+1, budget, activeA, activeB)
+			if limitKind != "" {
+				return false, limitKind
+			}
+			if !eq {
+				return false, ""
 			}
 		}
-		return true
+		return true, ""
 	}
 	if ma, oka := asObjectMap(a); oka {
 		mb, okb := asObjectMap(b)
 		if !okb || len(ma) != len(mb) {
-			return false
+			return false, ""
 		}
 		for k, va := range ma {
 			vb, exists := mb[k]
-			if !exists || !jsonEqual(va, vb) {
-				return false
+			if !exists {
+				return false, ""
+			}
+			eq, limitKind := jsonEqualBounded(va, vb, depth+1, budget, activeA, activeB)
+			if limitKind != "" {
+				return false, limitKind
+			}
+			if !eq {
+				return false, ""
 			}
 		}
-		return true
+		return true, ""
 	}
 	switch va := a.(type) {
 	case bool:
 		vb, ok := b.(bool)
-		return ok && va == vb
+		return ok && va == vb, ""
 	case string:
 		vb, ok := b.(string)
-		return ok && va == vb
+		return ok && va == vb, ""
 	default:
-		return reflect.DeepEqual(a, b)
+		return reflect.DeepEqual(a, b), ""
 	}
 }
 
-func cloneSchemaAnyValue(v any) any {
+func cloneSchemaAnyValue(v any, depth int, active map[uintptr]bool) (any, error) {
+	if depth > maxSchemaDepth {
+		return nil, fmt.Errorf("value exceeds maximum nesting depth %d", maxSchemaDepth)
+	}
 	switch tv := v.(type) {
 	case map[string]any:
+		if ptr, ok := containerPtr(tv); ok {
+			if active[ptr] {
+				return nil, errors.New("cyclic object reference detected")
+			}
+			active[ptr] = true
+			defer delete(active, ptr)
+		}
+		if tv == nil {
+			return (map[string]any)(nil), nil
+		}
 		cp := make(map[string]any, len(tv))
 		for k, val := range tv {
-			cp[k] = cloneSchemaAnyValue(val)
+			cloned, err := cloneSchemaAnyValue(val, depth+1, active)
+			if err != nil {
+				return nil, err
+			}
+			cp[k] = cloned
 		}
-		return cp
+		return cp, nil
 	case []any:
-		return cloneSchemaAnySlice(tv)
+		return cloneSchemaAnySlice(tv, depth, active)
 	case []string:
-		return append([]string(nil), tv...)
+		if tv == nil {
+			return ([]string)(nil), nil
+		}
+		return append([]string(nil), tv...), nil
 	default:
-		return tv
+		return tv, nil
 	}
 }
 
-func cloneSchemaAnySlice(s []any) []any {
+func cloneSchemaAnySlice(s []any, depth int, active map[uintptr]bool) ([]any, error) {
+	if depth > maxSchemaDepth {
+		return nil, fmt.Errorf("value exceeds maximum nesting depth %d", maxSchemaDepth)
+	}
+	if ptr, ok := containerPtr(s); ok {
+		if active[ptr] {
+			return nil, errors.New("cyclic array reference detected")
+		}
+		active[ptr] = true
+		defer delete(active, ptr)
+	}
+	if s == nil {
+		return nil, nil
+	}
 	cp := make([]any, len(s))
 	for i, v := range s {
-		cp[i] = cloneSchemaAnyValue(v)
+		cloned, err := cloneSchemaAnyValue(v, depth+1, active)
+		if err != nil {
+			return nil, err
+		}
+		cp[i] = cloned
 	}
-	return cp
+	return cp, nil
 }
 
 func sortedMapKeys[V any](m map[string]V) []string {

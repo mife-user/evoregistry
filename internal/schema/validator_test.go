@@ -5,6 +5,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 func TestDraft202012CoreKeywordsRefsFormatsAndGoTypes(t *testing.T) {
@@ -406,4 +407,144 @@ func TestSchemaSecurityBoundariesPrecisionAndDraft202012EdgeCases(t *testing.T) 
 func mathNegZero() float64 {
 	var z float64
 	return -z
+}
+
+func TestH304SchemaAntiDoSBigRatDepthCycleAndBudget(t *testing.T) {
+	// 1. toBigRat / multipleOf 严禁 1e999999999 OOM 与分数语法绕过
+	for _, badNum := range []json.Number{
+		"1e999999999",
+		"1e-999999999",
+		"9e308",
+		"1e309",
+		"1/2",
+		"+1.5",
+		"1.",
+		".5",
+		"NaN",
+		"Inf",
+	} {
+		if _, ok := toBigRat(badNum); ok {
+			t.Fatalf("expected toBigRat to reject %q", badNum)
+		}
+	}
+	if r, ok := toBigRat(json.Number("0.125")); !ok || r.RatString() != "1/8" {
+		t.Fatalf("expected toBigRat to accept 0.125, got r=%v ok=%v", r, ok)
+	}
+	if _, err := Compile(map[string]any{"type": "number", "multipleOf": json.Number("1e999999999")}); err == nil {
+		t.Fatal("expected Compile to reject multipleOf=1e999999999")
+	}
+
+	// 2. 深嵌套 Schema（properties / allOf / items 链 > 64 层）必须在 Compile 阶段拒绝
+	deepProps := map[string]any{"type": "string"}
+	for i := 0; i < 80; i++ {
+		deepProps = map[string]any{"type": "object", "properties": map[string]any{"a": deepProps}}
+	}
+	if _, err := Compile(deepProps); err == nil {
+		t.Fatal("expected Compile to reject 80-level nested properties schema")
+	}
+	deepAllOf := map[string]any{"type": "string"}
+	for i := 0; i < 80; i++ {
+		deepAllOf = map[string]any{"allOf": []any{deepAllOf}}
+	}
+	if _, err := Compile(deepAllOf); err == nil {
+		t.Fatal("expected Compile to reject 80-level nested allOf schema")
+	}
+	deepItems := map[string]any{"type": "string"}
+	for i := 0; i < 80; i++ {
+		deepItems = map[string]any{"type": "array", "items": deepItems}
+	}
+	if _, err := Compile(deepItems); err == nil {
+		t.Fatal("expected Compile to reject 80-level nested items schema")
+	}
+
+	// 3. 原生 Go 循环 Schema 与循环 const/enum 必须在 Compile 阶段拒绝
+	cyclicSchema := map[string]any{"type": "object"}
+	cyclicSchema["properties"] = map[string]any{"self": cyclicSchema}
+	if _, err := Compile(cyclicSchema); err == nil || !strings.Contains(err.Error(), "cyclic") {
+		t.Fatalf("expected Compile to reject cyclic Go schema map, got %v", err)
+	}
+	cyclicConst := map[string]any{}
+	cyclicConst["self"] = cyclicConst
+	if _, err := Compile(map[string]any{"const": cyclicConst}); err == nil || !strings.Contains(err.Error(), "cyclic") {
+		t.Fatalf("expected Compile to reject cyclic const value, got %v", err)
+	}
+	cyclicEnum := make([]any, 1)
+	cyclicEnum[0] = cyclicEnum
+	if _, err := Compile(map[string]any{"enum": cyclicEnum}); err == nil || !strings.Contains(err.Error(), "cyclic") {
+		t.Fatalf("expected Compile to reject cyclic enum value, got %v", err)
+	}
+
+	// 4. 合法递归 $ref Schema + 100 层嵌套实例必须在 Validate 阶段触发深度保护
+	listSchema, err := Compile(map[string]any{
+		"$defs": map[string]any{
+			"Node": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"next": map[string]any{"$ref": "#/$defs/Node"},
+				},
+			},
+		},
+		"$ref": "#/$defs/Node",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	deepInstance := map[string]any{}
+	for i := 0; i < 100; i++ {
+		deepInstance = map[string]any{"next": deepInstance}
+	}
+	errs := listSchema.Validate(deepInstance)
+	if len(errs) == 0 || (errs[0].Keyword != "depth" && errs[0].Keyword != "$ref") {
+		t.Fatalf("expected depth/$ref guard error on 100-level instance, got %+v", errs)
+	}
+
+	// 5. 原生 Go 循环实例 + const / enum / uniqueItems 必须触发 cycle 检测而非栈溢出
+	constSc, err := Compile(map[string]any{"const": map[string]any{"self": map[string]any{}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cyclicInst := map[string]any{}
+	cyclicInst["self"] = cyclicInst
+	cErrs := constSc.Validate(cyclicInst)
+	if len(cErrs) == 0 || cErrs[0].Keyword != "cycle" {
+		t.Fatalf("expected cycle error for cyclic instance against const, got %+v", cErrs)
+	}
+
+	uniqSc, err := Compile(map[string]any{"type": "array", "uniqueItems": true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cyclicSlice := make([]any, 1)
+	cyclicSlice[0] = cyclicSlice
+	uCycleErrs := uniqSc.Validate([]any{cyclicSlice, cyclicSlice})
+	if len(uCycleErrs) == 0 || uCycleErrs[0].Keyword != "cycle" {
+		t.Fatalf("expected cycle error for cyclic slice in uniqueItems, got %+v", uCycleErrs)
+	}
+
+	// 6. uniqueItems 与大 enum 必须受 evalBudget 限制，毫秒级截断
+	largeArr := make([]any, 2000)
+	for i := range largeArr {
+		largeArr[i] = i
+	}
+	start := time.Now()
+	uBudgetErrs := uniqSc.Validate(largeArr)
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("uniqueItems took too long (%s); evalBudget not enforced", elapsed)
+	}
+	if len(uBudgetErrs) == 0 || uBudgetErrs[0].Keyword != "budget" {
+		t.Fatalf("expected budget error on 2000-item uniqueItems array, got %+v", uBudgetErrs)
+	}
+
+	bigEnum := make([]any, 12000)
+	for i := range bigEnum {
+		bigEnum[i] = i
+	}
+	enumSc, err := Compile(map[string]any{"enum": bigEnum})
+	if err != nil {
+		t.Fatal(err)
+	}
+	eBudgetErrs := enumSc.Validate("not-present")
+	if len(eBudgetErrs) == 0 || eBudgetErrs[0].Keyword != "budget" {
+		t.Fatalf("expected budget error on oversized enum, got %+v", eBudgetErrs)
+	}
 }

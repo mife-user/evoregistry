@@ -260,6 +260,10 @@ func runServer(args []string) {
 		Addr:              cfg.ListenAddr,
 		Handler:           application.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		IdleTimeout:       120 * time.Second,
+		MaxHeaderBytes:    1 << 20, // 1 MiB
+		// 不设置全局 WriteTimeout，避免切断 /mcp 与 /mcp/sse 长连接 SSE 流；SSE 逐帧写超时由 sse.go 控制。
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -279,6 +283,7 @@ func runServer(args []string) {
 			shutdownCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 			_ = application.Close(shutdownCtx)
 			cancel()
+			stop()
 			os.Exit(1)
 		}
 	}()
@@ -313,6 +318,7 @@ func runMCPStdio(args []string) {
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		_ = application.Close(shutdownCtx)
 		cancel()
+		stop()
 		fmt.Fprintf(os.Stderr, "mcp-stdio error: %v\n", err)
 		os.Exit(1)
 	}
@@ -479,6 +485,10 @@ func runSplitComponent(component string, args []string) {
 		Addr:              *addr,
 		Handler:           svc.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		IdleTimeout:       120 * time.Second,
+		MaxHeaderBytes:    1 << 20, // 1 MiB
+		// 不设置全局 WriteTimeout，避免切断 /mcp 与 /mcp/sse 长连接 SSE 流；SSE 逐帧写超时由 sse.go 控制。
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -494,6 +504,7 @@ func runSplitComponent(component string, args []string) {
 				_ = closer.Close()
 			}
 			cancel()
+			stop()
 			os.Exit(1)
 		}
 	}()

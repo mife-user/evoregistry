@@ -49,9 +49,12 @@ type Config struct {
 	DarwinRedisAddrs    []string
 	DarwinRedisPassword string
 	DarwinBudget        darwin.BudgetConfig
-	AdminToken          string // 可选控制面写接口 Bearer 鉴权令牌（非 --dev 模式推荐配置）
-	PolicyRules        []policy.Rule
-	Telemetry          telemetry.Config
+	AdminToken            string // 可选控制面写接口 Bearer 鉴权令牌（非 --dev 模式推荐配置）
+	PolicyRules           []policy.Rule
+	PolicyLiveDelivery    bool   // 是否启用模式 C BYO Webhook 真实 HTTP 出向投递（默认 false）
+	PolicyWebhookSecret   string // 策略引擎双向 Webhook HMAC-SHA256 签名密钥
+	PolicyCallbackBaseURL string // 异步策略回调接收基准 URL（如 https://registry.example.com/v1/policy/callback）
+	Telemetry             telemetry.Config
 	Outbox             ledger.OutboxRelayConfig
 }
 

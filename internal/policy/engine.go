@@ -2,7 +2,9 @@ package policy
 
 import (
 	"context"
+	"net/http"
 	"path"
+	"strings"
 	"sync"
 	"time"
 
@@ -26,39 +28,76 @@ type Rule struct {
 	RateLimitPerMinute int               `json:"rate_limit_per_minute,omitempty"`
 	DedupeWindowSec    int               `json:"dedupe_window_sec,omitempty"`
 	Headers            map[string]string `json:"headers,omitempty"`
+	Secret             string            `json:"-"`
+	CallbackURL        string            `json:"callback_url,omitempty"`
+	Async              bool              `json:"async,omitempty"`
+	DryRun             bool              `json:"dry_run,omitempty"`
+	MaxRetries         int               `json:"max_retries,omitempty"`
+	RoutingKey         string            `json:"-"`
+	Severity           string            `json:"severity,omitempty"`
+	EscalationPolicy   string            `json:"escalation_policy,omitempty"`
+	NotifyChannels     []string          `json:"notify_channels,omitempty"`
+	Channel            string            `json:"channel,omitempty"`
+	MentionedList      []string          `json:"mentioned_list,omitempty"`
 }
 
-// DispatchLog 记录策略引擎命中的外部 Webhook 调度审计日志（含限流与去重状态）。
+// DeliveryConfig 配置策略引擎的真实 Webhook 出向投递、HMAC 验签与双向异步回调参数。
+type DeliveryConfig struct {
+	LiveDelivery     bool
+	SigningSecret    string
+	CallbackBaseURL  string
+	AllowPrivateIPs  bool
+	HTTPClient       *http.Client
+	MaxSignatureSkew time.Duration
+	CallbackTTL      time.Duration
+}
+
+// DispatchLog 记录策略引擎命中的外部 Webhook 调度审计日志（含限流、去重与投递结果）。
 type DispatchLog struct {
-	EventID    string    `json:"event_id"`
-	EventType  string    `json:"event_type"`
-	Plugin     string    `json:"plugin"`
-	WebhookURL string    `json:"webhook_url"`
-	DryRun     bool      `json:"dry_run"`
-	Throttled  bool      `json:"throttled,omitempty"`
-	Reason     string    `json:"reason,omitempty"`
-	Timestamp  time.Time `json:"timestamp"`
+	EventID      string    `json:"event_id"`
+	EventType    string    `json:"event_type"`
+	DeliveryID   string    `json:"delivery_id,omitempty"`
+	Plugin       string    `json:"plugin"`
+	WebhookURL   string    `json:"webhook_url"`
+	DryRun       bool      `json:"dry_run"`
+	Throttled    bool      `json:"throttled,omitempty"`
+	AsyncPending bool      `json:"async_pending,omitempty"`
+	StatusCode   int       `json:"status_code,omitempty"`
+	Error        string    `json:"error,omitempty"`
+	Reason       string    `json:"reason,omitempty"`
+	Timestamp    time.Time `json:"timestamp"`
 }
 
-// EngineStats 汇总策略引擎调度与限流统计。
+// EngineStats 汇总策略引擎调度、限流与双向回调统计。
 type EngineStats struct {
-	DispatchedTotal   int64 `json:"dispatched_total"`
-	ThrottledTotal    int64 `json:"throttled_total"`
-	DeduplicatedTotal int64 `json:"deduplicated_total"`
+	DispatchedTotal        int64 `json:"dispatched_total"`
+	DeliveredTotal         int64 `json:"delivered_total"`
+	FailedTotal            int64 `json:"failed_total"`
+	ThrottledTotal         int64 `json:"throttled_total"`
+	DeduplicatedTotal      int64 `json:"deduplicated_total"`
+	CallbacksReceivedTotal int64 `json:"callbacks_received_total"`
+	CallbacksRejectedTotal int64 `json:"callbacks_rejected_total"`
 }
 
-// Engine 实现模式 C (registry-policy.yaml) 声明式事件策略匹配引擎，含告警限流与去重保护。
+// Engine 实现模式 C (registry-policy.yaml) 声明式事件策略匹配引擎，含告警限流、去重、HMAC 签名出向投递与双向异步回调。
 type Engine struct {
-	mu                sync.RWMutex
-	rules             []Rule
-	logs              []DispatchLog
-	seenEvents        map[string]time.Time
-	rateWindows       map[string][]time.Time
-	dedupeUntil       map[string]time.Time
-	dispatchedTotal   int64
-	throttledTotal    int64
-	deduplicatedTotal int64
-	now               func() time.Time
+	mu                     sync.RWMutex
+	rules                  []Rule
+	deliveryCfg            DeliveryConfig
+	onCallback             CallbackHandler
+	logs                   []DispatchLog
+	seenEvents             map[string]time.Time
+	rateWindows            map[string][]time.Time
+	dedupeUntil            map[string]time.Time
+	callbacks              map[string]CallbackRecord
+	dispatchedTotal        int64
+	deliveredTotal         int64
+	failedTotal            int64
+	throttledTotal         int64
+	deduplicatedTotal      int64
+	callbacksReceivedTotal int64
+	callbacksRejectedTotal int64
+	now                    func() time.Time
 }
 
 func NewEngine(rules []Rule) *Engine {
@@ -72,8 +111,16 @@ func NewEngineWithClock(rules []Rule, nowFn func() time.Time) *Engine {
 		seenEvents:  make(map[string]time.Time),
 		rateWindows: make(map[string][]time.Time),
 		dedupeUntil: make(map[string]time.Time),
+		callbacks:   make(map[string]CallbackRecord),
 		now:         nowFn,
 	}
+}
+
+// SetDeliveryConfig 更新引擎出向投递、HMAC 签名与回调参数。
+func (e *Engine) SetDeliveryConfig(cfg DeliveryConfig) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.deliveryCfg = cfg
 }
 
 func (e *Engine) nowUTC() time.Time {
@@ -87,14 +134,24 @@ func (e *Engine) RegisterSubscriptions(bus events.EventBus) {
 	bus.Subscribe("*", e.HandleEvent)
 }
 
+type pendingDispatch struct {
+	rule        Rule
+	deliveryID  string
+	callbackURL string
+	secret      string
+	dryRun      bool
+	now         time.Time
+}
+
 // HandleEvent 匹配命名空间与事件类型，执行幂等去重、告警静默窗口与每分钟滑动窗口限流。
-func (e *Engine) HandleEvent(_ context.Context, evt cloudevents.Event) error {
+// 绝不在持有 e.mu 锁期间发起外部网络 HTTP 请求。
+func (e *Engine) HandleEvent(ctx context.Context, evt cloudevents.Event) error {
 	now := e.nowUTC()
 	e.mu.Lock()
-	defer e.mu.Unlock()
 
 	if evt.ID != "" {
 		if _, exists := e.seenEvents[evt.ID]; exists {
+			e.mu.Unlock()
 			return nil
 		}
 		if len(e.seenEvents) >= maxSeenEventEntries {
@@ -116,7 +173,14 @@ func (e *Engine) HandleEvent(_ context.Context, evt cloudevents.Event) error {
 		e.seenEvents[evt.ID] = now
 	}
 
+	cfg := e.deliveryCfg
+	ttl := cfg.CallbackTTL
+	if ttl <= 0 {
+		ttl = defaultCallbackTTL
+	}
 	subject := evt.Subject
+	var work []pendingDispatch
+
 	for _, r := range e.rules {
 		if r.TriggerEvent != evt.Type {
 			continue
@@ -138,7 +202,7 @@ func (e *Engine) HandleEvent(_ context.Context, evt cloudevents.Event) error {
 					EventType:  evt.Type,
 					Plugin:     r.Plugin,
 					WebhookURL: r.WebhookURL,
-					DryRun:     true,
+					DryRun:     !cfg.LiveDelivery || r.DryRun,
 					Throttled:  true,
 					Reason:     "deduplicated",
 					Timestamp:  now,
@@ -166,7 +230,7 @@ func (e *Engine) HandleEvent(_ context.Context, evt cloudevents.Event) error {
 					EventType:  evt.Type,
 					Plugin:     r.Plugin,
 					WebhookURL: r.WebhookURL,
-					DryRun:     true,
+					DryRun:     !cfg.LiveDelivery || r.DryRun,
 					Throttled:  true,
 					Reason:     "rate_limited",
 					Timestamp:  now,
@@ -180,14 +244,83 @@ func (e *Engine) HandleEvent(_ context.Context, evt cloudevents.Event) error {
 			e.dedupeUntil[alertKey] = now.Add(time.Duration(r.DedupeWindowSec) * time.Second)
 		}
 		e.dispatchedTotal++
-		e.appendLogLocked(DispatchLog{
-			EventID:    evt.ID,
-			EventType:  evt.Type,
-			Plugin:     r.Plugin,
-			WebhookURL: r.WebhookURL,
-			DryRun:     true,
-			Timestamp:  now,
+
+		deliveryID := newDeliveryID()
+		callbackURL := strings.TrimSpace(r.CallbackURL)
+		if callbackURL == "" && r.Async {
+			callbackURL = strings.TrimSpace(cfg.CallbackBaseURL)
+		}
+		secret := strings.TrimSpace(r.Secret)
+		if secret == "" {
+			secret = strings.TrimSpace(cfg.SigningSecret)
+		}
+		isDryRun := !cfg.LiveDelivery || r.DryRun || strings.TrimSpace(r.WebhookURL) == ""
+
+		if r.Async {
+			e.registerCallbackLocked(CallbackRecord{
+				DeliveryID: deliveryID,
+				EventID:    evt.ID,
+				EventType:  evt.Type,
+				Subject:    subject,
+				Plugin:     r.Plugin,
+				Secret:     secret,
+				Status:     callbackStatusPending,
+				CreatedAt:  now,
+				ExpiresAt:  now.Add(ttl),
+			}, now)
+		}
+
+		if isDryRun {
+			e.appendLogLocked(DispatchLog{
+				EventID:      evt.ID,
+				EventType:    evt.Type,
+				DeliveryID:   deliveryID,
+				Plugin:       r.Plugin,
+				WebhookURL:   r.WebhookURL,
+				DryRun:       true,
+				AsyncPending: r.Async,
+				Timestamp:    now,
+			})
+			continue
+		}
+
+		work = append(work, pendingDispatch{
+			rule:        r,
+			deliveryID:  deliveryID,
+			callbackURL: callbackURL,
+			secret:      secret,
+			dryRun:      false,
+			now:         now,
 		})
+	}
+	e.mu.Unlock()
+
+	// 锁外执行实际 Webhook HTTP 出向投递，避免阻塞控制面事件总线
+	for _, item := range work {
+		statusCode, err := dispatchWebhook(ctx, cfg, item.rule, evt, item.deliveryID, item.callbackURL, item.secret)
+		logEntry := DispatchLog{
+			EventID:      evt.ID,
+			EventType:    evt.Type,
+			DeliveryID:   item.deliveryID,
+			Plugin:       item.rule.Plugin,
+			WebhookURL:   item.rule.WebhookURL,
+			DryRun:       false,
+			AsyncPending: item.rule.Async && err == nil,
+			StatusCode:   statusCode,
+			Timestamp:    item.now,
+		}
+		e.mu.Lock()
+		if err != nil {
+			logEntry.Error = err.Error()
+			e.failedTotal++
+			if item.rule.Async {
+				delete(e.callbacks, item.deliveryID)
+			}
+		} else {
+			e.deliveredTotal++
+		}
+		e.appendLogLocked(logEntry)
+		e.mu.Unlock()
 	}
 	return nil
 }
@@ -249,13 +382,17 @@ func (e *Engine) Logs() []DispatchLog {
 	return cp
 }
 
-// Stats 返回策略引擎调度与限流统计快照。
+// Stats 返回策略引擎调度、限流与双向回调统计快照。
 func (e *Engine) Stats() EngineStats {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 	return EngineStats{
-		DispatchedTotal:   e.dispatchedTotal,
-		ThrottledTotal:    e.throttledTotal,
-		DeduplicatedTotal: e.deduplicatedTotal,
+		DispatchedTotal:        e.dispatchedTotal,
+		DeliveredTotal:         e.deliveredTotal,
+		FailedTotal:            e.failedTotal,
+		ThrottledTotal:         e.throttledTotal,
+		DeduplicatedTotal:      e.deduplicatedTotal,
+		CallbacksReceivedTotal: e.callbacksReceivedTotal,
+		CallbacksRejectedTotal: e.callbacksRejectedTotal,
 	}
 }

@@ -7,16 +7,25 @@ pipelines:
       plugin: internal_sec_scanner
       url: https://secops.internal.company.com/api/v2/ast-scan
       timeout_ms: 3000
+      async: true
+      secret: "${EVOREGISTRY_POLICY_SECRET:-}"
+      max_retries: 2
 
     - trigger: io.evoregistry.artifact.audit_passed.v1
       plugin: custom_webhook
       url: https://internal.ci.company.com/k8s_replay_test
+      async: true
+      secret: "${EVOREGISTRY_POLICY_SECRET:-}"
       headers:
         X-Cluster-Env: "staging-replay-pool"
 
     - trigger: io.evoregistry.evolution.quarantined.v1
       plugin: pagerduty_alert
+      routing_key: "${PAGERDUTY_ROUTING_KEY:-}"
+      severity: critical
       escalation_policy: "agent-platform-team"
+      rate_limit_per_minute: 10
+      dedupe_window_sec: 120
       notify_channels:
         - "wecom://agent-oncall-group"
         - "slack://#ai-ops-alerts"

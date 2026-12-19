@@ -115,7 +115,7 @@ flowchart LR
 ### Phase 4：企业级零信任生态与 GA 正式版 (`v1.0.0`) — `🚧 进行中 (1/5)`
 
 - [x] **P4-01** `✅ 已完成 (2026-12-19)`：实现 Linux 生产级 Tier 2 `MicroVMDriver`（Firecracker MicroVM 冷启动/温快照恢复 + vsock RPC + Wasmtime WASI 双后端，控制面温快照恢复 `0.64 ms/op < 500ms`，含全量配置/CLI/微服务接线与 Egress Fail-Closed） → [microvm_runner.go](file:///D:/vscode/AI/Evoregistry/internal/runtime/microvm_runner.go)、[microvm_driver.go](file:///D:/vscode/AI/Evoregistry/internal/sandbox/microvm_driver.go)、[microvm_runner_test.go](file:///D:/vscode/AI/Evoregistry/internal/runtime/microvm_runner_test.go)
-- [ ] **P4-02** `⏳ 待启动`：完善模式 C `registry-policy.yaml` 企业 BYO Webhook 双向异步回调、HMAC 签名验签与企微/Slack/PagerDuty 官方插件
+- [-] **P4-02** `🚧 进行中`：完善模式 C `registry-policy.yaml` 企业 BYO Webhook 双向异步回调、HMAC 签名验签与企微/Slack/PagerDuty 官方插件
 - [ ] **P4-03** `⏳ 待启动`：构建多租户 Namespace 隔离、基于 RBAC 的人工发布/安全清单变更审批流与不可篡改审计日志导出
 - [ ] **P4-04** `⏳ 待启动`：原生接入 OpenTelemetry Metrics / Traces 导出，提供 Grafana 看板与 Prometheus 告警规则模板
 - [ ] **P4-05** `⏳ 待启动`：交付生产级 Kubernetes Helm Chart、跨平台 Release 构建流水线与全链路混沌工程压测报告（达标 `99.99%` 路由 SLA）

@@ -260,6 +260,17 @@ func LoadConfigFile(path string) (Config, error) {
 			}
 		}
 	}
+	if polCfg, ok := asMap(root["policy"]); ok {
+		if b, ok := asBool(polCfg["live_delivery"]); ok {
+			cfg.PolicyLiveDelivery = b
+		}
+		if sec, ok := asString(polCfg["webhook_secret"]); ok {
+			cfg.PolicyWebhookSecret = sec
+		}
+		if cbURL, ok := asString(polCfg["callback_base_url"]); ok {
+			cfg.PolicyCallbackBaseURL = cbURL
+		}
+	}
 	return cfg, nil
 }
 
@@ -306,6 +317,17 @@ func LoadPolicyFile(path string) ([]policy.Rule, error) {
 			tms, _ := asInt(m["timeout_ms"])
 			rlm, _ := asInt(m["rate_limit_per_minute"])
 			dws, _ := asInt(m["dedupe_window_sec"])
+			sec, _ := asString(m["secret"])
+			cbURL, _ := asString(m["callback_url"])
+			asyncFlag, _ := asBool(m["async"])
+			dryRunFlag, _ := asBool(m["dry_run"])
+			maxRetries, _ := asInt(m["max_retries"])
+			routingKey, _ := asString(m["routing_key"])
+			severity, _ := asString(m["severity"])
+			escPolicy, _ := asString(m["escalation_policy"])
+			channel, _ := asString(m["channel"])
+			notifyChannels := asStringSlice(m["notify_channels"])
+			mentionedList := asStringSlice(m["mentioned_list"])
 			var hdrs map[string]string
 			if hm, ok := asMap(m["headers"]); ok {
 				hdrs = make(map[string]string, len(hm))
@@ -324,6 +346,17 @@ func LoadPolicyFile(path string) ([]policy.Rule, error) {
 				RateLimitPerMinute: rlm,
 				DedupeWindowSec:    dws,
 				Headers:            hdrs,
+				Secret:             sec,
+				CallbackURL:        cbURL,
+				Async:              asyncFlag,
+				DryRun:             dryRunFlag,
+				MaxRetries:         maxRetries,
+				RoutingKey:         routingKey,
+				Severity:           severity,
+				EscalationPolicy:   escPolicy,
+				NotifyChannels:     notifyChannels,
+				Channel:            channel,
+				MentionedList:      mentionedList,
 			})
 		}
 	}
@@ -378,6 +411,28 @@ func ParseSkillYAML(data []byte) (v1.SkillSpec, error) {
 func asMap(v any) (map[string]any, bool) {
 	m, ok := v.(map[string]any)
 	return m, ok
+}
+
+func asStringSlice(raw any) []string {
+	switch tv := raw.(type) {
+	case []any:
+		out := make([]string, 0, len(tv))
+		for _, item := range tv {
+			if s, ok := asString(item); ok && strings.TrimSpace(s) != "" {
+				out = append(out, strings.TrimSpace(s))
+			}
+		}
+		return out
+	case []string:
+		return tv
+	case string:
+		if strings.TrimSpace(tv) == "" {
+			return nil
+		}
+		return []string{strings.TrimSpace(tv)}
+	default:
+		return nil
+	}
 }
 
 func asString(v any) (string, bool) {

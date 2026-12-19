@@ -117,6 +117,33 @@ func NewCoreService(cfg CoreServiceConfig) (*CoreService, error) {
 	}
 
 	pol := policy.NewEngine(cfg.Config.PolicyRules)
+	policySecret := strings.TrimSpace(cfg.Config.PolicyWebhookSecret)
+	if policySecret == "" {
+		policySecret = secret
+	}
+	pol.SetDeliveryConfig(policy.DeliveryConfig{
+		LiveDelivery:    cfg.Config.PolicyLiveDelivery,
+		SigningSecret:   policySecret,
+		CallbackBaseURL: cfg.Config.PolicyCallbackBaseURL,
+	})
+	pol.SetCallbackHandler(func(ctx context.Context, cb policy.CallbackRequest, rec policy.CallbackRecord) error {
+		evt := cloudevents.NewEvent(
+			"io.evoregistry.policy.callback.v1",
+			"evoregistry://policy/callback",
+			rec.Subject,
+			map[string]any{
+				"delivery_id":  cb.DeliveryID,
+				"event_id":     rec.EventID,
+				"content_hash": cb.ContentHash,
+				"plugin":       rec.Plugin,
+				"action":       cb.Action,
+				"verdict":      cb.Verdict,
+				"summary":      cb.Summary,
+				"details":      cb.Details,
+			},
+		)
+		return bus.Publish(ctx, evt)
+	})
 	pol.RegisterSubscriptions(bus)
 	mcpSrv := mcp.NewServer(st, rt, exec, tel)
 	mcpSrv.RegisterSubscriptions(bus)
@@ -247,6 +274,15 @@ func (s *CoreService) Handler() http.Handler {
 			"snapshots":      s.Store.ListSnapshots(),
 			"evolution_runs": s.Store.ListEvolutionRuns(),
 			"policy_logs":    s.Policy.Logs(),
+			"policy_stats":   s.Policy.Stats(),
+		})
+	})
+	mux.HandleFunc("POST /v1/policy/callback", s.Policy.ServeCallbackHTTP)
+	mux.HandleFunc("GET /v1/policy/callbacks", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"callbacks": s.Policy.PendingCallbacks(),
+			"logs":      s.Policy.Logs(),
+			"stats":     s.Policy.Stats(),
 		})
 	})
 	mux.HandleFunc("GET /v1/events", func(w http.ResponseWriter, _ *http.Request) {

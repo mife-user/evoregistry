@@ -357,6 +357,33 @@ func NewAllInOneWithDeps(cfg config.Config, customStore store.Store, customBus e
 		}
 	}
 	pol := policy.NewEngine(policyRules)
+	policySecret := strings.TrimSpace(cfg.PolicyWebhookSecret)
+	if policySecret == "" {
+		policySecret = strings.TrimSpace(cfg.EventBusWebhookSecret)
+	}
+	pol.SetDeliveryConfig(policy.DeliveryConfig{
+		LiveDelivery:    cfg.PolicyLiveDelivery,
+		SigningSecret:   policySecret,
+		CallbackBaseURL: cfg.PolicyCallbackBaseURL,
+	})
+	pol.SetCallbackHandler(func(ctx context.Context, cb policy.CallbackRequest, rec policy.CallbackRecord) error {
+		evt := cloudevents.NewEvent(
+			"io.evoregistry.policy.callback.v1",
+			"evoregistry://policy/callback",
+			rec.Subject,
+			map[string]any{
+				"delivery_id":  cb.DeliveryID,
+				"event_id":     rec.EventID,
+				"content_hash": cb.ContentHash,
+				"plugin":       rec.Plugin,
+				"action":       cb.Action,
+				"verdict":      cb.Verdict,
+				"summary":      cb.Summary,
+				"details":      cb.Details,
+			},
+		)
+		return bus.Publish(ctx, evt)
+	})
 	mcpSrv := mcp.NewServer(st, rt, prodExec, tel)
 	appCtx, appCancel := context.WithCancel(context.Background())
 	mirrorMu := &sync.RWMutex{}
@@ -814,6 +841,15 @@ func (a *Application) Handler() http.Handler {
 			"evolution_runs": a.Store.ListEvolutionRuns(),
 			"policy_logs":    a.Policy.Logs(),
 			"policy_stats":   a.Policy.Stats(),
+		})
+	})
+
+	mux.HandleFunc("POST /v1/policy/callback", a.Policy.ServeCallbackHTTP)
+	mux.HandleFunc("GET /v1/policy/callbacks", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"callbacks": a.Policy.PendingCallbacks(),
+			"logs":      a.Policy.Logs(),
+			"stats":     a.Policy.Stats(),
 		})
 	})
 

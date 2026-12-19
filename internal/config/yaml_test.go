@@ -318,3 +318,55 @@ sandbox:
 		t.Fatal("expected LoadConfigFile to reject invalid sandbox.microvm_backend")
 	}
 }
+
+func TestLoadPolicyAndConfigWebhookSettings(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "cfg-pol.yaml")
+	cfgYAML := `
+policy:
+  live_delivery: true
+  webhook_secret: pol-secret-1
+  callback_base_url: https://registry.example.com/v1/policy/callback
+`
+	if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadConfigFile(cfgPath)
+	if err != nil {
+		t.Fatalf("LoadConfigFile policy section failed: %v", err)
+	}
+	if !cfg.PolicyLiveDelivery || cfg.PolicyWebhookSecret != "pol-secret-1" || cfg.PolicyCallbackBaseURL != "https://registry.example.com/v1/policy/callback" {
+		t.Fatalf("unexpected policy config fields: %+v", cfg)
+	}
+
+	polPath := filepath.Join(dir, "pol-ext.yaml")
+	polYAML := `
+pipelines:
+  "production/*":
+    - trigger: io.evoregistry.evolution.quarantined.v1
+      plugin: pagerduty_alert
+      url: https://events.pagerduty.com/v2/enqueue
+      async: true
+      secret: rule-secret
+      max_retries: 2
+      routing_key: rk-abc
+      severity: critical
+      escalation_policy: agent-oncall
+      channel: "#ai-ops"
+      mentioned_list: ["alice", "bob"]
+      notify_channels: ["wecom://group1", "slack://#ai-ops"]
+`
+	if err := os.WriteFile(polPath, []byte(polYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rules, err := LoadPolicyFile(polPath)
+	if err != nil || len(rules) != 1 {
+		t.Fatalf("LoadPolicyFile extended failed: err=%v rules=%+v", err, rules)
+	}
+	r := rules[0]
+	if !r.Async || r.Secret != "rule-secret" || r.MaxRetries != 2 || r.RoutingKey != "rk-abc" ||
+		r.Severity != "critical" || r.EscalationPolicy != "agent-oncall" || r.Channel != "#ai-ops" ||
+		len(r.MentionedList) != 2 || len(r.NotifyChannels) != 2 {
+		t.Fatalf("unexpected parsed extended policy rule: %+v", r)
+	}
+}

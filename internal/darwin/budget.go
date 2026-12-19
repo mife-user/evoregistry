@@ -3,9 +3,48 @@ package darwin
 import (
 	"errors"
 	"fmt"
+	"math"
 	"sync"
 	"time"
 )
+
+func sanitizeNonNegFloat(v float64) (float64, bool) {
+	if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
+		return 0, false
+	}
+	return v, true
+}
+
+func satAddInt64(a, b int64) int64 {
+	if b > 0 && a > math.MaxInt64-b {
+		return math.MaxInt64
+	}
+	if b < 0 && a < -b {
+		return 0
+	}
+	sum := a + b
+	if sum < 0 {
+		return 0
+	}
+	return sum
+}
+
+func safeAddFloat64(a, b float64) float64 {
+	if math.IsNaN(a) || math.IsInf(a, 0) || a < 0 {
+		a = 0
+	}
+	if math.IsNaN(b) || math.IsInf(b, 0) {
+		return a
+	}
+	sum := a + b
+	if math.IsNaN(sum) || sum < 0 {
+		return 0
+	}
+	if math.IsInf(sum, 1) {
+		return math.MaxFloat64
+	}
+	return sum
+}
 
 // ErrBudgetExceeded 表示 Darwin 自愈调用触发全局或单工具 Token / 成本配额上限。
 var ErrBudgetExceeded = errors.New("darwin token budget exceeded")
@@ -66,6 +105,30 @@ type BudgetGuard struct {
 }
 
 func NewBudgetGuard(cfg BudgetConfig) *BudgetGuard {
+	if cfg.MaxTokensPerHour < 0 {
+		cfg.MaxTokensPerHour = 0
+	}
+	if cfg.MaxTokensPerDay < 0 {
+		cfg.MaxTokensPerDay = 0
+	}
+	if cfg.MaxTokensPerToolPerHour < 0 {
+		cfg.MaxTokensPerToolPerHour = 0
+	}
+	if v, ok := sanitizeNonNegFloat(cfg.MaxCostUSDPerDay); ok {
+		cfg.MaxCostUSDPerDay = v
+	} else {
+		cfg.MaxCostUSDPerDay = 0
+	}
+	if v, ok := sanitizeNonNegFloat(cfg.CostPer1KPromptUSD); ok {
+		cfg.CostPer1KPromptUSD = v
+	} else {
+		cfg.CostPer1KPromptUSD = 0
+	}
+	if v, ok := sanitizeNonNegFloat(cfg.CostPer1KCompletionUSD); ok {
+		cfg.CostPer1KCompletionUSD = v
+	} else {
+		cfg.CostPer1KCompletionUSD = 0
+	}
 	return &BudgetGuard{cfg: cfg}
 }
 
@@ -87,12 +150,12 @@ func (b *BudgetGuard) summarizeLocked(now time.Time) (hourTokens, dayTokens int6
 		if bk.minuteEpoch <= dayCutoff {
 			continue
 		}
-		dayTokens += bk.tokens
-		dayCost += bk.costUSD
+		dayTokens = satAddInt64(dayTokens, bk.tokens)
+		dayCost = safeAddFloat64(dayCost, bk.costUSD)
 		if bk.minuteEpoch > hourCutoff {
-			hourTokens += bk.tokens
+			hourTokens = satAddInt64(hourTokens, bk.tokens)
 			for t, cnt := range bk.toolTokens {
-				toolHourly[t] += cnt
+				toolHourly[t] = satAddInt64(toolHourly[t], cnt)
 			}
 		}
 	}
@@ -111,40 +174,49 @@ func (b *BudgetGuard) addBucketLocked(minEpoch int64, toolName string, deltaToke
 		bk.costUSD = 0
 		bk.toolTokens = make(map[string]int64)
 	}
-	bk.tokens += deltaTokens
-	if bk.tokens < 0 {
-		bk.tokens = 0
-	}
-	bk.costUSD += deltaCost
-	if bk.costUSD < 0 {
-		bk.costUSD = 0
+	bk.tokens = satAddInt64(bk.tokens, deltaTokens)
+	if !math.IsNaN(deltaCost) && !math.IsInf(deltaCost, 0) {
+		bk.costUSD = safeAddFloat64(bk.costUSD, deltaCost)
 	}
 	if toolName != "" && deltaTokens != 0 {
 		if bk.toolTokens == nil {
 			bk.toolTokens = make(map[string]int64)
 		}
-		bk.toolTokens[toolName] += deltaTokens
-		if bk.toolTokens[toolName] <= 0 {
+		next := satAddInt64(bk.toolTokens[toolName], deltaTokens)
+		if next <= 0 {
 			delete(bk.toolTokens, toolName)
+		} else {
+			bk.toolTokens[toolName] = next
 		}
 	}
 }
 
 func (b *BudgetGuard) checkLimitsLocked(now time.Time, toolName string, pendingTokens int64, pendingCost float64) error {
+	if pendingTokens < 0 {
+		b.blockedTotal++
+		return fmt.Errorf("%w: negative token request %d rejected", ErrBudgetExceeded, pendingTokens)
+	}
+	if math.IsNaN(pendingCost) || math.IsInf(pendingCost, 0) || pendingCost < 0 {
+		b.blockedTotal++
+		return fmt.Errorf("%w: invalid cost %v rejected", ErrBudgetExceeded, pendingCost)
+	}
 	hourTokens, dayTokens, dayCost, toolHourly := b.summarizeLocked(now)
-	if b.cfg.MaxTokensPerHour > 0 && (hourTokens >= b.cfg.MaxTokensPerHour || (pendingTokens > 0 && hourTokens+pendingTokens > b.cfg.MaxTokensPerHour)) {
+	if b.cfg.MaxTokensPerHour > 0 && (hourTokens >= b.cfg.MaxTokensPerHour || pendingTokens > b.cfg.MaxTokensPerHour-hourTokens) {
 		b.blockedTotal++
 		return fmt.Errorf("%w: hourly tokens %d+%d > %d", ErrBudgetExceeded, hourTokens, pendingTokens, b.cfg.MaxTokensPerHour)
 	}
-	if b.cfg.MaxTokensPerDay > 0 && (dayTokens >= b.cfg.MaxTokensPerDay || (pendingTokens > 0 && dayTokens+pendingTokens > b.cfg.MaxTokensPerDay)) {
+	if b.cfg.MaxTokensPerDay > 0 && (dayTokens >= b.cfg.MaxTokensPerDay || pendingTokens > b.cfg.MaxTokensPerDay-dayTokens) {
 		b.blockedTotal++
 		return fmt.Errorf("%w: daily tokens %d+%d > %d", ErrBudgetExceeded, dayTokens, pendingTokens, b.cfg.MaxTokensPerDay)
 	}
-	if b.cfg.MaxTokensPerToolPerHour > 0 && (toolHourly[toolName] >= b.cfg.MaxTokensPerToolPerHour || (pendingTokens > 0 && toolHourly[toolName]+pendingTokens > b.cfg.MaxTokensPerToolPerHour)) {
-		b.blockedTotal++
-		return fmt.Errorf("%w: tool %s hourly tokens %d+%d > %d", ErrBudgetExceeded, toolName, toolHourly[toolName], pendingTokens, b.cfg.MaxTokensPerToolPerHour)
+	if b.cfg.MaxTokensPerToolPerHour > 0 {
+		curTool := toolHourly[toolName]
+		if curTool >= b.cfg.MaxTokensPerToolPerHour || pendingTokens > b.cfg.MaxTokensPerToolPerHour-curTool {
+			b.blockedTotal++
+			return fmt.Errorf("%w: tool %s hourly tokens %d+%d > %d", ErrBudgetExceeded, toolName, curTool, pendingTokens, b.cfg.MaxTokensPerToolPerHour)
+		}
 	}
-	if b.cfg.MaxCostUSDPerDay > 0 && (dayCost >= b.cfg.MaxCostUSDPerDay || (pendingCost > 0 && dayCost+pendingCost > b.cfg.MaxCostUSDPerDay)) {
+	if b.cfg.MaxCostUSDPerDay > 0 && (dayCost >= b.cfg.MaxCostUSDPerDay || (pendingCost > 0 && pendingCost > b.cfg.MaxCostUSDPerDay-dayCost)) {
 		b.blockedTotal++
 		return fmt.Errorf("%w: daily cost $%.4f+$%.4f > $%.4f", ErrBudgetExceeded, dayCost, pendingCost, b.cfg.MaxCostUSDPerDay)
 	}
@@ -167,15 +239,19 @@ func (b *BudgetGuard) Reserve(toolName string, estimatedTokens int64) (BudgetRes
 	if b == nil {
 		return BudgetReservation{}, nil
 	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	if estimatedTokens < 0 {
-		estimatedTokens = 0
+		b.blockedTotal++
+		return BudgetReservation{}, fmt.Errorf("%w: negative estimated tokens %d rejected", ErrBudgetExceeded, estimatedTokens)
 	}
 	now := b.nowUTC()
 	minEpoch := now.Unix() / 60
 	estCost := (float64(estimatedTokens) / 1000.0) * b.cfg.CostPer1KPromptUSD
-
-	b.mu.Lock()
-	defer b.mu.Unlock()
+	if _, ok := sanitizeNonNegFloat(estCost); !ok {
+		b.blockedTotal++
+		return BudgetReservation{}, fmt.Errorf("%w: invalid estimated cost %v rejected", ErrBudgetExceeded, estCost)
+	}
 	if err := b.checkLimitsLocked(now, toolName, estimatedTokens, estCost); err != nil {
 		return BudgetReservation{}, err
 	}
@@ -189,42 +265,73 @@ func (b *BudgetGuard) Reserve(toolName string, estimatedTokens int64) (BudgetRes
 }
 
 // Settle 用真实消耗结算并替换预占配额（若调用失败未产生消耗，传入零值即回滚预占）。
+// 在 b.mu 内保护 res.settled，消除并发调用 Settle 的数据竞态并保持 BudgetReservation 值可复制。
 func (b *BudgetGuard) Settle(res *BudgetReservation, actual TokenUsage) {
-	if b == nil || res == nil || res.settled {
+	if b == nil || res == nil {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if res.settled {
 		return
 	}
 	res.settled = true
-	actualTokens := actual.TotalTokens
-	if actualTokens <= 0 {
-		actualTokens = actual.PromptTokens + actual.CompletionTokens
-	}
-	actualCost := actual.EstimatedCostUSD
-	if actualCost <= 0 && (b.cfg.CostPer1KPromptUSD > 0 || b.cfg.CostPer1KCompletionUSD > 0) {
-		actualCost = (float64(actual.PromptTokens)/1000.0)*b.cfg.CostPer1KPromptUSD +
-			(float64(actual.CompletionTokens)/1000.0)*b.cfg.CostPer1KCompletionUSD
-	}
 
-	b.mu.Lock()
+	prompt := actual.PromptTokens
+	if prompt < 0 {
+		prompt = 0
+	}
+	completion := actual.CompletionTokens
+	if completion < 0 {
+		completion = 0
+	}
+	actualTokens := actual.TotalTokens
+	if actualTokens < 0 {
+		actualTokens = 0
+	}
+	if actualTokens == 0 {
+		actualTokens = satAddInt64(prompt, completion)
+	}
+	actualCost, okCost := sanitizeNonNegFloat(actual.EstimatedCostUSD)
+	if !okCost || (actualCost == 0 && (b.cfg.CostPer1KPromptUSD > 0 || b.cfg.CostPer1KCompletionUSD > 0)) {
+		calc := (float64(prompt)/1000.0)*b.cfg.CostPer1KPromptUSD +
+			(float64(completion)/1000.0)*b.cfg.CostPer1KCompletionUSD
+		if v, ok := sanitizeNonNegFloat(calc); ok {
+			actualCost = v
+		} else {
+			actualCost = 0
+		}
+	}
 	b.addBucketLocked(res.minuteEpoch, res.toolName, actualTokens-res.tokens, actualCost-res.costUSD)
-	b.mu.Unlock()
 }
 
-// RecordUsage 直接记账单次 LLM 调用消耗（兼容无预占场景）。
+// RecordUsage 直接记账单次 LLM 调用消耗（兼容无预占场景；严格拒绝负数与 NaN/Inf）。
 func (b *BudgetGuard) RecordUsage(toolName string, usage TokenUsage) {
 	if b == nil {
 		return
 	}
-	total := usage.TotalTokens
-	if total <= 0 {
-		total = usage.PromptTokens + usage.CompletionTokens
+	if usage.PromptTokens < 0 || usage.CompletionTokens < 0 || usage.TotalTokens < 0 {
+		return
 	}
-	if total <= 0 {
+	if math.IsNaN(usage.EstimatedCostUSD) || math.IsInf(usage.EstimatedCostUSD, 0) || usage.EstimatedCostUSD < 0 {
+		return
+	}
+	total := usage.TotalTokens
+	if total == 0 {
+		total = satAddInt64(usage.PromptTokens, usage.CompletionTokens)
+	}
+	if total <= 0 && usage.EstimatedCostUSD <= 0 {
 		return
 	}
 	cost := usage.EstimatedCostUSD
-	if cost <= 0 && (b.cfg.CostPer1KPromptUSD > 0 || b.cfg.CostPer1KCompletionUSD > 0) {
-		cost = (float64(usage.PromptTokens)/1000.0)*b.cfg.CostPer1KPromptUSD +
+	if cost == 0 && (b.cfg.CostPer1KPromptUSD > 0 || b.cfg.CostPer1KCompletionUSD > 0) {
+		calc := (float64(usage.PromptTokens)/1000.0)*b.cfg.CostPer1KPromptUSD +
 			(float64(usage.CompletionTokens)/1000.0)*b.cfg.CostPer1KCompletionUSD
+		if v, ok := sanitizeNonNegFloat(calc); ok {
+			cost = v
+		} else {
+			return
+		}
 	}
 	minEpoch := b.nowUTC().Unix() / 60
 	b.mu.Lock()

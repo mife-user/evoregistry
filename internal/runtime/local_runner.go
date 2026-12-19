@@ -109,9 +109,16 @@ func (r *LocalRunner) Execute(ctx context.Context, artifact v1.ToolArtifact, inp
 			"ticker":      ticker,
 			"revenue_usd": 120500000000.0,
 			"source_url":  exchange.RequestURL,
-			"version":     artifact.ContentHash[:15],
+			"version":     truncateHashPrefix(artifact.ContentHash, 15),
 		},
 		DurationMS:   MeasureExecution(start),
 		HTTPExchange: exchange,
 	}
+}
+
+func truncateHashPrefix(s string, maxLen int) string {
+	if len(s) <= maxLen {
+		return s
+	}
+	return s[:maxLen]
 }

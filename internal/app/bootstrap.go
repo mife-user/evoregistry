@@ -2820,9 +2820,9 @@ func (a *Application) refreshRuntimeGauges() {
 
 	runCounts := map[string]float64{
 		"open":        0,
-		"fixing":      0,
+		"mutating":    0,
 		"verifying":   0,
-		"resolved":    0,
+		"promoted":    0,
 		"quarantined": 0,
 	}
 	for _, run := range a.Store.ListEvolutionRuns() {

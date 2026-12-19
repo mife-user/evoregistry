@@ -457,7 +457,7 @@ func (e *ContainerExecutor) Execute(ctx context.Context, artifact v1.ToolArtifac
 
 	timeout := cfg.DefaultTimeout
 	if artifact.RuntimeFingerprint.TimeoutMS > 0 {
-		timeout = time.Duration(artifact.RuntimeFingerprint.TimeoutMS) * time.Millisecond
+		timeout = ClampTimeoutMS(artifact.RuntimeFingerprint.TimeoutMS, int(cfg.DefaultTimeout/time.Millisecond))
 	}
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -829,7 +829,7 @@ func removeTempDirBestEffort(tmpDir string) {
 }
 
 func newContainerName() string {
-	var b [6]byte
+	var b [16]byte
 	if _, err := rand.Read(b[:]); err != nil {
 		return fmt.Sprintf("evoreg-%d", time.Now().UnixNano())
 	}

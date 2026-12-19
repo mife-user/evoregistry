@@ -298,7 +298,7 @@ func validateContractSchemas(contract v1.ContractSpec) error {
 }
 
 func newAttestationID() string {
-	var b [6]byte
+	var b [16]byte
 	if _, err := rand.Read(b[:]); err != nil {
 		return fmt.Sprintf("att-%d", time.Now().UnixNano())
 	}

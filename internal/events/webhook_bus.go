@@ -664,7 +664,7 @@ func computeHMACSHA256Hex(secret string, data []byte) string {
 }
 
 func newNodeID() string {
-	var raw [6]byte
+	var raw [16]byte
 	if _, err := rand.Read(raw[:]); err != nil {
 		return fmt.Sprintf("node-%d", time.Now().UnixNano())
 	}

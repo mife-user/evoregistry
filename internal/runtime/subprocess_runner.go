@@ -319,7 +319,7 @@ func (e *SubprocessExecutor) Execute(ctx context.Context, artifact v1.ToolArtifa
 
 	timeout := defaultTimeout
 	if artifact.RuntimeFingerprint.TimeoutMS > 0 {
-		timeout = time.Duration(artifact.RuntimeFingerprint.TimeoutMS) * time.Millisecond
+		timeout = ClampTimeoutMS(artifact.RuntimeFingerprint.TimeoutMS, int(defaultTimeout/time.Millisecond))
 	}
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()

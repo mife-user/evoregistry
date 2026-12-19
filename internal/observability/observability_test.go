@@ -7,11 +7,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 type roundTripFunc func(*http.Request) (*http.Response, error)
@@ -228,5 +230,69 @@ func TestHTTPMiddlewareFlusherAndConcurrency(t *testing.T) {
 	}
 	if err := failExp.Stop(nil); err != nil {
 		t.Fatalf("expected Stop(nil) safe, got %v", err)
+	}
+}
+
+func TestH308MetricsSanitizationNonBlockingWriteAndOTLPStopLifecycle(t *testing.T) {
+	reg := NewMetricsRegistry()
+	reg.IncCounter("bad-name!", "bad", nil, 1)
+	reg.SetGauge("evoregistry_good_gauge", "line1\r\nline2", map[string]string{"bad-label": "x"}, 1)
+	reg.SetGauge("evoregistry_good_gauge", "line1\r\nline2", map[string]string{"env": "prod\r\ntest"}, math.NaN())
+	reg.SetGauge("evoregistry_good_gauge", "line1\r\nline2", map[string]string{"env": "prod\r\ntest"}, math.Inf(1))
+	reg.SetGauge("evoregistry_good_gauge", "line1\r\nline2", map[string]string{"env": "prod\r\ntest"}, 42)
+	reg.IncCounter("evoregistry_good_counter", "ok", nil, math.NaN())
+	reg.IncCounter("evoregistry_good_counter", "ok", nil, math.Inf(1))
+	reg.IncCounter("evoregistry_good_counter", "ok", nil, 5)
+
+	var buf bytes.Buffer
+	if err := reg.WritePrometheus(&buf); err != nil {
+		t.Fatal(err)
+	}
+	out := buf.String()
+	if strings.Contains(out, "bad-name") || strings.Contains(out, "bad-label") || strings.Contains(out, "NaN") || strings.Contains(out, "+Inf\n") {
+		t.Fatalf("unexpected invalid metric or NaN/Inf in output:\n%s", out)
+	}
+	if !strings.Contains(out, `line1\r\nline2`) || !strings.Contains(out, `env="prod\r\ntest"`) {
+		t.Fatalf("expected CR/LF escaped in Prometheus output:\n%s", out)
+	}
+	if _, err := reg.BuildOTLPMetricsPayload("svc", "1.0"); err != nil {
+		t.Fatalf("expected OTLP JSON marshal clean without NaN/Inf: %v", err)
+	}
+
+	// HTTPMiddleware 将非法 HTTP Method 归并为 "OTHER" 防高基数 DoS
+	mw := HTTPMiddleware(reg, nil, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	badMethodReq := httptest.NewRequest("FOOBAR_CUSTOM", "/v1/tools", nil)
+	mw.ServeHTTP(httptest.NewRecorder(), badMethodReq)
+	var mwBuf bytes.Buffer
+	_ = reg.WritePrometheus(&mwBuf)
+	if strings.Contains(mwBuf.String(), "FOOBAR_CUSTOM") || !strings.Contains(mwBuf.String(), `method="OTHER"`) {
+		t.Fatalf("expected non-standard HTTP method normalized to OTHER, got:\n%s", mwBuf.String())
+	}
+
+	// OTLPExporter.Stop 短超时返回后再次 Start 不得创建双后台循环
+	blockCh := make(chan struct{})
+	exp := NewOTLPExporter(OTLPExporterConfig{
+		TracesEndpoint: "http://otel.example/v1/traces",
+		FlushInterval:  10 * time.Millisecond,
+		Timeout:        5 * time.Second,
+		HTTPClient: &http.Client{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				<-blockCh
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("{}"))}, nil
+			}),
+		},
+	}, reg, NewTracer())
+	exp.Start(context.Background())
+	// 放一条 span 并触发短超时 Stop
+	shortCtx, cancel := context.WithTimeout(context.Background(), 5*time.Millisecond)
+	defer cancel()
+	if err := exp.Stop(shortCtx); err != nil && !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("unexpected Stop error: %v", err)
+	}
+	close(blockCh)
+	if err := exp.Stop(context.Background()); err != nil {
+		t.Fatalf("final Stop failed: %v", err)
 	}
 }

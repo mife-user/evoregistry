@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"sync"
 	"time"
 
 	v1 "github.com/evoregistry/evoregistry/pkg/api/v1"
@@ -99,7 +100,7 @@ func (o *SkillOrchestrator) Execute(ctx context.Context, skill v1.SkillSpec, inp
 	skillCtx := ctx
 	var cancelSkill context.CancelFunc
 	if skill.TimeoutMS > 0 {
-		skillCtx, cancelSkill = context.WithTimeout(ctx, time.Duration(skill.TimeoutMS)*time.Millisecond)
+		skillCtx, cancelSkill = context.WithTimeout(ctx, ClampTimeoutMS(skill.TimeoutMS, MaxExecutionTimeoutMS))
 		defer cancelSkill()
 	}
 	dagCtx, cancelDAG := context.WithCancel(skillCtx)
@@ -117,6 +118,29 @@ func (o *SkillOrchestrator) Execute(ctx context.Context, skill v1.SkillSpec, inp
 			children[dep] = append(children[dep], n.ID)
 		}
 	}
+	// 按拓扑序预计算每个节点的传递祖先集合，确保仅按需拷贝依赖作用域（避免宽扇出 O(N^2 * Scope) 拷贝）
+	ancestors := make(map[string][]string, len(skill.Nodes))
+	for _, id := range order {
+		n := nodesByID[id]
+		if len(n.DependsOn) == 0 {
+			continue
+		}
+		seen := make(map[string]struct{}, len(n.DependsOn))
+		var list []string
+		for _, dep := range n.DependsOn {
+			if _, ok := seen[dep]; !ok {
+				seen[dep] = struct{}{}
+				list = append(list, dep)
+			}
+			for _, anc := range ancestors[dep] {
+				if _, ok := seen[anc]; !ok {
+					seen[anc] = struct{}{}
+					list = append(list, anc)
+				}
+			}
+		}
+		ancestors[id] = list
+	}
 
 	var sem chan struct{}
 	if o.maxConcurrency > 0 {
@@ -124,6 +148,7 @@ func (o *SkillOrchestrator) Execute(ctx context.Context, skill v1.SkillSpec, inp
 	}
 
 	doneCh := make(chan nodeOutcome, len(skill.Nodes))
+	var scopeMu sync.RWMutex
 	completedScope := make(map[string]any, len(skill.Nodes))
 	started := make(map[string]bool, len(skill.Nodes))
 	finished := make(map[string]bool, len(skill.Nodes))
@@ -131,11 +156,16 @@ func (o *SkillOrchestrator) Execute(ctx context.Context, skill v1.SkillSpec, inp
 	aborted := false
 	fatalErr := ""
 
-	snapshotScope := func() map[string]any {
-		nodesCopy := make(map[string]any, len(completedScope))
-		for id, v := range completedScope {
-			nodesCopy[id] = deepCopyValue(v)
+	snapshotScopeForNode := func(nodeID string) map[string]any {
+		ancs := ancestors[nodeID]
+		nodesCopy := make(map[string]any, len(ancs))
+		scopeMu.RLock()
+		for _, ancID := range ancs {
+			if v, ok := completedScope[ancID]; ok {
+				nodesCopy[ancID] = deepCopyValue(v)
+			}
 		}
+		scopeMu.RUnlock()
 		return map[string]any{
 			"input": deepCopyMap(baseInput),
 			"nodes": nodesCopy,
@@ -145,7 +175,6 @@ func (o *SkillOrchestrator) Execute(ctx context.Context, skill v1.SkillSpec, inp
 	launchNode := func(node v1.SkillNode) {
 		started[node.ID] = true
 		inFlight++
-		scopeSnap := snapshotScope()
 		go func() {
 			nodeStart := time.Now()
 			defer func() {
@@ -215,6 +244,7 @@ func (o *SkillOrchestrator) Execute(ctx context.Context, skill v1.SkillSpec, inp
 
 			var nodeInput map[string]any
 			if len(node.InputMapping) > 0 {
+				scopeSnap := snapshotScopeForNode(node.ID)
 				mapped, mapErr := ResolveMapping(scopeSnap, node.InputMapping)
 				if mapErr != nil {
 					doneCh <- nodeOutcome{
@@ -238,9 +268,41 @@ func (o *SkillOrchestrator) Execute(ctx context.Context, skill v1.SkillSpec, inp
 			nodeCtx := dagCtx
 			var cancelNode context.CancelFunc
 			if node.TimeoutMS > 0 {
-				nodeCtx, cancelNode = context.WithTimeout(dagCtx, time.Duration(node.TimeoutMS)*time.Millisecond)
+				nodeCtx, cancelNode = context.WithTimeout(dagCtx, ClampTimeoutMS(node.TimeoutMS, MaxExecutionTimeoutMS))
 			}
-			execRes := o.caller.CallAlias(nodeCtx, node.ToolRef, nodeInput)
+			var execRes ExecutionResult
+			if nodeCtx.Done() != nil {
+				resCh := make(chan ExecutionResult, 1)
+				go func() {
+					defer func() {
+						if rec := recover(); rec != nil {
+							resCh <- ExecutionResult{
+								Success:      false,
+								ErrorType:    "PanicError",
+								ErrorMessage: fmt.Sprintf("node panic: %v", rec),
+								DurationMS:   MeasureExecution(nodeStart),
+							}
+						}
+					}()
+					resCh <- o.caller.CallAlias(nodeCtx, node.ToolRef, nodeInput)
+				}()
+				select {
+				case execRes = <-resCh:
+				case <-nodeCtx.Done():
+					errType := "TimeoutExceeded"
+					if errors.Is(nodeCtx.Err(), context.Canceled) {
+						errType = "ContextCanceled"
+					}
+					execRes = ExecutionResult{
+						Success:      false,
+						ErrorType:    errType,
+						ErrorMessage: nodeCtx.Err().Error(),
+						DurationMS:   MeasureExecution(nodeStart),
+					}
+				}
+			} else {
+				execRes = o.caller.CallAlias(nodeCtx, node.ToolRef, nodeInput)
+			}
 			nodeErr := nodeCtx.Err()
 			if cancelNode != nil {
 				cancelNode()
@@ -321,10 +383,12 @@ func (o *SkillOrchestrator) Execute(ctx context.Context, skill v1.SkillSpec, inp
 
 		if res.Status == SkillNodeSucceeded {
 			out.NodeResults[ev.id] = res
+			scopeMu.Lock()
 			completedScope[ev.id] = map[string]any{
 				"status": string(res.Status),
 				"output": deepCopyMap(res.Output),
 			}
+			scopeMu.Unlock()
 			if !aborted && dagCtx.Err() == nil {
 				for _, childID := range children[ev.id] {
 					if finished[childID] || started[childID] {
@@ -358,10 +422,12 @@ func (o *SkillOrchestrator) Execute(ctx context.Context, skill v1.SkillSpec, inp
 			res.Status = SkillNodeDegraded
 			res.Output = deepCopyMap(node.FallbackOutput)
 			out.NodeResults[ev.id] = res
+			scopeMu.Lock()
 			completedScope[ev.id] = map[string]any{
 				"status": string(res.Status),
 				"output": deepCopyMap(res.Output),
 			}
+			scopeMu.Unlock()
 			for _, childID := range children[ev.id] {
 				if finished[childID] || started[childID] {
 					continue
@@ -375,10 +441,12 @@ func (o *SkillOrchestrator) Execute(ctx context.Context, skill v1.SkillSpec, inp
 			res.Status = SkillNodeDegraded
 			res.Output = map[string]any{}
 			out.NodeResults[ev.id] = res
+			scopeMu.Lock()
 			completedScope[ev.id] = map[string]any{
 				"status": string(res.Status),
 				"output": map[string]any{},
 			}
+			scopeMu.Unlock()
 			for _, childID := range children[ev.id] {
 				if finished[childID] || started[childID] {
 					continue
@@ -433,7 +501,16 @@ func (o *SkillOrchestrator) Execute(ctx context.Context, skill v1.SkillSpec, inp
 	}
 
 	if len(skill.OutputMapping) > 0 {
-		finalScope := snapshotScope()
+		scopeMu.RLock()
+		nodesCopy := make(map[string]any, len(completedScope))
+		for id, v := range completedScope {
+			nodesCopy[id] = deepCopyValue(v)
+		}
+		scopeMu.RUnlock()
+		finalScope := map[string]any{
+			"input": deepCopyMap(baseInput),
+			"nodes": nodesCopy,
+		}
 		mappedOut, mapErr := ResolveMapping(finalScope, skill.OutputMapping)
 		if mapErr != nil {
 			out.Success = false

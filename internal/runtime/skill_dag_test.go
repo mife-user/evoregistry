@@ -516,3 +516,56 @@ func TestSkillOrchestratorLargeDAGConcurrencyLimitPanicAndSkipConvergence(t *tes
 	}
 }
 
+func TestH308TimeoutClampAncestorScopeCopyAndDeepCopyCycleGuard(t *testing.T) {
+	// 1. ClampTimeoutMS 钳位超大与负数/溢出超时
+	if got := ClampTimeoutMS(99999999, 5000); got != 300000*time.Millisecond {
+		t.Fatalf("expected ClampTimeoutMS clamped to 300000ms, got %v", got)
+	}
+	if got := ClampTimeoutMS(0, 5000); got != 5000*time.Millisecond {
+		t.Fatalf("expected ClampTimeoutMS default 5000ms, got %v", got)
+	}
+	if got := ClampTimeoutMS(150, 5000); got != 150*time.Millisecond {
+		t.Fatalf("expected ClampTimeoutMS passthrough 150ms, got %v", got)
+	}
+
+	// 2. deepCopyValue 防循环引用与超深嵌套栈溢出
+	cyclic := map[string]any{}
+	cyclic["self"] = cyclic
+	copied := deepCopyMap(cyclic)
+	if copied == nil {
+		t.Fatal("expected non-nil map from cyclic deepCopyMap")
+	}
+	deep := map[string]any{"leaf": "ok"}
+	for i := 0; i < 100; i++ {
+		deep = map[string]any{"n": deep}
+	}
+	_ = deepCopyMap(deep)
+
+	// 3. LocalRunner 短哈希不切片越界 Panic
+	lr := NewLocalRunner()
+	shortRes := lr.Execute(context.Background(), v1.ToolArtifact{
+		ContentHash: "sha256:short",
+		Name:        "tool:short",
+	}, map[string]any{"ticker": "NVDA"})
+	if !shortRes.Success {
+		t.Fatalf("expected LocalRunner to handle short hash without panic, got %+v", shortRes)
+	}
+
+	// 4. SkillOrchestrator 下游忽略 ctx.Done() 时仍按 node.TimeoutMS 提前解脱
+	orch := NewSkillOrchestrator(AliasCallFunc(func(_ context.Context, _ string, _ map[string]any) ExecutionResult {
+		time.Sleep(300 * time.Millisecond)
+		return ExecutionResult{Success: true, Output: map[string]any{"late": true}}
+	}), 2)
+	start := time.Now()
+	timeoutRes := orch.Execute(context.Background(), v1.SkillSpec{
+		Name:      "skill:uncoop-timeout",
+		TimeoutMS: 500,
+		Nodes: []v1.SkillNode{
+			{ID: "slow", ToolRef: "tool:slow@stable", TimeoutMS: 40},
+		},
+	}, nil)
+	if timeoutRes.Success || time.Since(start) > 250*time.Millisecond {
+		t.Fatalf("expected uncooperative node canceled near 40ms, success=%v elapsed=%v res=%+v", timeoutRes.Success, time.Since(start), timeoutRes)
+	}
+}
+

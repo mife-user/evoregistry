@@ -162,16 +162,9 @@ func ExtractPatchedSource(raw string) (string, error) {
 		}
 	}
 
-	// 3. 使用 json.NewDecoder 从每个 '{' 偏移尝试提取嵌入式 JSON 对象
-	for i := 0; i < len(trimmed); i++ {
-		if trimmed[i] != '{' {
-			continue
-		}
-		var env patchEnvelope
-		dec := json.NewDecoder(strings.NewReader(trimmed[i:]))
-		if err := dec.Decode(&env); err == nil && strings.TrimSpace(env.SourceCode) != "" {
-			return env.SourceCode, nil
-		}
+	// 3. 单遍 O(N) 线性扫描提取嵌入式 JSON 对象（避免对每个 '{' 重复 Decode 导致 O(N^2) CPU DoS）
+	if code, ok := extractPatchJSONLinear(trimmed); ok {
+		return code, nil
 	}
 
 	// 4. 兜底提取首个非 JSON 代码围栏作为源码（排除 json/json5/jsonc 及 '{' 开头的 JSON 信封）
@@ -188,6 +181,78 @@ func ExtractPatchedSource(raw string) (string, error) {
 	}
 
 	return "", errors.New("unable to extract non-empty source_code from llm response")
+}
+
+const (
+	maxJSONExtractDepth    = 64
+	maxJSONExtractAttempts = 64
+)
+
+func extractPatchJSONLinear(s string) (string, bool) {
+	attempts := 0
+	for i := 0; i < len(s) && attempts < maxJSONExtractAttempts; {
+		rel := strings.IndexByte(s[i:], '{')
+		if rel < 0 {
+			break
+		}
+		start := i + rel
+		end := scanBalancedJSONObjectEnd(s, start, maxJSONExtractDepth)
+		if end < 0 {
+			// 未闭合对象：跳过后续连续 '{' 保持线性 O(N)
+			i = start + 1
+			for i < len(s) && s[i] == '{' {
+				i++
+			}
+			continue
+		}
+		attempts++
+		if code, ok := tryParsePatchJSON(s[start : end+1]); ok {
+			return code, true
+		}
+		i = end + 1
+	}
+	return "", false
+}
+
+func scanBalancedJSONObjectEnd(s string, start, maxDepth int) int {
+	depth := 0
+	inString := false
+	escaped := false
+	for i := start; i < len(s); i++ {
+		ch := s[i]
+		if inString {
+			if escaped {
+				escaped = false
+				continue
+			}
+			if ch == '\\' {
+				escaped = true
+				continue
+			}
+			if ch == '"' {
+				inString = false
+			}
+			continue
+		}
+		switch ch {
+		case '"':
+			inString = true
+		case '{':
+			depth++
+			if depth > maxDepth {
+				return -1
+			}
+		case '}':
+			depth--
+			if depth == 0 {
+				return i
+			}
+			if depth < 0 {
+				return -1
+			}
+		}
+	}
+	return -1
 }
 
 func tryParsePatchJSON(s string) (string, bool) {

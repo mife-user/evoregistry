@@ -40,11 +40,14 @@ func DefaultConfig() Config {
 	}
 }
 
+const defaultMaxTelemetryWindows = 4096
+
 type windowStats struct {
 	outcomes           []bool
 	consecutiveSuccess int
 	consecutiveErrors  int
 	degradedNotified   bool
+	lastSeen           time.Time
 }
 
 func (w *windowStats) add(ok bool, capSize int) {
@@ -84,6 +87,7 @@ type Collector struct {
 	router       *alias.Router
 	bus          events.EventBus
 	windows      map[string]*windowStats
+	maxWindows   int
 	piiDisabled  atomic.Bool
 }
 
@@ -92,16 +96,27 @@ func NewCollector(cfg Config, st store.Store, led *ledger.Service, rt *alias.Rou
 		cfg = DefaultConfig()
 	}
 	c := &Collector{
-		cfg:      cfg,
-		redactor: NewRedactor(),
-		store:    st,
-		ledger:   led,
-		router:   rt,
-		bus:      bus,
-		windows:  make(map[string]*windowStats),
+		cfg:        cfg,
+		redactor:   NewRedactor(),
+		store:      st,
+		ledger:     led,
+		router:     rt,
+		bus:        bus,
+		windows:    make(map[string]*windowStats),
+		maxWindows: defaultMaxTelemetryWindows,
 	}
 	c.piiDisabled.Store(cfg.DisablePIIRedaction)
 	return c
+}
+
+// SetMaxWindows 设置遥测滑动窗口缓存容量上限（<=0 时忽略），防止无界增长 OOM。
+func (c *Collector) SetMaxWindows(n int) {
+	if n <= 0 {
+		return
+	}
+	c.mu.Lock()
+	c.maxWindows = n
+	c.mu.Unlock()
 }
 
 // SetPIIRedactionEnabled 运行时热切换遥测 PII 与凭证递归脱敏开关。
@@ -150,12 +165,34 @@ func (c *Collector) RecordExecution(
 		snap = &s
 	}
 
+	now := time.Now().UTC()
 	c.mu.Lock()
 	ws, ok := c.windows[contentHash]
 	if !ok {
-		ws = &windowStats{}
+		maxWin := c.maxWindows
+		if maxWin <= 0 {
+			maxWin = defaultMaxTelemetryWindows
+		}
+		for len(c.windows) >= maxWin {
+			var oldestKey string
+			var oldestSeen time.Time
+			found := false
+			for k, cur := range c.windows {
+				if !found || cur.lastSeen.Before(oldestSeen) || (cur.lastSeen.Equal(oldestSeen) && k < oldestKey) {
+					oldestKey = k
+					oldestSeen = cur.lastSeen
+					found = true
+				}
+			}
+			if !found {
+				break
+			}
+			delete(c.windows, oldestKey)
+		}
+		ws = &windowStats{lastSeen: now}
 		c.windows[contentHash] = ws
 	}
+	ws.lastSeen = now
 	ws.add(res.Success, c.cfg.WindowSize)
 	sampleCount := len(ws.outcomes)
 	rate := ws.successRate()
@@ -186,8 +223,9 @@ func (c *Collector) RecordExecution(
 	// 2. 主版本运行期 SLA 滑动窗口监控
 	if shouldDegrade {
 		_, _ = c.ledger.TransitionWithAttestation(ctx, contentHash, model.ArtifactDeprecated, nil, nil)
+		published := false
 		if c.bus != nil && snap != nil {
-			_ = c.bus.Publish(ctx, cloudevents.NewEvent(
+			if err := c.bus.Publish(ctx, cloudevents.NewEvent(
 				cloudevents.EventTelemetrySLABreached,
 				"evoregistry://autonomy/telemetry",
 				contentHash,
@@ -199,15 +237,25 @@ func (c *Collector) RecordExecution(
 					"snapshot_id":     snap.IncidentID,
 					"success_rate":    rate,
 				},
-			))
+			)); err == nil {
+				published = true
+			}
+		}
+		if !published {
+			// 事件发布失败或未发送：复位 degradedNotified，允许后续失败样本重新触发自愈
+			c.mu.Lock()
+			if cur, exists := c.windows[contentHash]; exists && cur == ws {
+				cur.degradedNotified = false
+			}
+			c.mu.Unlock()
 		}
 	}
 }
 
 func newIncidentID() string {
-	var b [4]byte
+	var b [16]byte
 	if _, err := rand.Read(b[:]); err != nil {
-		return fmt.Sprintf("inc-%d", time.Now().UnixNano())
+		return fmt.Sprintf("inc-%s-%d", time.Now().UTC().Format("20060102"), time.Now().UnixNano())
 	}
 	return fmt.Sprintf("inc-%s-%s", time.Now().UTC().Format("20060102"), hex.EncodeToString(b[:]))
 }

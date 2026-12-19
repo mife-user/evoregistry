@@ -373,7 +373,7 @@ type OTLPExporter struct {
 	mu      sync.Mutex
 	running bool
 	cancel  context.CancelFunc
-	wg      sync.WaitGroup
+	done    chan struct{}
 }
 
 // NewOTLPExporter 创建 OTLP/HTTP JSON 导出器。
@@ -403,24 +403,35 @@ func NewOTLPExporter(cfg OTLPExporterConfig, metrics *MetricsRegistry, tracer *T
 	}
 }
 
-// Start 启动后台定时刷出协程（幂等）。
+// Start 启动后台定时刷出协程（幂等，若上一次 Stop 超时但旧协程未退出则拒绝启动双循环）。
 func (e *OTLPExporter) Start(ctx context.Context) {
 	if e == nil || (strings.TrimSpace(e.cfg.TracesEndpoint) == "" && strings.TrimSpace(e.cfg.MetricsEndpoint) == "") {
 		return
 	}
 	e.mu.Lock()
-	if e.running {
+	if e.running || e.done != nil {
 		e.mu.Unlock()
 		return
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	runCtx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
 	e.cancel = cancel
 	e.running = true
-	e.wg.Add(1)
+	e.done = done
 	e.mu.Unlock()
 
 	go func() {
-		defer e.wg.Done()
+		defer func() {
+			e.mu.Lock()
+			e.running = false
+			e.done = nil
+			e.cancel = nil
+			e.mu.Unlock()
+			close(done)
+		}()
 		ticker := time.NewTicker(e.cfg.FlushInterval)
 		defer ticker.Stop()
 		for {
@@ -436,7 +447,7 @@ func (e *OTLPExporter) Start(ctx context.Context) {
 	}()
 }
 
-// Stop 优雅停止后台协程并执行最后一次 Flush。
+// Stop 优雅停止后台协程并执行最后一次 Flush（超时不泄漏等待协程，且避免双循环竞态）。
 func (e *OTLPExporter) Stop(ctx context.Context) error {
 	if e == nil {
 		return nil
@@ -445,22 +456,15 @@ func (e *OTLPExporter) Stop(ctx context.Context) error {
 		ctx = context.Background()
 	}
 	e.mu.Lock()
-	if !e.running {
-		e.mu.Unlock()
+	cancel := e.cancel
+	done := e.done
+	e.mu.Unlock()
+	if done == nil {
 		return nil
 	}
-	cancel := e.cancel
-	e.running = false
-	e.mu.Unlock()
-
 	if cancel != nil {
 		cancel()
 	}
-	done := make(chan struct{})
-	go func() {
-		e.wg.Wait()
-		close(done)
-	}()
 	select {
 	case <-done:
 	case <-ctx.Done():

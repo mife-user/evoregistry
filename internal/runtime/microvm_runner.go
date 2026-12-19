@@ -1211,7 +1211,7 @@ func (e *MicroVMExecutor) executeWasmtime(
 
 	timeout := cfg.DefaultTimeout
 	if artifact.RuntimeFingerprint.TimeoutMS > 0 {
-		timeout = time.Duration(artifact.RuntimeFingerprint.TimeoutMS) * time.Millisecond
+		timeout = ClampTimeoutMS(artifact.RuntimeFingerprint.TimeoutMS, int(cfg.DefaultTimeout/time.Millisecond))
 	}
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -1621,7 +1621,7 @@ func clampInt(v, minV, maxV int) int {
 }
 
 func newMicroVMID() string {
-	var b [6]byte
+	var b [16]byte
 	if _, err := rand.Read(b[:]); err != nil {
 		return fmt.Sprintf("evovm-%d", time.Now().UnixNano())
 	}

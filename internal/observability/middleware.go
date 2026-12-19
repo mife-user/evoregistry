@@ -51,6 +51,7 @@ func HTTPMiddleware(metrics *MetricsRegistry, tracer *Tracer, next http.Handler)
 		}
 		start := time.Now()
 		initRoute := normalizeHTTPRoute(r.URL.Path)
+		normMethod := normalizeHTTPMethod(r.Method)
 		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
 
 		var span *Span
@@ -58,15 +59,15 @@ func HTTPMiddleware(metrics *MetricsRegistry, tracer *Tracer, next http.Handler)
 			traceID, parentID, sampled, ok := ParseTraceparent(r.Header.Get(HeaderTraceparent))
 			if ok {
 				ctx := r.Context()
-				ctx, span = tracer.StartSpanWithParent(ctx, r.Method+" "+initRoute, traceID, parentID, sampled, map[string]any{
-					"http.method": r.Method,
+				ctx, span = tracer.StartSpanWithParent(ctx, normMethod+" "+initRoute, traceID, parentID, sampled, map[string]any{
+					"http.method": normMethod,
 					"http.route":  initRoute,
 				})
 				r = r.WithContext(ctx)
 			} else {
 				ctx := r.Context()
-				ctx, span = tracer.StartSpan(ctx, r.Method+" "+initRoute, map[string]any{
-					"http.method": r.Method,
+				ctx, span = tracer.StartSpan(ctx, normMethod+" "+initRoute, map[string]any{
+					"http.method": normMethod,
 					"http.route":  initRoute,
 				})
 				r = r.WithContext(ctx)
@@ -100,7 +101,7 @@ func HTTPMiddleware(metrics *MetricsRegistry, tracer *Tracer, next http.Handler)
 				"evoregistry_http_requests_total",
 				"Total HTTP requests handled by EvoRegistry.",
 				map[string]string{
-					"method": r.Method,
+					"method": normMethod,
 					"route":  normRoute,
 					"status": statusStr,
 				},
@@ -112,7 +113,7 @@ func HTTPMiddleware(metrics *MetricsRegistry, tracer *Tracer, next http.Handler)
 					"evoregistry_http_request_duration_seconds",
 					"HTTP request latency distribution in seconds.",
 					map[string]string{
-						"method": r.Method,
+						"method": normMethod,
 						"route":  normRoute,
 					},
 					durationSec,
@@ -120,6 +121,15 @@ func HTTPMiddleware(metrics *MetricsRegistry, tracer *Tracer, next http.Handler)
 			}
 		}
 	})
+}
+
+func normalizeHTTPMethod(method string) string {
+	switch strings.ToUpper(strings.TrimSpace(method)) {
+	case http.MethodGet, http.MethodPost, http.MethodPut, http.MethodDelete, http.MethodPatch, http.MethodHead, http.MethodOptions:
+		return strings.ToUpper(strings.TrimSpace(method))
+	default:
+		return "OTHER"
+	}
 }
 
 // normalizeHTTPRoute 将动态路径段（哈希、ID 等）归并，并对未知路径返回 "unmatched" 防止高基数 DoS。

@@ -42,7 +42,7 @@ var reservedOutboundHeaders = map[string]bool{
 }
 
 func newDeliveryID() string {
-	var b [8]byte
+	var b [16]byte
 	if _, err := rand.Read(b[:]); err != nil {
 		return fmt.Sprintf("dlv-%d", time.Now().UnixNano())
 	}
@@ -126,9 +126,14 @@ func dispatchWebhookWithTransport(ctx context.Context, cfg DeliveryConfig, share
 		contentType = "application/json"
 	}
 
+	const maxPolicyTimeoutMS = 60000
 	timeout := defaultDispatchTimeout
 	if rule.TimeoutMS > 0 {
-		timeout = time.Duration(rule.TimeoutMS) * time.Millisecond
+		ms := rule.TimeoutMS
+		if ms > maxPolicyTimeoutMS {
+			ms = maxPolicyTimeoutMS
+		}
+		timeout = time.Duration(ms) * time.Millisecond
 	}
 	client := buildPolicyHTTPClient(cfg, sharedTransport, timeout)
 

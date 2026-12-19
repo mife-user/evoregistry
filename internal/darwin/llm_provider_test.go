@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
 	"net/http"
 	"strings"
 	"sync"
@@ -292,4 +293,65 @@ func TestAnthropicRetryAndConcurrentProviders(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+}
+
+func TestH307BudgetGuardNaNInfNegativeOverflowAndConcurrentSettle(t *testing.T) {
+	now := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
+	bg := NewBudgetGuard(BudgetConfig{
+		MaxTokensPerHour:        100,
+		MaxTokensPerDay:         200,
+		MaxTokensPerToolPerHour: 80,
+		MaxCostUSDPerDay:        1.0,
+		CostPer1KPromptUSD:      1.0,
+		CostPer1KCompletionUSD:  1.0,
+		Now:                     func() time.Time { return now },
+	})
+
+	// 1. 负数与 MaxInt64 溢出必须被拒绝，不能绕过配额
+	if _, err := bg.Reserve("tool:a", -50); !errors.Is(err, ErrBudgetExceeded) {
+		t.Fatalf("expected negative Reserve rejected, got %v", err)
+	}
+	res1, err := bg.Reserve("tool:a", 50)
+	if err != nil {
+		t.Fatalf("expected valid Reserve to succeed, got %v", err)
+	}
+	if _, err := bg.Reserve("tool:a", math.MaxInt64); !errors.Is(err, ErrBudgetExceeded) {
+		t.Fatalf("expected MaxInt64 overflow Reserve rejected, got %v", err)
+	}
+
+	// 2. NaN / +Inf / -Inf / 负数 RecordUsage 不得毒化配额或清空既有分桶
+	bg.RecordUsage("tool:a", TokenUsage{TotalTokens: 10, EstimatedCostUSD: math.NaN()})
+	bg.RecordUsage("tool:a", TokenUsage{TotalTokens: 10, EstimatedCostUSD: math.Inf(1)})
+	bg.RecordUsage("tool:a", TokenUsage{TotalTokens: -500, EstimatedCostUSD: -10})
+	snap := bg.Snapshot()
+	if snap.TokensLastHour != 50 || math.IsNaN(snap.CostLastDayUSD) || math.IsInf(snap.CostLastDayUSD, 0) {
+		t.Fatalf("expected bucket unpoisoned after invalid RecordUsage, got %+v", snap)
+	}
+
+	// 3. 并发重复调用 Settle 必须零竞态且仅结算一次
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			bg.Settle(&res1, TokenUsage{PromptTokens: 30, CompletionTokens: 10, TotalTokens: 40, EstimatedCostUSD: math.NaN()})
+		}()
+	}
+	wg.Wait()
+	after := bg.Snapshot()
+	if after.TokensLastHour != 40 || math.IsNaN(after.CostLastDayUSD) || math.IsInf(after.CostLastDayUSD, 0) {
+		t.Fatalf("expected single safe settle to 40 tokens, got %+v", after)
+	}
+}
+
+func TestH307ExtractPatchedSourceLinearAntiDoS(t *testing.T) {
+	payload := strings.Repeat("{", 100000) + ` {"source_code": "def execute(p): return {'ok': True}"}`
+	start := time.Now()
+	code, err := ExtractPatchedSource(payload)
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("ExtractPatchedSource took too long (%s); expected O(N) linear scan", elapsed)
+	}
+	if err != nil || !strings.Contains(code, "return {'ok': True}") {
+		t.Fatalf("expected linear extraction success, err=%v code=%q", err, code)
+	}
 }

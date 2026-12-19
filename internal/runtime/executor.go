@@ -11,6 +11,25 @@ import (
 	v1 "github.com/evoregistry/evoregistry/pkg/api/v1"
 )
 
+const (
+	// MaxExecutionTimeoutMS 限制单次工具/节点/沙盒最大超时为 5 分钟，防止挂死或 Duration 乘法溢出。
+	MaxExecutionTimeoutMS = 300000
+)
+
+// ClampTimeoutMS 将毫秒超时安全钳位至 [1, MaxExecutionTimeoutMS]；<=0 时使用 defaultMS。
+func ClampTimeoutMS(timeoutMS, defaultMS int) time.Duration {
+	if timeoutMS <= 0 {
+		timeoutMS = defaultMS
+	}
+	if timeoutMS <= 0 {
+		timeoutMS = 5000
+	}
+	if timeoutMS > MaxExecutionTimeoutMS {
+		timeoutMS = MaxExecutionTimeoutMS
+	}
+	return time.Duration(timeoutMS) * time.Millisecond
+}
+
 // ExecutionResult 封装生产执行面或沙盒执行器的结构化运行结果与出向现场。
 type ExecutionResult struct {
 	Output       map[string]any   `json:"output,omitempty"`

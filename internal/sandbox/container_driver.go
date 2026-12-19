@@ -2,7 +2,6 @@ package sandbox
 
 import (
 	"context"
-	"time"
 
 	"github.com/evoregistry/evoregistry/internal/runtime"
 	v1 "github.com/evoregistry/evoregistry/pkg/api/v1"
@@ -33,11 +32,7 @@ func (d *ContainerDriver) Name() string {
 }
 
 func (d *ContainerDriver) Replay(ctx context.Context, artifact v1.ToolArtifact, input map[string]any) runtime.ExecutionResult {
-	timeoutMS := artifact.RuntimeFingerprint.TimeoutMS
-	if timeoutMS <= 0 {
-		timeoutMS = defaultContainerReplayTimeoutMS
-	}
-	tCtx, cancel := context.WithTimeout(ctx, time.Duration(timeoutMS)*time.Millisecond)
+	tCtx, cancel := context.WithTimeout(ctx, runtime.ClampTimeoutMS(artifact.RuntimeFingerprint.TimeoutMS, defaultContainerReplayTimeoutMS))
 	defer cancel()
 	return d.executor.Execute(tCtx, artifact, input)
 }

@@ -56,11 +56,7 @@ func (d *LocalDriver) Name() string {
 }
 
 func (d *LocalDriver) Replay(ctx context.Context, artifact v1.ToolArtifact, input map[string]any) runtime.ExecutionResult {
-	timeout := artifact.RuntimeFingerprint.TimeoutMS
-	if timeout <= 0 {
-		timeout = 5000
-	}
-	tCtx, cancel := context.WithTimeout(ctx, time.Duration(timeout)*time.Millisecond)
+	tCtx, cancel := context.WithTimeout(ctx, runtime.ClampTimeoutMS(artifact.RuntimeFingerprint.TimeoutMS, 5000))
 	defer cancel()
 	return d.executor.Execute(tCtx, artifact, input)
 }
@@ -341,7 +337,7 @@ func deterministicApprovalID(contentHash string) string {
 }
 
 func newApprovalID() string {
-	var b [6]byte
+	var b [16]byte
 	if _, err := rand.Read(b[:]); err != nil {
 		return fmt.Sprintf("apr-%d", time.Now().UnixNano())
 	}

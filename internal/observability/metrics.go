@@ -64,9 +64,9 @@ func NewMetricsRegistry() *MetricsRegistry {
 	}
 }
 
-// IncCounter 累加 Counter 类型指标（忽略负数 delta 以符合单调递增约束）。
+// IncCounter 累加 Counter 类型指标（忽略负数 delta、NaN/Inf 及非法指标名以符合单调递增与导出安全）。
 func (r *MetricsRegistry) IncCounter(name, help string, labels map[string]string, delta float64) {
-	if r == nil || delta < 0 || strings.TrimSpace(name) == "" {
+	if r == nil || math.IsNaN(delta) || math.IsInf(delta, 0) || delta < 0 || !isValidPromMetricName(name) || !areValidPromLabels(labels) {
 		return
 	}
 	r.mu.Lock()
@@ -75,13 +75,17 @@ func (r *MetricsRegistry) IncCounter(name, help string, labels map[string]string
 	if s == nil {
 		return
 	}
-	s.value += delta
+	next := s.value + delta
+	if math.IsNaN(next) || math.IsInf(next, 0) {
+		return
+	}
+	s.value = next
 	s.updated = time.Now().UTC()
 }
 
-// SetGauge 设置 Gauge 类型指标的当前值。
+// SetGauge 设置 Gauge 类型指标的当前值（忽略 NaN/Inf 及非法指标/标签名）。
 func (r *MetricsRegistry) SetGauge(name, help string, labels map[string]string, value float64) {
-	if r == nil || strings.TrimSpace(name) == "" {
+	if r == nil || math.IsNaN(value) || math.IsInf(value, 0) || !isValidPromMetricName(name) || !areValidPromLabels(labels) {
 		return
 	}
 	r.mu.Lock()
@@ -94,9 +98,9 @@ func (r *MetricsRegistry) SetGauge(name, help string, labels map[string]string, 
 	s.updated = time.Now().UTC()
 }
 
-// ObserveHistogram 记录一次 Histogram 样本观测值（默认使用 SLO 秒级分桶，忽略负值/NaN/Inf）。
+// ObserveHistogram 记录一次 Histogram 样本观测值（默认使用 SLO 秒级分桶，忽略负值/NaN/Inf 及非法指标/标签名）。
 func (r *MetricsRegistry) ObserveHistogram(name, help string, labels map[string]string, value float64) {
-	if r == nil || strings.TrimSpace(name) == "" || math.IsNaN(value) || math.IsInf(value, 0) || value < 0 {
+	if r == nil || !isValidPromMetricName(name) || !areValidPromLabels(labels) || math.IsNaN(value) || math.IsInf(value, 0) || value < 0 {
 		return
 	}
 	r.mu.Lock()
@@ -159,11 +163,9 @@ func (r *MetricsRegistry) getOrCreateSeriesLocked(name, help string, kind metric
 	return s
 }
 
-// WritePrometheus 以 Prometheus Text Exposition 0.0.4 格式确定性输出全部指标。
+// WritePrometheus 以 Prometheus Text Exposition 0.0.4 格式确定性输出全部指标（先解锁再写 HTTP 响应防慢客户端阻塞）。
 func (r *MetricsRegistry) WritePrometheus(w io.Writer) error {
 	r.mu.RLock()
-	defer r.mu.RUnlock()
-
 	names := make([]string, 0, len(r.families))
 	for name := range r.families {
 		names = append(names, name)
@@ -201,6 +203,8 @@ func (r *MetricsRegistry) WritePrometheus(w io.Writer) error {
 			}
 		}
 	}
+	r.mu.RUnlock()
+
 	_, err := w.Write(buf.Bytes())
 	return err
 }
@@ -380,13 +384,58 @@ func cloneLabelsWithLE(labels map[string]string, le string) map[string]string {
 	return cp
 }
 
+func isValidPromMetricName(name string) bool {
+	if name == "" {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		isAlpha := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == ':'
+		isDigit := c >= '0' && c <= '9'
+		if i == 0 && !isAlpha {
+			return false
+		}
+		if !isAlpha && !isDigit {
+			return false
+		}
+	}
+	return true
+}
+
+func isValidPromLabelName(name string) bool {
+	if name == "" {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		isAlpha := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+		isDigit := c >= '0' && c <= '9'
+		if i == 0 && !isAlpha {
+			return false
+		}
+		if !isAlpha && !isDigit {
+			return false
+		}
+	}
+	return true
+}
+
+func areValidPromLabels(labels map[string]string) bool {
+	for k := range labels {
+		if !isValidPromLabelName(k) {
+			return false
+		}
+	}
+	return true
+}
+
 func escapePromLabelValue(v string) string {
-	r := strings.NewReplacer(`\`, `\\`, "\n", `\n`, `"`, `\"`)
+	r := strings.NewReplacer(`\`, `\\`, "\n", `\n`, "\r", `\r`, `"`, `\"`)
 	return r.Replace(v)
 }
 
 func escapePromHelp(v string) string {
-	r := strings.NewReplacer(`\`, `\\`, "\n", `\n`)
+	r := strings.NewReplacer(`\`, `\\`, "\n", `\n`, "\r", `\r`)
 	return r.Replace(v)
 }
 

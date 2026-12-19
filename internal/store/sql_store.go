@@ -98,13 +98,75 @@ func (s *SQLStore) InitSchema(ctx context.Context) error {
 		if err := s.ensureSQLiteOutboxColumns(ctx); err != nil {
 			return err
 		}
+		if err := s.ensureSQLiteRouteVersionColumn(ctx); err != nil {
+			return err
+		}
 	}
 	if s.dialect == DialectPostgres {
 		if err := s.ensurePostgresOutboxColumns(ctx); err != nil {
 			return err
 		}
+		if err := s.ensurePostgresRouteVersionColumn(ctx); err != nil {
+			return err
+		}
 	}
 	return nil
+}
+
+func (s *SQLStore) ensurePostgresRouteVersionColumn(ctx context.Context) error {
+	rows, err := s.db.QueryContext(ctx, `SELECT column_name FROM information_schema.columns WHERE table_schema = COALESCE(current_schema(), 'public') AND table_name = 'alias_routes' AND column_name = 'version'`)
+	if err != nil {
+		return fmt.Errorf("check postgres alias_routes version column: %w", err)
+	}
+	defer rows.Close()
+	hasVersion := false
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return err
+		}
+		if name == "version" {
+			hasVersion = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if !hasVersion {
+		if _, err := s.db.ExecContext(ctx, `ALTER TABLE alias_routes ADD COLUMN IF NOT EXISTS version BIGINT NOT NULL DEFAULT 1`); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *SQLStore) ensureSQLiteRouteVersionColumn(ctx context.Context) error {
+	rows, err := s.db.QueryContext(ctx, `PRAGMA table_info(alias_routes)`)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+	hasAnyCol := false
+	hasVersion := false
+	for rows.Next() {
+		hasAnyCol = true
+		var cid int
+		var name, colType string
+		var notNull int
+		var dflt sql.NullString
+		var pk int
+		if rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk) == nil && name == "version" {
+			hasVersion = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if !hasAnyCol || hasVersion {
+		return nil
+	}
+	_, err = s.db.ExecContext(ctx, `ALTER TABLE alias_routes ADD COLUMN version INTEGER NOT NULL DEFAULT 1`)
+	return err
 }
 
 func (s *SQLStore) ensurePostgresOutboxColumns(ctx context.Context) error {
@@ -603,9 +665,13 @@ func (s *SQLStore) PutRoute(route v1.AliasRoute) error {
 		return errors.New("route alias_uri is required")
 	}
 	now := time.Now().UTC()
+	ver := route.Version
+	if ver <= 0 {
+		ver = 1
+	}
 	_, err := s.db.Exec(s.rebind(`INSERT INTO alias_routes (
-		alias_uri, tool_name, primary_hash, candidate_hash, fallback_hash, mode, canary_weight, side_effect_level, updated_at
-	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+		alias_uri, tool_name, primary_hash, candidate_hash, fallback_hash, mode, canary_weight, side_effect_level, version, updated_at
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	ON CONFLICT(alias_uri) DO UPDATE SET
 		tool_name = excluded.tool_name,
 		primary_hash = excluded.primary_hash,
@@ -614,11 +680,118 @@ func (s *SQLStore) PutRoute(route v1.AliasRoute) error {
 		mode = excluded.mode,
 		canary_weight = excluded.canary_weight,
 		side_effect_level = excluded.side_effect_level,
+		version = alias_routes.version + 1,
 		updated_at = excluded.updated_at`),
 		route.AliasURI, route.ToolName, route.PrimaryHash, route.CandidateHash, route.FallbackHash,
-		route.Mode, route.CanaryWeight, string(route.SideEffect), now,
+		route.Mode, route.CanaryWeight, string(route.SideEffect), ver, now,
 	)
 	return err
+}
+
+func (s *SQLStore) PutRouteCAS(expectedVersion int64, route v1.AliasRoute, outbox *cloudevents.Event, ownerToken string, ttl time.Duration) (v1.AliasRoute, error) {
+	return s.PutRouteCASContext(context.Background(), expectedVersion, route, outbox, ownerToken, ttl)
+}
+
+func (s *SQLStore) PutRouteCASContext(ctx context.Context, expectedVersion int64, route v1.AliasRoute, outbox *cloudevents.Event, ownerToken string, ttl time.Duration) (v1.AliasRoute, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if strings.TrimSpace(route.AliasURI) == "" {
+		return v1.AliasRoute{}, errors.New("route alias_uri is required")
+	}
+	if expectedVersion < 0 {
+		return v1.AliasRoute{}, errors.New("expected route version must be non-negative")
+	}
+	if outbox != nil && strings.TrimSpace(outbox.ID) == "" {
+		return v1.AliasRoute{}, errors.New("outbox event id is required")
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return v1.AliasRoute{}, err
+	}
+	defer tx.Rollback()
+
+	now := time.Now().UTC()
+	var res sql.Result
+	var nextVer int64
+	if expectedVersion == 0 {
+		nextVer = 1
+		res, err = tx.ExecContext(ctx, s.rebind(`INSERT INTO alias_routes (
+			alias_uri, tool_name, primary_hash, candidate_hash, fallback_hash, mode, canary_weight, side_effect_level, version, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+		ON CONFLICT(alias_uri) DO NOTHING`),
+			route.AliasURI, route.ToolName, route.PrimaryHash, route.CandidateHash, route.FallbackHash,
+			route.Mode, route.CanaryWeight, string(route.SideEffect), now,
+		)
+	} else {
+		nextVer = expectedVersion + 1
+		res, err = tx.ExecContext(ctx, s.rebind(`UPDATE alias_routes SET
+			tool_name = ?,
+			primary_hash = ?,
+			candidate_hash = ?,
+			fallback_hash = ?,
+			mode = ?,
+			canary_weight = ?,
+			side_effect_level = ?,
+			version = version + 1,
+			updated_at = ?
+		WHERE alias_uri = ? AND version = ?`),
+			route.ToolName, route.PrimaryHash, route.CandidateHash, route.FallbackHash,
+			route.Mode, route.CanaryWeight, string(route.SideEffect), now,
+			route.AliasURI, expectedVersion,
+		)
+	}
+	if err != nil {
+		return v1.AliasRoute{}, err
+	}
+	aff, err := res.RowsAffected()
+	if err != nil {
+		return v1.AliasRoute{}, fmt.Errorf("check route CAS rows affected: %w", err)
+	}
+	if aff == 0 {
+		return v1.AliasRoute{}, ErrRouteConflict
+	}
+	if outbox != nil {
+		if err := s.insertOutboxTx(ctx, tx, *outbox, now, ownerToken, ttl); err != nil {
+			return v1.AliasRoute{}, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return v1.AliasRoute{}, err
+	}
+	route.Version = nextVer
+	route.UpdatedAt = now
+	return route, nil
+}
+
+func (s *SQLStore) DeleteRouteWithOutbox(aliasURI string, outbox *cloudevents.Event, ownerToken string, ttl time.Duration) error {
+	return s.DeleteRouteWithOutboxContext(context.Background(), aliasURI, outbox, ownerToken, ttl)
+}
+
+func (s *SQLStore) DeleteRouteWithOutboxContext(ctx context.Context, aliasURI string, outbox *cloudevents.Event, ownerToken string, ttl time.Duration) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if strings.TrimSpace(aliasURI) == "" {
+		return nil
+	}
+	if outbox != nil && strings.TrimSpace(outbox.ID) == "" {
+		return errors.New("outbox event id is required")
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, s.rebind(`DELETE FROM alias_routes WHERE alias_uri = ?`), aliasURI); err != nil {
+		return err
+	}
+	if outbox != nil {
+		if err := s.insertOutboxTx(ctx, tx, *outbox, time.Now().UTC(), ownerToken, ttl); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 func (s *SQLStore) GetRoute(aliasURI string) (v1.AliasRoute, bool) {
@@ -640,8 +813,8 @@ func (s *SQLStore) GetRouteContext(ctx context.Context, aliasURI string) (v1.Ali
 	var r v1.AliasRoute
 	var candHash, fallHash, sideEffect sql.NullString
 	var updatedAt time.Time
-	err := s.db.QueryRowContext(ctx, s.rebind(`SELECT alias_uri, tool_name, primary_hash, candidate_hash, fallback_hash, mode, canary_weight, side_effect_level, updated_at FROM alias_routes WHERE alias_uri = ?`), aliasURI).
-		Scan(&r.AliasURI, &r.ToolName, &r.PrimaryHash, &candHash, &fallHash, &r.Mode, &r.CanaryWeight, &sideEffect, &updatedAt)
+	err := s.db.QueryRowContext(ctx, s.rebind(`SELECT alias_uri, tool_name, primary_hash, candidate_hash, fallback_hash, mode, canary_weight, side_effect_level, version, updated_at FROM alias_routes WHERE alias_uri = ?`), aliasURI).
+		Scan(&r.AliasURI, &r.ToolName, &r.PrimaryHash, &candHash, &fallHash, &r.Mode, &r.CanaryWeight, &sideEffect, &r.Version, &updatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return v1.AliasRoute{}, false, nil
 	}
@@ -671,7 +844,7 @@ func (s *SQLStore) ListRoutesContext(ctx context.Context) ([]v1.AliasRoute, erro
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT alias_uri, tool_name, primary_hash, candidate_hash, fallback_hash, mode, canary_weight, side_effect_level, updated_at FROM alias_routes ORDER BY alias_uri ASC`)
+	rows, err := s.db.QueryContext(ctx, `SELECT alias_uri, tool_name, primary_hash, candidate_hash, fallback_hash, mode, canary_weight, side_effect_level, version, updated_at FROM alias_routes ORDER BY alias_uri ASC`)
 	if err != nil {
 		return nil, err
 	}
@@ -682,7 +855,7 @@ func (s *SQLStore) ListRoutesContext(ctx context.Context) ([]v1.AliasRoute, erro
 		var r v1.AliasRoute
 		var candHash, fallHash, sideEffect sql.NullString
 		var updatedAt time.Time
-		if err := rows.Scan(&r.AliasURI, &r.ToolName, &r.PrimaryHash, &candHash, &fallHash, &r.Mode, &r.CanaryWeight, &sideEffect, &updatedAt); err != nil {
+		if err := rows.Scan(&r.AliasURI, &r.ToolName, &r.PrimaryHash, &candHash, &fallHash, &r.Mode, &r.CanaryWeight, &sideEffect, &r.Version, &updatedAt); err != nil {
 			return nil, err
 		}
 		r.CandidateHash = candHash.String

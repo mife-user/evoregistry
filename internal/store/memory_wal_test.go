@@ -618,4 +618,28 @@ func TestMemoryWALFencedOutboxAndCloneHardening(t *testing.T) {
 	if err := st.RecordAttestation(artT.ContentHash, model.ArtifactTesting, v1.Attestation{ID: "mw-att-bad", ContentHash: "sha256:other"}); err == nil {
 		t.Fatal("expected mismatched attestation content_hash rejected")
 	}
+
+	// H3-01: PutRouteCAS & DeleteRouteWithOutbox
+	rEvt := cloudevents.NewEvent(cloudevents.EventRouteBound, "router", "tool:mwcas@stable", nil)
+	rt1, err := st.PutRouteCAS(0, v1.AliasRoute{AliasURI: "tool:mwcas@stable", ToolName: "tool:mwcas", PrimaryHash: "h1", Mode: "direct"}, &rEvt, "mw-r1", time.Second)
+	if err != nil || rt1.Version != 1 {
+		t.Fatalf("PutRouteCAS v1 failed: rt=%+v err=%v", rt1, err)
+	}
+	if _, err := st.PutRouteCAS(0, rt1, nil, "", 0); !errors.Is(err, ErrRouteConflict) {
+		t.Fatalf("expected ErrRouteConflict on duplicate insert, got %v", err)
+	}
+	rt2, err := st.PutRouteCAS(1, v1.AliasRoute{AliasURI: "tool:mwcas@stable", ToolName: "tool:mwcas", PrimaryHash: "h2", Mode: "direct"}, nil, "", 0)
+	if err != nil || rt2.Version != 2 {
+		t.Fatalf("PutRouteCAS v2 failed: rt=%+v err=%v", rt2, err)
+	}
+	if _, err := st.PutRouteCAS(1, rt1, nil, "", 0); !errors.Is(err, ErrRouteConflict) {
+		t.Fatalf("expected ErrRouteConflict on stale version, got %v", err)
+	}
+	delEvt := cloudevents.NewEvent(cloudevents.EventRouteRolledBack, "router", "tool:mwcas@stable", nil)
+	if err := st.DeleteRouteWithOutbox("tool:mwcas@stable", &delEvt, "mw-del", time.Second); err != nil {
+		t.Fatalf("DeleteRouteWithOutbox failed: %v", err)
+	}
+	if _, ok := st.GetOutbox(delEvt.ID); !ok {
+		t.Fatal("expected delete outbox event persisted")
+	}
 }

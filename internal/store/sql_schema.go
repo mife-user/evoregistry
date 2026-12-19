@@ -11,8 +11,10 @@ const (
 // SchemaStatements 返回完整的 6+1 关系表 DDL 语句（与 docs/mvp_implementation_plan.md 第 3 章对齐，并补充 skills 表与 Outbox 重试字段）。
 func SchemaStatements(dialect SQLDialect) []string {
 	tsType := "TIMESTAMP"
+	verType := "INTEGER"
 	if dialect == DialectPostgres {
 		tsType = "TIMESTAMPTZ"
+		verType = "BIGINT"
 	}
 	stmts := []string{
 		`CREATE TABLE IF NOT EXISTS artifacts (
@@ -49,6 +51,7 @@ func SchemaStatements(dialect SQLDialect) []string {
     mode                TEXT NOT NULL,
     canary_weight       INTEGER NOT NULL DEFAULT 0,
     side_effect_level   TEXT NOT NULL DEFAULT 'read_only',
+    version             ` + verType + ` NOT NULL DEFAULT 1,
     updated_at          ` + tsType + ` NOT NULL
 )`,
 		`CREATE TABLE IF NOT EXISTS forensic_snapshots (

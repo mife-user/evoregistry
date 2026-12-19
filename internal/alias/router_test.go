@@ -2,6 +2,7 @@ package alias
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/evoregistry/evoregistry/internal/events"
@@ -67,5 +68,51 @@ func TestRouterStrategiesAndRollback(t *testing.T) {
 	}
 	if promoted.PrimaryHash != "sha256:v2fix" || promoted.FallbackHash != "sha256:v1" || promoted.Mode != string(model.RouteModeDirect) {
 		t.Fatalf("unexpected promoted route: %+v", promoted)
+	}
+}
+
+type failingRouteListStore struct {
+	store.Store
+}
+
+func (f failingRouteListStore) ListRoutesErr() ([]v1.AliasRoute, error) {
+	return nil, errors.New("backend unavailable")
+}
+
+func (f failingRouteListStore) GetRouteErr(aliasURI string) (v1.AliasRoute, bool, error) {
+	return v1.AliasRoute{}, false, errors.New("backend unavailable")
+}
+
+func TestRouterColdStartSafetyAndOutboxCAS(t *testing.T) {
+	base, err := store.NewMemoryWALStore("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 1. 冷启动 ListRoutesErr 失败不得 Panic
+	cold := NewRouter(failingRouteListStore{Store: base}, nil)
+	if _, err := cold.Resolve("tool:none@stable"); err == nil {
+		t.Fatal("expected error resolving unknown route on cold start")
+	}
+	if _, ok := cold.FindAliasByTool("tool:none"); ok {
+		t.Fatal("expected FindAliasByTool false on empty cold snapshot")
+	}
+
+	// 2. 路由变更写入原子 Outbox 记录并递增 Version
+	bus := events.NewMemoryBus(50)
+	rt := NewRouter(base, bus)
+	r1, err := rt.BindDirect("tool:cas@stable", "tool:cas", "sha256:h1", v1.SideEffectReadOnly)
+	if err != nil || r1.Version != 1 {
+		t.Fatalf("expected BindDirect version 1, got rt=%+v err=%v", r1, err)
+	}
+	if ob := base.ListOutbox(); len(ob) != 1 || ob[0].Status != store.OutboxStatusDispatched {
+		t.Fatalf("expected 1 dispatched route outbox event, got %+v", ob)
+	}
+	r2, err := rt.StartCandidateRollout(context.Background(), "tool:cas@stable", "sha256:h2", true, 10)
+	if err != nil || r2.Version != 2 {
+		t.Fatalf("expected StartCandidateRollout version 2, got rt=%+v err=%v", r2, err)
+	}
+	// 模拟另一副本绕过 rt 提前递增版本后，直接验证 Store CAS 返回 ErrRouteConflict
+	if _, err := base.PutRouteCAS(1, r1, nil, "", 0); !errors.Is(err, store.ErrRouteConflict) {
+		t.Fatalf("expected ErrRouteConflict on stale version 1, got %v", err)
 	}
 }

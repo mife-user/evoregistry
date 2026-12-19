@@ -117,6 +117,7 @@ type AliasRoute struct {
 	Mode          string          `json:"mode"` // direct | shadow_mirror | canary_split | probation | quarantined_open
 	CanaryWeight  int             `json:"canary_weight"`
 	SideEffect    SideEffectLevel `json:"side_effect_level"`
+	Version       int64           `json:"version"`
 	UpdatedAt     time.Time       `json:"updated_at"`
 }
 

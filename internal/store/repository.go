@@ -95,6 +95,15 @@ var ErrOutboxLeaseLost = errors.New("outbox lease is held by another owner")
 // ErrApprovalConflict 表示审批工单状态与 CAS 预期状态不匹配。
 var ErrApprovalConflict = errors.New("approval status conflict")
 
+// ErrRouteConflict 表示路由记录版本号与 CAS 预期版本不匹配。
+var ErrRouteConflict = errors.New("route version conflict")
+
+// RouteCASStore 提供基于版本号的路由乐观锁 CAS 与原子 Outbox 广播能力。
+type RouteCASStore interface {
+	PutRouteCAS(expectedVersion int64, route v1.AliasRoute, outbox *cloudevents.Event, ownerToken string, ttl time.Duration) (v1.AliasRoute, error)
+	DeleteRouteWithOutbox(aliasURI string, outbox *cloudevents.Event, ownerToken string, ttl time.Duration) error
+}
+
 // OutboxFencedStore 为支持 Fencing Token（ownerToken）与事务内原子预占的存储扩展契约。
 // 保留 Store 接口向后兼容性；ledger.Service 与 OutboxRelay 优先走此接口消除跨副本误释租约与先 Claim 后 Insert 失效。
 type OutboxFencedStore interface {

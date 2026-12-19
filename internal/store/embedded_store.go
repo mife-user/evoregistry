@@ -877,11 +877,110 @@ func (s *EmbeddedStore) PutRoute(route v1.AliasRoute) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if cur, exists := s.routes[route.AliasURI]; exists {
+		if route.Version <= 0 {
+			route.Version = cur.Version + 1
+		}
+	} else if route.Version <= 0 {
+		route.Version = 1
+	}
 	route.UpdatedAt = time.Now().UTC()
 	if err := s.commitDeltaLocked(walRecord{kind: "route", payload: route}); err != nil {
 		return err
 	}
 	s.routes[route.AliasURI] = route
+	s.maybeAutoCompactLocked()
+	return nil
+}
+
+func (s *EmbeddedStore) PutRouteCAS(expectedVersion int64, route v1.AliasRoute, outbox *cloudevents.Event, ownerToken string, ttl time.Duration) (v1.AliasRoute, error) {
+	if strings.TrimSpace(route.AliasURI) == "" {
+		return v1.AliasRoute{}, errors.New("route alias_uri is required")
+	}
+	if expectedVersion < 0 {
+		return v1.AliasRoute{}, errors.New("expected route version must be non-negative")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cur, exists := s.routes[route.AliasURI]
+	if expectedVersion == 0 {
+		if exists {
+			return v1.AliasRoute{}, ErrRouteConflict
+		}
+	} else if !exists || cur.Version != expectedVersion {
+		return v1.AliasRoute{}, ErrRouteConflict
+	}
+	now := time.Now().UTC()
+	cp := route
+	cp.Version = expectedVersion + 1
+	cp.UpdatedAt = now
+	batch := []walRecord{{kind: "route", payload: cp}}
+	var ob *OutboxRecord
+	if outbox != nil {
+		if strings.TrimSpace(outbox.ID) == "" {
+			return v1.AliasRoute{}, errors.New("outbox event id is required")
+		}
+		if _, dup := s.outbox[outbox.ID]; dup {
+			return v1.AliasRoute{}, fmt.Errorf("outbox event %s already exists", outbox.ID)
+		}
+		recOb := cloneOutboxRecord(OutboxRecord{
+			Event:     *outbox,
+			Status:    OutboxStatusPending,
+			CreatedAt: now,
+			UpdatedAt: now,
+		})
+		ob = &recOb
+		batch = append(batch, walRecord{kind: "outbox", payload: recOb})
+	}
+	if err := s.commitDeltaLocked(batch...); err != nil {
+		return v1.AliasRoute{}, err
+	}
+	s.routes[cp.AliasURI] = cp
+	if ob != nil {
+		s.outbox[ob.Event.ID] = *ob
+		if tok := strings.TrimSpace(ownerToken); tok != "" && ttl > 0 {
+			s.outboxLeases[ob.Event.ID] = outboxLease{owner: tok, until: now.Add(ttl)}
+		}
+	}
+	s.maybeAutoCompactLocked()
+	return cp, nil
+}
+
+func (s *EmbeddedStore) DeleteRouteWithOutbox(aliasURI string, outbox *cloudevents.Event, ownerToken string, ttl time.Duration) error {
+	if strings.TrimSpace(aliasURI) == "" {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := time.Now().UTC()
+	batch := []walRecord{{kind: "route_delete", payload: aliasURI}}
+	var ob *OutboxRecord
+	if outbox != nil {
+		if strings.TrimSpace(outbox.ID) == "" {
+			return errors.New("outbox event id is required")
+		}
+		if _, dup := s.outbox[outbox.ID]; dup {
+			return fmt.Errorf("outbox event %s already exists", outbox.ID)
+		}
+		recOb := cloneOutboxRecord(OutboxRecord{
+			Event:     *outbox,
+			Status:    OutboxStatusPending,
+			CreatedAt: now,
+			UpdatedAt: now,
+		})
+		ob = &recOb
+		batch = append(batch, walRecord{kind: "outbox", payload: recOb})
+	}
+	if err := s.commitDeltaLocked(batch...); err != nil {
+		return err
+	}
+	delete(s.routes, aliasURI)
+	if ob != nil {
+		s.outbox[ob.Event.ID] = *ob
+		if tok := strings.TrimSpace(ownerToken); tok != "" && ttl > 0 {
+			s.outboxLeases[ob.Event.ID] = outboxLease{owner: tok, until: now.Add(ttl)}
+		}
+	}
 	s.maybeAutoCompactLocked()
 	return nil
 }

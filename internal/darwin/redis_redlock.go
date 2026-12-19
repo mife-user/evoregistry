@@ -18,6 +18,7 @@ import (
 const (
 	defaultRedisTimeout = 2 * time.Second
 	maxRESPBulkBytes    = 1 << 20 // 1 MiB RESP2 Bulk String 上限防 OOM
+	maxRESPLineBytes    = 64 * 1024
 	redlockUnlockScript = `if redis.call("get", KEYS[1]) == ARGV[1] then return redis.call("del", KEYS[1]) else return 0 end`
 )
 
@@ -40,11 +41,19 @@ func NewRedisRedlock(nodes []RedisNodeConfig) (*RedisRedlock, error) {
 	if len(nodes) == 0 {
 		return nil, errors.New("redis redlock requires at least 1 node")
 	}
+	seen := make(map[string]struct{}, len(nodes))
 	copied := make([]RedisNodeConfig, 0, len(nodes))
 	for _, n := range nodes {
-		if strings.TrimSpace(n.Addr) == "" {
+		addr := strings.TrimSpace(n.Addr)
+		if addr == "" {
 			return nil, errors.New("redis node addr cannot be empty")
 		}
+		key := fmt.Sprintf("%s#%d", strings.ToLower(addr), n.DB)
+		if _, dup := seen[key]; dup {
+			return nil, fmt.Errorf("duplicate redis redlock node %s (db=%d)", addr, n.DB)
+		}
+		seen[key] = struct{}{}
+		n.Addr = addr
 		copied = append(copied, n)
 	}
 	return &RedisRedlock{
@@ -64,7 +73,10 @@ func (r *RedisRedlock) TryAcquire(ctx context.Context, key string, ttl time.Dura
 		ttl = 5 * time.Second
 	}
 
-	token := newRedlockToken()
+	token, err := newRedlockToken()
+	if err != nil {
+		return nil, false, err
+	}
 	ttlMS := ttl.Milliseconds()
 	if ttlMS <= 0 {
 		ttlMS = 1
@@ -90,13 +102,13 @@ func (r *RedisRedlock) TryAcquire(ctx context.Context, key string, ttl time.Dura
 	}
 	wg.Wait()
 
-	var acquiredNodes []RedisNodeConfig
+	acquiredCount := 0
 	var nodeErrs []error
 	for _, out := range outcomes {
 		if out.err != nil {
 			nodeErrs = append(nodeErrs, out.err)
 		} else if out.ok {
-			acquiredNodes = append(acquiredNodes, out.node)
+			acquiredCount++
 		}
 	}
 
@@ -104,20 +116,31 @@ func (r *RedisRedlock) TryAcquire(ctx context.Context, key string, ttl time.Dura
 	drift := time.Duration(float64(ttl)*0.01) + 2*time.Millisecond
 	validity := ttl - elapsed - drift
 
-	if len(acquiredNodes) >= quorum && validity > 0 {
+	if acquiredCount >= quorum && validity > 0 {
+		nodesCopy := append([]RedisNodeConfig(nil), r.nodes...)
 		return &redlockLease{
 			redlock:   r,
 			key:       key,
 			token:     token,
-			nodes:     acquiredNodes,
+			nodes:     nodesCopy,
+			released:  make([]bool, len(nodesCopy)),
 			expiresAt: time.Now().UTC().Add(validity),
 		}, true, nil
 	}
 
-	// 未达成多数派或有效时间不足：立即回滚释放已抢占节点
-	for _, node := range acquiredNodes {
-		_ = r.unlockNode(context.Background(), node, key, token)
+	// 未达成多数派或有效时间不足：向全部节点并行回滚释放（防止 SET 响应超时但服务端已落锁）
+	rbCtx, rbCancel := context.WithTimeout(context.Background(), r.dialTimeout)
+	defer rbCancel()
+	var rbWG sync.WaitGroup
+	for _, node := range r.nodes {
+		rbWG.Add(1)
+		go func(n RedisNodeConfig) {
+			defer rbWG.Done()
+			_ = r.unlockNode(rbCtx, n, key, token)
+		}(node)
 	}
+	rbWG.Wait()
+
 	// 若因网络/鉴权故障导致可用节点数不足以达成多数派，返回明确错误而非误判为正常锁竞争
 	healthyNodes := len(r.nodes) - len(nodeErrs)
 	if healthyNodes < quorum && len(nodeErrs) > 0 {
@@ -190,25 +213,51 @@ type redlockLease struct {
 	token     string
 	nodes     []RedisNodeConfig
 	expiresAt time.Time
-	once      sync.Once
+
+	mu       sync.Mutex
+	released []bool
 }
 
 func (l *redlockLease) Key() string          { return l.key }
 func (l *redlockLease) ExpiresAt() time.Time { return l.expiresAt }
 
 func (l *redlockLease) Release(ctx context.Context) error {
-	var errs []error
-	l.once.Do(func() {
-		if ctx == nil {
-			ctx = context.Background()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	var pending []int
+	for i := range l.nodes {
+		if !l.released[i] {
+			pending = append(pending, i)
 		}
-		for _, n := range l.nodes {
-			if err := l.redlock.unlockNode(ctx, n, l.key, l.token); err != nil {
-				errs = append(errs, err)
-			}
+	}
+	if len(pending) == 0 {
+		return nil
+	}
+
+	errs := make([]error, len(pending))
+	var wg sync.WaitGroup
+	for pos, idx := range pending {
+		wg.Add(1)
+		go func(p, nodeIdx int) {
+			defer wg.Done()
+			errs[p] = l.redlock.unlockNode(ctx, l.nodes[nodeIdx], l.key, l.token)
+		}(pos, idx)
+	}
+	wg.Wait()
+
+	var joined []error
+	for pos, idx := range pending {
+		if errs[pos] == nil {
+			l.released[idx] = true
+		} else {
+			joined = append(joined, errs[pos])
 		}
-	})
-	return errors.Join(errs...)
+	}
+	return errors.Join(joined...)
 }
 
 type respConn struct {
@@ -248,16 +297,36 @@ func (c *respConn) do(ctx context.Context, args ...string) (respValue, error) {
 	return readRESPValue(c.r)
 }
 
+func readRESPLineBounded(r *bufio.Reader, maxBytes int) (string, error) {
+	var out []byte
+	for {
+		frag, err := r.ReadSlice('\n')
+		if len(frag) > 0 {
+			if len(frag) > maxBytes-len(out) {
+				return "", fmt.Errorf("resp protocol line exceeds maximum allowed size (%d bytes)", maxBytes)
+			}
+			out = append(out, frag...)
+		}
+		if err == nil {
+			return string(out), nil
+		}
+		if errors.Is(err, bufio.ErrBufferFull) {
+			continue
+		}
+		return "", err
+	}
+}
+
 func readRESPValue(r *bufio.Reader) (respValue, error) {
-	line, err := r.ReadString('\n')
+	line, err := readRESPLineBounded(r, maxRESPLineBytes)
 	if err != nil {
 		return respValue{}, err
 	}
-	if len(line) < 3 {
+	if len(line) < 3 || !strings.HasSuffix(line, "\r\n") {
 		return respValue{}, fmt.Errorf("malformed resp line %q", line)
 	}
 	kind := line[0]
-	body := strings.TrimRight(line[1:], "\r\n")
+	body := line[1 : len(line)-2]
 	switch kind {
 	case '+':
 		return respValue{kind: '+', str: body}, nil
@@ -293,10 +362,10 @@ func readRESPValue(r *bufio.Reader) (respValue, error) {
 	}
 }
 
-func newRedlockToken() string {
-	var raw [12]byte
+func newRedlockToken() (string, error) {
+	var raw [16]byte
 	if _, err := rand.Read(raw[:]); err != nil {
-		return fmt.Sprintf("rl-%d", time.Now().UnixNano())
+		return "", fmt.Errorf("generate redlock token: %w", err)
 	}
-	return hex.EncodeToString(raw[:])
+	return hex.EncodeToString(raw[:]), nil
 }

@@ -519,3 +519,56 @@ func TestBudgetGuardAndWorkerEnforcement(t *testing.T) {
 		t.Fatalf("expected Reserve allowed after zero settle rollback, got %v", err)
 	}
 }
+
+func TestRedisRedlockHardeningH302(t *testing.T) {
+	// 1. 拒绝重复节点配置 (addr+db)
+	if _, err := NewRedisRedlock([]RedisNodeConfig{
+		{Addr: "127.0.0.1:6379", DB: 0},
+		{Addr: " 127.0.0.1:6379 ", DB: 0},
+	}); err == nil {
+		t.Fatal("expected duplicate redis redlock node rejected")
+	}
+
+	// 2. readRESPLineBounded 限制行长与严格 CRLF
+	if _, err := readRESPLineBounded(bufio.NewReader(strings.NewReader("+"+strings.Repeat("X", maxRESPLineBytes+10)+"\r\n")), maxRESPLineBytes); err == nil {
+		t.Fatal("expected oversized RESP line rejected")
+	}
+	if _, err := readRESPValue(bufio.NewReader(strings.NewReader("+OK\n"))); err == nil {
+		t.Fatal("expected RESP line without CRLF rejected")
+	}
+
+	// 3. Release 失败后可重试（不再受 sync.Once 阻断）且向全部节点释放
+	n1 := startMockRedisNode(t, "127.0.0.1:6391", "")
+	n2 := startMockRedisNode(t, "127.0.0.1:6392", "")
+	n3 := startMockRedisNode(t, "127.0.0.1:6393", "")
+	defer n1.close()
+	defer n2.close()
+	defer n3.close()
+	rl, err := NewRedisRedlock([]RedisNodeConfig{
+		{Addr: "127.0.0.1:6391", DialContext: n1.dialContext},
+		{Addr: "127.0.0.1:6392", DialContext: n2.dialContext},
+		{Addr: "127.0.0.1:6393", DialContext: n3.dialContext},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lease, ok, err := rl.TryAcquire(context.Background(), "retry-key", 2*time.Second)
+	if err != nil || !ok {
+		t.Fatalf("acquire failed: ok=%v err=%v", ok, err)
+	}
+	n3.down.Store(true)
+	if err := lease.Release(context.Background()); err == nil {
+		t.Fatal("expected Release error while n3 is down")
+	}
+	// n3 恢复后重试 Release 应成功解锁 n3
+	n3.down.Store(false)
+	if err := lease.Release(context.Background()); err != nil {
+		t.Fatalf("expected retry Release to succeed after n3 recovery, got %v", err)
+	}
+	n3.mu.Lock()
+	_, stillHeld := n3.kv["retry-key"]
+	n3.mu.Unlock()
+	if stillHeld {
+		t.Fatal("expected retry-key released on recovered node n3")
+	}
+}

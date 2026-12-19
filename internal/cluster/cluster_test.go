@@ -700,4 +700,25 @@ func TestClusterFencedOutboxHardening(t *testing.T) {
 	if err := rs.UpdateApprovalCAS("approved", v1.ApprovalRequest{ID: "cl-apr-1", Status: ""}); err == nil {
 		t.Fatal("expected empty approval status rejected")
 	}
+
+	// 6. H3-01: PutRouteCAS & DeleteRouteWithOutbox over cluster RPC
+	rEvt := cloudevents.NewEvent(cloudevents.EventRouteBound, "router", "tool:clcas@stable", nil)
+	rt1, err := rs.PutRouteCAS(0, v1.AliasRoute{AliasURI: "tool:clcas@stable", ToolName: "tool:clcas", PrimaryHash: "h1", Mode: "direct"}, &rEvt, "cl-r1", 10*time.Second)
+	if err != nil || rt1.Version != 1 {
+		t.Fatalf("RemoteStore PutRouteCAS v1 failed: rt=%+v err=%v", rt1, err)
+	}
+	if _, err := rs.PutRouteCAS(0, rt1, nil, "", 0); !errors.Is(err, store.ErrRouteConflict) {
+		t.Fatalf("expected ErrRouteConflict via cluster RPC, got %v", err)
+	}
+	rt2, err := rs.PutRouteCAS(1, v1.AliasRoute{AliasURI: "tool:clcas@stable", ToolName: "tool:clcas", PrimaryHash: "h2", Mode: "direct"}, nil, "", 0)
+	if err != nil || rt2.Version != 2 {
+		t.Fatalf("RemoteStore PutRouteCAS v2 failed: rt=%+v err=%v", rt2, err)
+	}
+	delEvt := cloudevents.NewEvent(cloudevents.EventRouteRolledBack, "router", "tool:clcas@stable", nil)
+	if err := rs.DeleteRouteWithOutbox("tool:clcas@stable", &delEvt, "cl-del", 10*time.Second); err != nil {
+		t.Fatalf("RemoteStore DeleteRouteWithOutbox failed: %v", err)
+	}
+	if _, ok := rs.GetRoute("tool:clcas@stable"); ok {
+		t.Fatal("expected route deleted over cluster RPC")
+	}
 }

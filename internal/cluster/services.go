@@ -483,6 +483,77 @@ func (s *CoreService) Handler() http.Handler {
 		s.Router.SyncFromStore()
 		writeJSON(w, http.StatusOK, map[string]any{"status": "ok"})
 	})
+	mux.HandleFunc("PUT /v1/internal/store/routes/cas", func(w http.ResponseWriter, r *http.Request) {
+		if !authorizeBearer(w, r, s.cfg.InternalToken, s.cfg.AllowInsecureNoAuth) {
+			return
+		}
+		var req putRouteCASReq
+		if !decodeInternalJSON(w, r, &req) {
+			return
+		}
+		if strings.TrimSpace(req.Route.AliasURI) == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "route alias_uri is required"})
+			return
+		}
+		if req.ExpectedVersion < 0 || req.ClaimTTLMS < 0 {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "expected_version and claim_ttl_ms must be non-negative"})
+			return
+		}
+		casStore, ok := s.Store.(store.RouteCASStore)
+		if !ok {
+			writeJSON(w, http.StatusNotImplemented, map[string]any{"error": "store does not support PutRouteCAS"})
+			return
+		}
+		ttlMS := req.ClaimTTLMS
+		if ttlMS > maxOutboxClaimTTLMS {
+			ttlMS = maxOutboxClaimTTLMS
+		}
+		updated, err := casStore.PutRouteCAS(req.ExpectedVersion, req.Route, req.Outbox, req.ClaimOwner, time.Duration(ttlMS)*time.Millisecond)
+		if err != nil {
+			status := http.StatusInternalServerError
+			if errors.Is(err, store.ErrRouteConflict) {
+				status = http.StatusConflict
+			} else if strings.Contains(err.Error(), "required") || strings.Contains(err.Error(), "non-negative") || strings.Contains(err.Error(), "already exists") {
+				status = http.StatusBadRequest
+			}
+			writeJSON(w, status, map[string]any{"error": err.Error()})
+			return
+		}
+		s.Router.SyncFromStore()
+		writeJSON(w, http.StatusOK, updated)
+	})
+	mux.HandleFunc("POST /v1/internal/store/routes/delete", func(w http.ResponseWriter, r *http.Request) {
+		if !authorizeBearer(w, r, s.cfg.InternalToken, s.cfg.AllowInsecureNoAuth) {
+			return
+		}
+		var req deleteRouteOutboxReq
+		if !decodeInternalJSON(w, r, &req) {
+			return
+		}
+		if req.ClaimTTLMS < 0 {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "claim_ttl_ms must be non-negative"})
+			return
+		}
+		casStore, ok := s.Store.(store.RouteCASStore)
+		if !ok {
+			writeJSON(w, http.StatusNotImplemented, map[string]any{"error": "store does not support DeleteRouteWithOutbox"})
+			return
+		}
+		ttlMS := req.ClaimTTLMS
+		if ttlMS > maxOutboxClaimTTLMS {
+			ttlMS = maxOutboxClaimTTLMS
+		}
+		if err := casStore.DeleteRouteWithOutbox(req.AliasURI, req.Outbox, req.ClaimOwner, time.Duration(ttlMS)*time.Millisecond); err != nil {
+			status := http.StatusInternalServerError
+			if strings.Contains(err.Error(), "required") || strings.Contains(err.Error(), "already exists") {
+				status = http.StatusBadRequest
+			}
+			writeJSON(w, status, map[string]any{"error": err.Error()})
+			return
+		}
+		s.Router.SyncFromStore()
+		writeJSON(w, http.StatusOK, map[string]any{"status": "deleted"})
+	})
 	mux.HandleFunc("GET /v1/internal/store/routes", func(w http.ResponseWriter, r *http.Request) {
 		if !authorizeBearer(w, r, s.cfg.InternalToken, s.cfg.AllowInsecureNoAuth) {
 			return

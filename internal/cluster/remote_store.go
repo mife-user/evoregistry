@@ -229,6 +229,40 @@ func (s *RemoteStore) PutRoute(route v1.AliasRoute) error {
 	return err
 }
 
+func (s *RemoteStore) PutRouteCAS(expectedVersion int64, route v1.AliasRoute, outbox *cloudevents.Event, ownerToken string, ttl time.Duration) (v1.AliasRoute, error) {
+	if strings.TrimSpace(route.AliasURI) == "" {
+		return v1.AliasRoute{}, errors.New("route alias_uri is required")
+	}
+	var updated v1.AliasRoute
+	status, msg, err := s.caller.doJSON(context.Background(), http.MethodPut, "/v1/internal/store/routes/cas", putRouteCASReq{
+		ExpectedVersion: expectedVersion,
+		Route:           route,
+		Outbox:          outbox,
+		ClaimOwner:      strings.TrimSpace(ownerToken),
+		ClaimTTLMS:      durationToClaimTTLMS(ttl),
+	}, &updated)
+	if err != nil {
+		if status == http.StatusConflict {
+			return v1.AliasRoute{}, fmt.Errorf("%w: %s", store.ErrRouteConflict, msg)
+		}
+		return v1.AliasRoute{}, err
+	}
+	return updated, nil
+}
+
+func (s *RemoteStore) DeleteRouteWithOutbox(aliasURI string, outbox *cloudevents.Event, ownerToken string, ttl time.Duration) error {
+	if strings.TrimSpace(aliasURI) == "" {
+		return nil
+	}
+	_, _, err := s.caller.doJSON(context.Background(), http.MethodPost, "/v1/internal/store/routes/delete", deleteRouteOutboxReq{
+		AliasURI:   aliasURI,
+		Outbox:     outbox,
+		ClaimOwner: strings.TrimSpace(ownerToken),
+		ClaimTTLMS: durationToClaimTTLMS(ttl),
+	}, nil)
+	return err
+}
+
 func (s *RemoteStore) GetRoute(aliasURI string) (v1.AliasRoute, bool) {
 	rt, ok, err := s.GetRouteErr(aliasURI)
 	if err != nil || !ok {

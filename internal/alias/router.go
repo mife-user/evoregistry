@@ -2,8 +2,11 @@ package alias
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -14,6 +17,12 @@ import (
 	"github.com/evoregistry/evoregistry/internal/store"
 	v1 "github.com/evoregistry/evoregistry/pkg/api/v1"
 	"github.com/evoregistry/evoregistry/pkg/cloudevents"
+)
+
+const (
+	defaultRouteOutboxClaimTTL = 30 * time.Second
+	defaultRouteOutboxMaxRetry = 5
+	defaultRouteOutboxBackoff  = 5 * time.Second
 )
 
 // RouteDecision 是读路径无锁解析后返回的执行决策。
@@ -37,13 +46,35 @@ type Router struct {
 
 func NewRouter(st store.Store, bus events.EventBus) *Router {
 	r := &Router{store: st, bus: bus}
+	empty := make(map[string]v1.AliasRoute)
+	r.snapshot.Store(&empty)
 	r.SyncFromStore()
 	return r
+}
+
+func (r *Router) loadSnapshot() map[string]v1.AliasRoute {
+	ptr := r.snapshot.Load()
+	if ptr == nil || *ptr == nil {
+		return map[string]v1.AliasRoute{}
+	}
+	return *ptr
 }
 
 type routeStoreWithErr interface {
 	ListRoutesErr() ([]v1.AliasRoute, error)
 	GetRouteErr(aliasURI string) (v1.AliasRoute, bool, error)
+}
+
+type artifactStoreWithErr interface {
+	GetArtifactErr(contentHash string) (store.ArtifactRecord, bool, error)
+}
+
+func (r *Router) getArtifactLocked(contentHash string) (store.ArtifactRecord, bool, error) {
+	if as, ok := r.store.(artifactStoreWithErr); ok {
+		return as.GetArtifactErr(contentHash)
+	}
+	rec, exists := r.store.GetArtifact(contentHash)
+	return rec, exists, nil
 }
 
 func (r *Router) getLatestRouteLocked(aliasURI string) (v1.AliasRoute, bool, error) {
@@ -53,7 +84,7 @@ func (r *Router) getLatestRouteLocked(aliasURI string) (v1.AliasRoute, bool, err
 	if rt, ok := r.store.GetRoute(aliasURI); ok {
 		return rt, true, nil
 	}
-	m := *r.snapshot.Load()
+	m := r.loadSnapshot()
 	rt, ok := m[aliasURI]
 	return rt, ok, nil
 }
@@ -94,24 +125,93 @@ func (r *Router) RegisterSubscriptions(bus events.EventBus) {
 	bus.Subscribe(cloudevents.EventRouteUnquarantined, syncHandler)
 }
 
-func (r *Router) commitLocked(route v1.AliasRoute) error {
-	route.UpdatedAt = time.Now().UTC()
-	if err := r.store.PutRoute(route); err != nil {
-		return err
+func newRouteLeaseOwner() string {
+	var raw [16]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return fmt.Sprintf("router-%d", time.Now().UnixNano())
 	}
-	oldMap := *r.snapshot.Load()
+	return "router-" + hex.EncodeToString(raw[:])
+}
+
+func (r *Router) storeSnapshotLocked(route v1.AliasRoute) {
+	oldMap := r.loadSnapshot()
 	newMap := make(map[string]v1.AliasRoute, len(oldMap)+1)
 	for k, v := range oldMap {
 		newMap[k] = v
 	}
 	newMap[route.AliasURI] = route
 	r.snapshot.Store(&newMap)
-	return nil
+}
+
+func (r *Router) commitCASLocked(expectedVersion int64, route v1.AliasRoute, evt *cloudevents.Event) (v1.AliasRoute, string, bool, error) {
+	if casStore, ok := r.store.(store.RouteCASStore); ok {
+		var owner string
+		var outboxEvt *cloudevents.Event
+		if evt != nil && r.bus != nil {
+			owner = newRouteLeaseOwner()
+			outboxEvt = evt
+		} else if evt != nil {
+			outboxEvt = evt
+		}
+		persisted, err := casStore.PutRouteCAS(expectedVersion, route, outboxEvt, owner, defaultRouteOutboxClaimTTL)
+		if err != nil {
+			return v1.AliasRoute{}, "", false, err
+		}
+		r.storeSnapshotLocked(persisted)
+		return persisted, owner, outboxEvt != nil, nil
+	}
+	route.UpdatedAt = time.Now().UTC()
+	if route.Version <= 0 {
+		route.Version = expectedVersion + 1
+	} else {
+		route.Version = expectedVersion + 1
+	}
+	if err := r.store.PutRoute(route); err != nil {
+		return v1.AliasRoute{}, "", false, err
+	}
+	r.storeSnapshotLocked(route)
+	return route, "", false, nil
+}
+
+func (r *Router) publishRouteEvent(ctx context.Context, evt cloudevents.Event, owner string, inOutbox bool) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if inOutbox && owner != "" {
+		if fs, ok := r.store.(store.OutboxFencedStore); ok {
+			defer fs.ReleaseOutboxClaimOwned(evt.ID, owner)
+		}
+	}
+	if r.bus == nil {
+		return
+	}
+	if pubErr := r.bus.Publish(ctx, evt); pubErr == nil {
+		if inOutbox {
+			if markErr := r.store.MarkOutboxDispatched(evt.ID); markErr != nil {
+				slog.Warn("route outbox mark dispatched failed", "event_id", evt.ID, "error", markErr)
+			}
+		}
+		return
+	} else if inOutbox && ctx.Err() == nil {
+		nextAttempt := time.Now().UTC().Add(defaultRouteOutboxBackoff)
+		if fs, ok := r.store.(store.OutboxFencedStore); ok && owner != "" {
+			_, _ = fs.RecordOutboxFailureOwned(evt.ID, owner, pubErr.Error(), nextAttempt, defaultRouteOutboxMaxRetry)
+		} else {
+			_, _ = r.store.RecordOutboxFailure(evt.ID, pubErr.Error(), nextAttempt, defaultRouteOutboxMaxRetry)
+		}
+	}
 }
 
 // BindDirect 直接绑定或初始化语义别名至 100% 主版本。
 func (r *Router) BindDirect(aliasURI, toolName, primaryHash string, sideEffect v1.SideEffectLevel) (v1.AliasRoute, error) {
 	r.mu.Lock()
+	var expectedVer int64
+	if cur, ok, err := r.getLatestRouteLocked(aliasURI); err != nil {
+		r.mu.Unlock()
+		return v1.AliasRoute{}, err
+	} else if ok {
+		expectedVer = cur.Version
+	}
 	route := v1.AliasRoute{
 		AliasURI:     aliasURI,
 		ToolName:     toolName,
@@ -120,25 +220,27 @@ func (r *Router) BindDirect(aliasURI, toolName, primaryHash string, sideEffect v
 		CanaryWeight: 0,
 		SideEffect:   sideEffect,
 	}
-	err := r.commitLocked(route)
+	evt := cloudevents.NewEvent(
+		cloudevents.EventRouteBound,
+		"evoregistry://core/router",
+		aliasURI,
+		map[string]any{
+			"alias_uri":    aliasURI,
+			"tool_name":    toolName,
+			"primary_hash": primaryHash,
+			"mode":         route.Mode,
+		},
+	)
+	persisted, owner, inOutbox, err := r.commitCASLocked(expectedVer, route, &evt)
 	r.mu.Unlock()
 	if err != nil {
+		if errors.Is(err, store.ErrRouteConflict) {
+			r.SyncFromStore()
+		}
 		return v1.AliasRoute{}, err
 	}
-	if r.bus != nil {
-		_ = r.bus.Publish(context.Background(), cloudevents.NewEvent(
-			cloudevents.EventRouteBound,
-			"evoregistry://core/router",
-			aliasURI,
-			map[string]any{
-				"alias_uri":    aliasURI,
-				"tool_name":    toolName,
-				"primary_hash": primaryHash,
-				"mode":         route.Mode,
-			},
-		))
-	}
-	return route, nil
+	r.publishRouteEvent(context.Background(), evt, owner, inOutbox)
+	return persisted, nil
 }
 
 // Resolve 无锁解析语义别名，返回主目标与可选影子镜像目标。
@@ -149,7 +251,7 @@ func (r *Router) Resolve(aliasURI string) (RouteDecision, error) {
 
 // ResolveWithBucket 允许单测传入确定性分桶值 [0, 99] 验证分流权重。
 func (r *Router) ResolveWithBucket(aliasURI string, bucket uint64) (RouteDecision, error) {
-	m := *r.snapshot.Load()
+	m := r.loadSnapshot()
 	rt, ok := m[aliasURI]
 	if !ok {
 		return RouteDecision{}, fmt.Errorf("alias %q not registered", aliasURI)
@@ -225,12 +327,12 @@ func (r *Router) StartCandidateRollout(ctx context.Context, aliasURI, candidateH
 		return v1.AliasRoute{}, fmt.Errorf("alias %q not found", aliasURI)
 	}
 
+	expectedVer := rt.Version
 	oldPrimary := rt.PrimaryHash
 	oldMode := rt.Mode
 	rt.CandidateHash = candidateHash
 	switch {
 	case primaryHealthy:
-		// 场景 A：主版本健康，只读工具使用零风险异步影子镜像，写工具使用金丝雀分流
 		if rt.SideEffect == v1.SideEffectReadOnly {
 			rt.Mode = string(model.RouteModeShadowMirror)
 		} else {
@@ -238,7 +340,6 @@ func (r *Router) StartCandidateRollout(ctx context.Context, aliasURI, candidateH
 		}
 		rt.CanaryWeight = weight
 	case rt.FallbackHash != "" && rt.FallbackHash != rt.PrimaryHash:
-		// 场景 B：主版本已降级，但存在健康历史 fallback -> 立即切回 fallback 保活，再对候选版执行 5% 灰度
 		rt.PrimaryHash = rt.FallbackHash
 		if rt.SideEffect == v1.SideEffectReadOnly {
 			rt.Mode = string(model.RouteModeShadowMirror)
@@ -247,33 +348,32 @@ func (r *Router) StartCandidateRollout(ctx context.Context, aliasURI, candidateH
 		}
 		rt.CanaryWeight = weight
 	default:
-		// 场景 C：主版本已坏死且无任何健康 fallback -> 直接进入 probation 观察晋升态立即止血
 		rt.Mode = string(model.RouteModeProbation)
 		rt.CanaryWeight = 100
 	}
 
-	err = r.commitLocked(rt)
+	evt := cloudevents.NewEvent(
+		cloudevents.EventRouteBound,
+		"evoregistry://core/router",
+		aliasURI,
+		map[string]any{
+			"alias_uri":    aliasURI,
+			"tool_name":    rt.ToolName,
+			"primary_hash": rt.PrimaryHash,
+			"mode":         rt.Mode,
+			"notify_mcp":   rt.PrimaryHash != oldPrimary || (rt.Mode == string(model.RouteModeProbation) && oldMode == string(model.RouteModeQuarantinedOpen)),
+		},
+	)
+	persisted, owner, inOutbox, err := r.commitCASLocked(expectedVer, rt, &evt)
 	r.mu.Unlock()
 	if err != nil {
+		if errors.Is(err, store.ErrRouteConflict) {
+			r.SyncFromStore()
+		}
 		return v1.AliasRoute{}, err
 	}
-
-	// 通知多副本路由与订阅端同步（无论是否切换主指针，均需广播最新候选路由状态）
-	if r.bus != nil {
-		_ = r.bus.Publish(ctx, cloudevents.NewEvent(
-			cloudevents.EventRouteBound,
-			"evoregistry://core/router",
-			aliasURI,
-			map[string]any{
-				"alias_uri":    aliasURI,
-				"tool_name":    rt.ToolName,
-				"primary_hash": rt.PrimaryHash,
-				"mode":         rt.Mode,
-				"notify_mcp":   rt.PrimaryHash != oldPrimary || (rt.Mode == string(model.RouteModeProbation) && oldMode == string(model.RouteModeQuarantinedOpen)),
-			},
-		))
-	}
-	return rt, nil
+	r.publishRouteEvent(ctx, evt, owner, inOutbox)
+	return persisted, nil
 }
 
 // PromoteCandidate 将观察达标的候选哈希原子晋升为 100% PrimaryHash，旧版本记录为 FallbackHash。
@@ -292,32 +392,34 @@ func (r *Router) PromoteCandidate(ctx context.Context, aliasURI string) (v1.Alia
 		r.mu.Unlock()
 		return v1.AliasRoute{}, errors.New("no candidate hash to promote")
 	}
+	expectedVer := rt.Version
 	oldPrimary := rt.PrimaryHash
 	rt.FallbackHash = oldPrimary
 	rt.PrimaryHash = rt.CandidateHash
 	rt.CandidateHash = ""
 	rt.Mode = string(model.RouteModeDirect)
 	rt.CanaryWeight = 0
-	err = r.commitLocked(rt)
+	evt := cloudevents.NewEvent(
+		cloudevents.EventRoutePromoted,
+		"evoregistry://core/router",
+		aliasURI,
+		map[string]any{
+			"alias_uri":        aliasURI,
+			"new_primary_hash": rt.PrimaryHash,
+			"fallback_hash":    rt.FallbackHash,
+			"mode":             rt.Mode,
+		},
+	)
+	persisted, owner, inOutbox, err := r.commitCASLocked(expectedVer, rt, &evt)
 	r.mu.Unlock()
 	if err != nil {
+		if errors.Is(err, store.ErrRouteConflict) {
+			r.SyncFromStore()
+		}
 		return v1.AliasRoute{}, err
 	}
-
-	if r.bus != nil {
-		_ = r.bus.Publish(ctx, cloudevents.NewEvent(
-			cloudevents.EventRoutePromoted,
-			"evoregistry://core/router",
-			aliasURI,
-			map[string]any{
-				"alias_uri":        aliasURI,
-				"new_primary_hash": rt.PrimaryHash,
-				"fallback_hash":    rt.FallbackHash,
-				"mode":             rt.Mode,
-			},
-		))
-	}
-	return rt, nil
+	r.publishRouteEvent(ctx, evt, owner, inOutbox)
+	return persisted, nil
 }
 
 // InstantRollback 毫秒级熔断回滚：若有候选版正在灰度则清零回切主版；若处于无回退版秒崩则熔断打开转人工。
@@ -333,6 +435,7 @@ func (r *Router) InstantRollback(ctx context.Context, aliasURI, reason string) (
 		return v1.AliasRoute{}, fmt.Errorf("alias %q not found", aliasURI)
 	}
 
+	expectedVer := rt.Version
 	rolledBack := rt.CandidateHash
 	switch model.RouteMode(rt.Mode) {
 	case model.RouteModeShadowMirror, model.RouteModeCanarySplit:
@@ -358,27 +461,28 @@ func (r *Router) InstantRollback(ctx context.Context, aliasURI, reason string) (
 		}
 	}
 
-	err = r.commitLocked(rt)
+	evt := cloudevents.NewEvent(
+		cloudevents.EventRouteRolledBack,
+		"evoregistry://core/router",
+		aliasURI,
+		map[string]any{
+			"alias_uri":        aliasURI,
+			"rolled_back_hash": rolledBack,
+			"restored_hash":    rt.PrimaryHash,
+			"mode":             rt.Mode,
+			"reason":           reason,
+		},
+	)
+	persisted, owner, inOutbox, err := r.commitCASLocked(expectedVer, rt, &evt)
 	r.mu.Unlock()
 	if err != nil {
+		if errors.Is(err, store.ErrRouteConflict) {
+			r.SyncFromStore()
+		}
 		return v1.AliasRoute{}, err
 	}
-
-	if r.bus != nil {
-		_ = r.bus.Publish(ctx, cloudevents.NewEvent(
-			cloudevents.EventRouteRolledBack,
-			"evoregistry://core/router",
-			aliasURI,
-			map[string]any{
-				"alias_uri":        aliasURI,
-				"rolled_back_hash": rolledBack,
-				"restored_hash":    rt.PrimaryHash,
-				"mode":             rt.Mode,
-				"reason":           reason,
-			},
-		))
-	}
-	return rt, nil
+	r.publishRouteEvent(ctx, evt, owner, inOutbox)
+	return persisted, nil
 }
 
 // ListRoutes 返回当前路由快照列表。
@@ -408,7 +512,11 @@ func (r *Router) Unquarantine(ctx context.Context, aliasURI, targetHash, approve
 	if strings.TrimSpace(targetHash) == "" {
 		targetHash = rt.PrimaryHash
 	}
-	artRec, exists := r.store.GetArtifact(targetHash)
+	artRec, exists, artErr := r.getArtifactLocked(targetHash)
+	if artErr != nil {
+		r.mu.Unlock()
+		return v1.AliasRoute{}, artErr
+	}
 	if !exists {
 		r.mu.Unlock()
 		return v1.AliasRoute{}, fmt.Errorf("target artifact %s not found", targetHash)
@@ -422,31 +530,33 @@ func (r *Router) Unquarantine(ctx context.Context, aliasURI, targetHash, approve
 		return v1.AliasRoute{}, fmt.Errorf("target artifact %s belongs to %q, expected %q", targetHash, artRec.Artifact.Name, rt.ToolName)
 	}
 
+	expectedVer := rt.Version
 	rt.PrimaryHash = targetHash
 	rt.CandidateHash = ""
 	rt.Mode = string(model.RouteModeDirect)
 	rt.CanaryWeight = 0
-	if err := r.commitLocked(rt); err != nil {
-		r.mu.Unlock()
+	evt := cloudevents.NewEvent(
+		cloudevents.EventRouteUnquarantined,
+		"evoregistry://core/router",
+		aliasURI,
+		map[string]any{
+			"alias_uri":   aliasURI,
+			"target_hash": targetHash,
+			"approver":    approver,
+			"reason":      reason,
+			"mode":        rt.Mode,
+		},
+	)
+	persisted, owner, inOutbox, err := r.commitCASLocked(expectedVer, rt, &evt)
+	r.mu.Unlock()
+	if err != nil {
+		if errors.Is(err, store.ErrRouteConflict) {
+			r.SyncFromStore()
+		}
 		return v1.AliasRoute{}, err
 	}
-	r.mu.Unlock()
-
-	if r.bus != nil {
-		_ = r.bus.Publish(ctx, cloudevents.NewEvent(
-			cloudevents.EventRouteUnquarantined,
-			"evoregistry://core/router",
-			aliasURI,
-			map[string]any{
-				"alias_uri":   aliasURI,
-				"target_hash": targetHash,
-				"approver":    approver,
-				"reason":      reason,
-				"mode":        rt.Mode,
-			},
-		))
-	}
-	return rt, nil
+	r.publishRouteEvent(ctx, evt, owner, inOutbox)
+	return persisted, nil
 }
 
 // DeleteRoute 原子删除语义别名路由并刷新无锁快照。
@@ -454,12 +564,32 @@ func (r *Router) DeleteRoute(ctx context.Context, aliasURI string) error {
 	if strings.TrimSpace(aliasURI) == "" {
 		return errors.New("alias_uri is required")
 	}
+	evt := cloudevents.NewEvent(
+		cloudevents.EventRouteRolledBack,
+		"evoregistry://core/router",
+		aliasURI,
+		map[string]any{
+			"alias_uri": aliasURI,
+			"deleted":   true,
+		},
+	)
 	r.mu.Lock()
-	if err := r.store.DeleteRoute(aliasURI); err != nil {
-		r.mu.Unlock()
-		return err
+	var owner string
+	inOutbox := false
+	if casStore, ok := r.store.(store.RouteCASStore); ok {
+		owner = newRouteLeaseOwner()
+		if err := casStore.DeleteRouteWithOutbox(aliasURI, &evt, owner, defaultRouteOutboxClaimTTL); err != nil {
+			r.mu.Unlock()
+			return err
+		}
+		inOutbox = true
+	} else {
+		if err := r.store.DeleteRoute(aliasURI); err != nil {
+			r.mu.Unlock()
+			return err
+		}
 	}
-	oldMap := *r.snapshot.Load()
+	oldMap := r.loadSnapshot()
 	newMap := make(map[string]v1.AliasRoute, len(oldMap))
 	for k, v := range oldMap {
 		if k == aliasURI {
@@ -470,17 +600,7 @@ func (r *Router) DeleteRoute(ctx context.Context, aliasURI string) error {
 	r.snapshot.Store(&newMap)
 	r.mu.Unlock()
 
-	if r.bus != nil {
-		_ = r.bus.Publish(ctx, cloudevents.NewEvent(
-			cloudevents.EventRouteRolledBack,
-			"evoregistry://core/router",
-			aliasURI,
-			map[string]any{
-				"alias_uri": aliasURI,
-				"deleted":   true,
-			},
-		))
-	}
+	r.publishRouteEvent(ctx, evt, owner, inOutbox)
 	return nil
 }
 
@@ -515,7 +635,11 @@ func (r *Router) UpdateRoutePolicy(ctx context.Context, aliasURI, mode string, c
 	if candidateHashPtr != nil {
 		cand := strings.TrimSpace(*candidateHashPtr)
 		if cand != "" {
-			artRec, exists := r.store.GetArtifact(cand)
+			artRec, exists, artErr := r.getArtifactLocked(cand)
+			if artErr != nil {
+				r.mu.Unlock()
+				return v1.AliasRoute{}, artErr
+			}
 			if !exists {
 				r.mu.Unlock()
 				return v1.AliasRoute{}, fmt.Errorf("candidate artifact %s not found", cand)
@@ -531,34 +655,36 @@ func (r *Router) UpdateRoutePolicy(ctx context.Context, aliasURI, mode string, c
 		}
 		rt.CandidateHash = cand
 	}
+	expectedVer := rt.Version
 	rt.Mode = mode
 	rt.CanaryWeight = canaryWeight
-	if err := r.commitLocked(rt); err != nil {
-		r.mu.Unlock()
+	evt := cloudevents.NewEvent(
+		cloudevents.EventRouteBound,
+		"evoregistry://core/router",
+		aliasURI,
+		map[string]any{
+			"alias_uri":     aliasURI,
+			"tool_name":     rt.ToolName,
+			"primary_hash":  rt.PrimaryHash,
+			"mode":          rt.Mode,
+			"canary_weight": rt.CanaryWeight,
+		},
+	)
+	persisted, owner, inOutbox, err := r.commitCASLocked(expectedVer, rt, &evt)
+	r.mu.Unlock()
+	if err != nil {
+		if errors.Is(err, store.ErrRouteConflict) {
+			r.SyncFromStore()
+		}
 		return v1.AliasRoute{}, err
 	}
-	r.mu.Unlock()
-
-	if r.bus != nil {
-		_ = r.bus.Publish(ctx, cloudevents.NewEvent(
-			cloudevents.EventRouteBound,
-			"evoregistry://core/router",
-			aliasURI,
-			map[string]any{
-				"alias_uri":     aliasURI,
-				"tool_name":     rt.ToolName,
-				"primary_hash":  rt.PrimaryHash,
-				"mode":          rt.Mode,
-				"canary_weight": rt.CanaryWeight,
-			},
-		))
-	}
-	return rt, nil
+	r.publishRouteEvent(ctx, evt, owner, inOutbox)
+	return persisted, nil
 }
 
 // FindAliasByTool 查找指定工具对应的主稳定别名。
 func (r *Router) FindAliasByTool(toolName string) (v1.AliasRoute, bool) {
-	m := *r.snapshot.Load()
+	m := r.loadSnapshot()
 	for _, rt := range m {
 		if rt.ToolName == toolName {
 			return rt, true

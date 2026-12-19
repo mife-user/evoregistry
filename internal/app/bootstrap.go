@@ -1350,7 +1350,7 @@ func (a *Application) Handler() http.Handler {
 		}
 		rt, err := a.Router.BindDirect(aliasURI, toolName, primaryHash, sideEffect)
 		if err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			writeJSON(w, routeErrStatus(err), map[string]any{"error": err.Error()})
 			return
 		}
 		if mode := strings.TrimSpace(req.Mode); (mode != "" && mode != string(model.RouteModeDirect)) || req.CanaryWeight != 0 || strings.TrimSpace(req.CandidateHash) != "" {
@@ -1364,7 +1364,7 @@ func (a *Application) Handler() http.Handler {
 			}
 			rt, err = a.Router.UpdateRoutePolicy(r.Context(), aliasURI, mode, req.CanaryWeight, candPtr)
 			if err != nil {
-				writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+				writeJSON(w, routeErrStatus(err), map[string]any{"error": err.Error()})
 				return
 			}
 		}
@@ -1404,7 +1404,7 @@ func (a *Application) Handler() http.Handler {
 		}
 		rt, err := a.Router.UpdateRoutePolicy(r.Context(), strings.TrimSpace(req.AliasURI), strings.TrimSpace(req.Mode), req.CanaryWeight, req.CandidateHash)
 		if err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			writeJSON(w, routeErrStatus(err), map[string]any{"error": err.Error()})
 			return
 		}
 		a.recordAudit(p, authz.ExtractNamespace(rt.ToolName), "route.update", rt.AliasURI, "allowed", map[string]any{
@@ -1655,7 +1655,7 @@ func (a *Application) Handler() http.Handler {
 		}
 		rt, err := a.Router.PromoteCandidate(r.Context(), req.AliasURI)
 		if err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			writeJSON(w, routeErrStatus(err), map[string]any{"error": err.Error()})
 			return
 		}
 		writeJSON(w, http.StatusOK, rt)
@@ -1697,7 +1697,7 @@ func (a *Application) Handler() http.Handler {
 			)
 		}
 		if err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			writeJSON(w, routeErrStatus(err), map[string]any{"error": err.Error()})
 			return
 		}
 		writeJSON(w, http.StatusOK, rt)
@@ -2301,7 +2301,7 @@ func (a *Application) Handler() http.Handler {
 				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": internalErr.Error()})
 				return
 			}
-			writeJSON(w, http.StatusBadRequest, map[string]any{"error": routeErr.Error()})
+			writeJSON(w, routeErrStatus(routeErr), map[string]any{"error": routeErr.Error()})
 			return
 		}
 
@@ -2532,7 +2532,7 @@ func (a *Application) Handler() http.Handler {
 		}
 		rt, err := a.Router.Unquarantine(r.Context(), req.AliasURI, req.TargetHash, approver, req.Reason)
 		if err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			writeJSON(w, routeErrStatus(err), map[string]any{"error": err.Error()})
 			return
 		}
 		if !a.recordAuditStrict(w, p, routeNS, "route.unquarantine", req.AliasURI, "allowed", map[string]any{
@@ -3052,6 +3052,13 @@ func (a *Application) callerPrincipal(r *http.Request) authz.Principal {
 		}
 	}
 	return authz.Principal{ID: "unknown"}
+}
+
+func routeErrStatus(err error) int {
+	if errors.Is(err, store.ErrRouteConflict) {
+		return http.StatusConflict
+	}
+	return http.StatusBadRequest
 }
 
 func authErrStatus(err error) int {

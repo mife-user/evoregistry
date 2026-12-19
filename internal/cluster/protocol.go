@@ -64,6 +64,23 @@ type recordAttestationReq struct {
 	Attestation   v1.Attestation      `json:"attestation"`
 }
 
+// putRouteCASReq 是 PUT /v1/internal/store/routes/cas 的请求体。
+type putRouteCASReq struct {
+	ExpectedVersion int64              `json:"expected_version"`
+	Route           v1.AliasRoute      `json:"route"`
+	Outbox          *cloudevents.Event `json:"outbox,omitempty"`
+	ClaimOwner      string             `json:"claim_owner,omitempty"`
+	ClaimTTLMS      int64              `json:"claim_ttl_ms,omitempty"`
+}
+
+// deleteRouteOutboxReq 是 POST /v1/internal/store/routes/delete 的请求体。
+type deleteRouteOutboxReq struct {
+	AliasURI   string             `json:"alias_uri"`
+	Outbox     *cloudevents.Event `json:"outbox,omitempty"`
+	ClaimOwner string             `json:"claim_owner,omitempty"`
+	ClaimTTLMS int64              `json:"claim_ttl_ms,omitempty"`
+}
+
 // executeToolReq 是 POST /v1/execute 的请求体。
 type executeToolReq struct {
 	Artifact v1.ToolArtifact `json:"artifact"`

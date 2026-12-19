@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/url"
 	"strconv"
@@ -28,6 +29,7 @@ const (
 	defaultNATSPublishTO     = 5 * time.Second
 	defaultNATSReconnectWait = 300 * time.Millisecond
 	maxNATSPayloadBytes      = 8 << 20 // 8 MiB 单消息上限防 OOM
+	maxNATSLineBytes         = 64 * 1024
 )
 
 // NATSConfig 配置纯 Go MIT NATS Core / JetStream 事件总线。
@@ -53,6 +55,11 @@ type natsSubscription struct {
 	subject    string
 	queueGroup string
 	handler    HandlerFunc
+}
+
+type inboxEntry struct {
+	sid string
+	ch  chan []byte
 }
 
 type natsServerInfo struct {
@@ -81,17 +88,18 @@ type NATSBus struct {
 	useTLS        bool
 	subjectPrefix string
 
-	mu         sync.RWMutex
-	subs       []natsSubscription
-	recent     []cloudevents.Event
-	maxKeep    int
-	inboxes    map[string]chan []byte
-	nextSID    atomic.Int64
-	closed      bool
-	closeCtx    context.Context
-	closeCancel context.CancelFunc
-	closeOnce   sync.Once
-	dispatchCh  chan natsIncoming
+	mu           sync.RWMutex
+	subs         []natsSubscription
+	recent       []cloudevents.Event
+	maxKeep      int
+	inboxes      map[string]inboxEntry
+	nextSID      atomic.Int64
+	droppedCount atomic.Int64
+	closed       bool
+	closeCtx     context.Context
+	closeCancel  context.CancelFunc
+	closeOnce    sync.Once
+	dispatchCh   chan natsIncoming
 
 	connMu sync.Mutex
 	nc     net.Conn
@@ -129,8 +137,8 @@ func NewNATSBus(cfg NATSConfig) (*NATSBus, error) {
 	if prefix == "" {
 		prefix = defaultNATSSubjectPrefix
 	}
-	if strings.ContainsAny(prefix, " \t\r\n") {
-		return nil, errors.New("invalid nats subject_prefix: whitespace not allowed")
+	if !isValidNATSLiteralSubject(prefix) {
+		return nil, errors.New("invalid nats subject_prefix")
 	}
 	if strings.ContainsAny(cfg.QueueGroup, " \t\r\n") {
 		return nil, errors.New("invalid nats queue_group: whitespace not allowed")
@@ -155,7 +163,7 @@ func NewNATSBus(cfg NATSConfig) (*NATSBus, error) {
 		useTLS:        scheme == "tls",
 		subjectPrefix: prefix,
 		maxKeep:       cfg.MaxKeep,
-		inboxes:       make(map[string]chan []byte),
+		inboxes:       make(map[string]inboxEntry),
 		closeCtx:      closeCtx,
 		closeCancel:   closeCancel,
 		dispatchCh:    make(chan natsIncoming, 512),
@@ -192,6 +200,52 @@ func NewNATSBus(cfg NATSConfig) (*NATSBus, error) {
 	return b, nil
 }
 
+// DroppedCount 返回因慢消费者队列满载而被丢弃的事件总数。
+func (b *NATSBus) DroppedCount() int64 {
+	return b.droppedCount.Load()
+}
+
+func readNATSLineBounded(br *bufio.Reader, maxBytes int) (string, error) {
+	var out []byte
+	for {
+		frag, err := br.ReadSlice('\n')
+		if len(frag) > 0 {
+			if len(frag) > maxBytes-len(out) {
+				return "", fmt.Errorf("nats protocol line exceeds maximum allowed size (%d bytes)", maxBytes)
+			}
+			out = append(out, frag...)
+		}
+		if err == nil {
+			return string(out), nil
+		}
+		if errors.Is(err, bufio.ErrBufferFull) {
+			continue
+		}
+		return "", err
+	}
+}
+
+func (b *NATSBus) writeWithTimeoutLocked(fn func(bw *bufio.Writer) error) error {
+	if b.nc == nil || b.bw == nil {
+		return errors.New("nats disconnected")
+	}
+	dl := time.Now().Add(b.cfg.PublishTimeout)
+	_ = b.nc.SetWriteDeadline(dl)
+	err := fn(b.bw)
+	if err == nil {
+		err = b.bw.Flush()
+	}
+	_ = b.nc.SetWriteDeadline(time.Time{})
+	if err != nil {
+		// 写超时或半帧失败时立即关闭并清空连接，触发 ioLoop 重连避免协议流错位
+		_ = b.nc.Close()
+		b.nc = nil
+		b.bw = nil
+		return err
+	}
+	return nil
+}
+
 func (b *NATSBus) dialAndHandshake(ctx context.Context) (net.Conn, *bufio.Reader, *bufio.Writer, error) {
 	dialCtx, cancel := context.WithTimeout(ctx, b.cfg.ConnectTimeout)
 	defer cancel()
@@ -211,7 +265,7 @@ func (b *NATSBus) dialAndHandshake(ctx context.Context) (net.Conn, *bufio.Reader
 	defer func() { _ = nc.SetDeadline(time.Time{}) }()
 
 	br := bufio.NewReaderSize(nc, 16*1024)
-	line, err := br.ReadString('\n')
+	line, err := readNATSLineBounded(br, maxNATSLineBytes)
 	if err != nil {
 		cleanup()
 		return nil, nil, nil, fmt.Errorf("nats read INFO: %w", err)
@@ -272,7 +326,7 @@ func (b *NATSBus) dialAndHandshake(ctx context.Context) (net.Conn, *bufio.Reader
 	}
 
 	for {
-		resp, err := br.ReadString('\n')
+		resp, err := readNATSLineBounded(br, maxNATSLineBytes)
 		if err != nil {
 			cleanup()
 			return nil, nil, nil, fmt.Errorf("nats handshake wait PONG: %w", err)
@@ -317,12 +371,29 @@ func (b *NATSBus) ensureStream(ctx context.Context) error {
 	return nil
 }
 
-func (b *NATSBus) subjectForEvent(eventType string) (string, error) {
-	if strings.TrimSpace(eventType) == "" || strings.ContainsAny(eventType, " \t\r\n") {
-		return "", fmt.Errorf("invalid event type for nats subject: %q", eventType)
+func isValidNATSLiteralSubject(s string) bool {
+	if s == "" || strings.ContainsAny(s, " \t\r\n*>") {
+		return false
 	}
+	if strings.HasPrefix(s, ".") || strings.HasSuffix(s, ".") || strings.Contains(s, "..") {
+		return false
+	}
+	return true
+}
+
+func (b *NATSBus) publishSubjectForEvent(eventType string) (string, error) {
+	if !isValidNATSLiteralSubject(eventType) {
+		return "", fmt.Errorf("invalid event type for nats publish subject: %q", eventType)
+	}
+	return b.subjectPrefix + "." + eventType, nil
+}
+
+func (b *NATSBus) subscribeSubjectForEvent(eventType string) (string, error) {
 	if eventType == "*" {
 		return b.subjectPrefix + ".>", nil
+	}
+	if !isValidNATSLiteralSubject(eventType) {
+		return "", fmt.Errorf("invalid event type for nats subscribe subject: %q", eventType)
 	}
 	return b.subjectPrefix + "." + eventType, nil
 }
@@ -332,7 +403,7 @@ func (b *NATSBus) Subscribe(eventType string, handler HandlerFunc) {
 	if handler == nil {
 		return
 	}
-	subj, err := b.subjectForEvent(eventType)
+	subj, err := b.subscribeSubjectForEvent(eventType)
 	if err != nil {
 		return
 	}
@@ -359,19 +430,16 @@ func (b *NATSBus) Subscribe(eventType string, handler HandlerFunc) {
 func (b *NATSBus) sendSub(sub natsSubscription) error {
 	b.connMu.Lock()
 	defer b.connMu.Unlock()
-	if b.bw == nil {
-		return errors.New("nats connection not ready")
-	}
 	var line string
 	if sub.queueGroup != "" {
 		line = fmt.Sprintf("SUB %s %s %s\r\n", sub.subject, sub.queueGroup, sub.sid)
 	} else {
 		line = fmt.Sprintf("SUB %s %s\r\n", sub.subject, sub.sid)
 	}
-	if _, err := b.bw.WriteString(line); err != nil {
+	return b.writeWithTimeoutLocked(func(bw *bufio.Writer) error {
+		_, err := bw.WriteString(line)
 		return err
-	}
-	return b.bw.Flush()
+	})
 }
 
 // Publish 将 CloudEvent 发布到 NATS（JetStream 模式等待 PubAck，确保 Outbox 可靠投递）。
@@ -386,7 +454,7 @@ func (b *NATSBus) Publish(ctx context.Context, evt cloudevents.Event) error {
 		return errors.New("nats bus closed")
 	}
 
-	subj, err := b.subjectForEvent(evt.Type)
+	subj, err := b.publishSubjectForEvent(evt.Type)
 	if err != nil {
 		return err
 	}
@@ -429,9 +497,6 @@ func sanitizeHeaderValue(s string) string {
 func (b *NATSBus) writeHPUB(subject, replyTo, hdr string, payload []byte) error {
 	b.connMu.Lock()
 	defer b.connMu.Unlock()
-	if b.bw == nil {
-		return errors.New("nats disconnected")
-	}
 	hdrLen := len(hdr)
 	totalLen := hdrLen + len(payload)
 	var cmd string
@@ -440,19 +505,19 @@ func (b *NATSBus) writeHPUB(subject, replyTo, hdr string, payload []byte) error 
 	} else {
 		cmd = fmt.Sprintf("HPUB %s %d %d\r\n", subject, hdrLen, totalLen)
 	}
-	if _, err := b.bw.WriteString(cmd); err != nil {
+	return b.writeWithTimeoutLocked(func(bw *bufio.Writer) error {
+		if _, err := bw.WriteString(cmd); err != nil {
+			return err
+		}
+		if _, err := bw.WriteString(hdr); err != nil {
+			return err
+		}
+		if _, err := bw.Write(payload); err != nil {
+			return err
+		}
+		_, err := bw.WriteString("\r\n")
 		return err
-	}
-	if _, err := b.bw.WriteString(hdr); err != nil {
-		return err
-	}
-	if _, err := b.bw.Write(payload); err != nil {
-		return err
-	}
-	if _, err := b.bw.WriteString("\r\n"); err != nil {
-		return err
-	}
-	return b.bw.Flush()
+	})
 }
 
 func (b *NATSBus) requestRaw(ctx context.Context, subject string, payload []byte) ([]byte, error) {
@@ -469,7 +534,7 @@ func (b *NATSBus) requestWithHeaders(ctx context.Context, subject, hdr string, p
 		b.mu.Unlock()
 		return nil, errors.New("nats bus closed")
 	}
-	b.inboxes[inbox] = ch
+	b.inboxes[inbox] = inboxEntry{sid: sid, ch: ch}
 	b.mu.Unlock()
 
 	defer func() {
@@ -477,22 +542,18 @@ func (b *NATSBus) requestWithHeaders(ctx context.Context, subject, hdr string, p
 		delete(b.inboxes, inbox)
 		b.mu.Unlock()
 		b.connMu.Lock()
-		if b.bw != nil {
-			_, _ = fmt.Fprintf(b.bw, "UNSUB %s\r\n", sid)
-			_ = b.bw.Flush()
-		}
+		_ = b.writeWithTimeoutLocked(func(bw *bufio.Writer) error {
+			_, err := fmt.Fprintf(bw, "UNSUB %s\r\n", sid)
+			return err
+		})
 		b.connMu.Unlock()
 	}()
 
 	b.connMu.Lock()
-	if b.bw == nil {
-		b.connMu.Unlock()
-		return nil, errors.New("nats disconnected")
-	}
-	_, err := fmt.Fprintf(b.bw, "SUB %s %s\r\n", inbox, sid)
-	if err == nil {
-		err = b.bw.Flush()
-	}
+	err := b.writeWithTimeoutLocked(func(bw *bufio.Writer) error {
+		_, wErr := fmt.Fprintf(bw, "SUB %s %s\r\n", inbox, sid)
+		return wErr
+	})
 	b.connMu.Unlock()
 	if err != nil {
 		return nil, err
@@ -502,20 +563,16 @@ func (b *NATSBus) requestWithHeaders(ctx context.Context, subject, hdr string, p
 		err = b.writeHPUB(subject, inbox, hdr, payload)
 	} else {
 		b.connMu.Lock()
-		if b.bw == nil {
-			b.connMu.Unlock()
-			return nil, errors.New("nats disconnected")
-		}
-		_, err = fmt.Fprintf(b.bw, "PUB %s %s %d\r\n", subject, inbox, len(payload))
-		if err == nil {
-			_, err = b.bw.Write(payload)
-		}
-		if err == nil {
-			_, err = b.bw.WriteString("\r\n")
-		}
-		if err == nil {
-			err = b.bw.Flush()
-		}
+		err = b.writeWithTimeoutLocked(func(bw *bufio.Writer) error {
+			if _, wErr := fmt.Fprintf(bw, "PUB %s %s %d\r\n", subject, inbox, len(payload)); wErr != nil {
+				return wErr
+			}
+			if _, wErr := bw.Write(payload); wErr != nil {
+				return wErr
+			}
+			_, wErr := bw.WriteString("\r\n")
+			return wErr
+		})
 		b.connMu.Unlock()
 	}
 	if err != nil {
@@ -567,6 +624,10 @@ func (b *NATSBus) ioLoop(nc net.Conn, br *bufio.Reader) {
 			b.mu.RLock()
 			closed := b.closed
 			subsCopy := append([]natsSubscription(nil), b.subs...)
+			inboxesCopy := make(map[string]string, len(b.inboxes))
+			for subj, entry := range b.inboxes {
+				inboxesCopy[subj] = entry.sid
+			}
 			b.mu.RUnlock()
 			if closed {
 				_ = newNC.Close()
@@ -579,19 +640,31 @@ func (b *NATSBus) ioLoop(nc net.Conn, br *bufio.Reader) {
 				_ = newNC.Close()
 				return
 			}
-			for _, sub := range subsCopy {
-				var line string
-				if sub.queueGroup != "" {
-					line = fmt.Sprintf("SUB %s %s %s\r\n", sub.subject, sub.queueGroup, sub.sid)
-				} else {
-					line = fmt.Sprintf("SUB %s %s\r\n", sub.subject, sub.sid)
-				}
-				_, _ = newBW.WriteString(line)
-			}
-			_ = newBW.Flush()
 			b.nc = newNC
 			b.bw = newBW
+			resubErr := b.writeWithTimeoutLocked(func(bw *bufio.Writer) error {
+				for _, sub := range subsCopy {
+					var line string
+					if sub.queueGroup != "" {
+						line = fmt.Sprintf("SUB %s %s %s\r\n", sub.subject, sub.queueGroup, sub.sid)
+					} else {
+						line = fmt.Sprintf("SUB %s %s\r\n", sub.subject, sub.sid)
+					}
+					if _, wErr := bw.WriteString(line); wErr != nil {
+						return wErr
+					}
+				}
+				for inbox, sid := range inboxesCopy {
+					if _, wErr := fmt.Fprintf(bw, "SUB %s %s\r\n", inbox, sid); wErr != nil {
+						return wErr
+					}
+				}
+				return nil
+			})
 			b.connMu.Unlock()
+			if resubErr != nil {
+				continue
+			}
 			nc = newNC
 			br = newBR
 			break
@@ -606,7 +679,7 @@ func (b *NATSBus) readLoop(br *bufio.Reader) error {
 			return nil
 		default:
 		}
-		line, err := br.ReadString('\n')
+		line, err := readNATSLineBounded(br, maxNATSLineBytes)
 		if err != nil {
 			return err
 		}
@@ -614,14 +687,14 @@ func (b *NATSBus) readLoop(br *bufio.Reader) error {
 		switch {
 		case trimmed == "PING":
 			b.connMu.Lock()
-			if b.bw != nil {
-				_, _ = b.bw.WriteString("PONG\r\n")
-				_ = b.bw.Flush()
-			}
+			_ = b.writeWithTimeoutLocked(func(bw *bufio.Writer) error {
+				_, wErr := bw.WriteString("PONG\r\n")
+				return wErr
+			})
 			b.connMu.Unlock()
 		case trimmed == "PONG" || trimmed == "+OK" || strings.HasPrefix(trimmed, "INFO "):
 		case strings.HasPrefix(trimmed, "-ERR"):
-			// 服务端报错不断开除非连接中断
+			slog.Warn("nats server returned error", "message", trimmed)
 		case strings.HasPrefix(trimmed, "MSG "):
 			if err := b.handleMSG(br, strings.TrimPrefix(trimmed, "MSG "), false); err != nil {
 				return err
@@ -636,7 +709,7 @@ func (b *NATSBus) readLoop(br *bufio.Reader) error {
 
 func (b *NATSBus) handleMSG(br *bufio.Reader, argsLine string, hasHeaders bool) error {
 	fields := strings.Fields(argsLine)
-	if (!hasHeaders && len(fields) < 3) || (hasHeaders && len(fields) < 4) {
+	if (!hasHeaders && len(fields) != 3 && len(fields) != 4) || (hasHeaders && len(fields) != 4 && len(fields) != 5) {
 		return fmt.Errorf("nats malformed MSG header: %q", argsLine)
 	}
 	subject := fields[0]
@@ -662,17 +735,20 @@ func (b *NATSBus) handleMSG(br *bufio.Reader, argsLine string, hasHeaders bool) 
 	if _, err := io.ReadFull(br, buf); err != nil {
 		return err
 	}
+	if buf[totalLen] != '\r' || buf[totalLen+1] != '\n' {
+		return errors.New("nats malformed MSG terminator")
+	}
 	payload := buf[hdrLen:totalLen]
 
 	// 1. 优先路由到请求-响应 inbox
 	b.mu.RLock()
-	inboxCh, isInbox := b.inboxes[subject]
+	entry, isInbox := b.inboxes[subject]
 	b.mu.RUnlock()
 	if isInbox {
 		cp := make([]byte, len(payload))
 		copy(cp, payload)
 		select {
-		case inboxCh <- cp:
+		case entry.ch <- cp:
 		default:
 		}
 		return nil
@@ -688,7 +764,8 @@ func (b *NATSBus) handleMSG(br *bufio.Reader, argsLine string, hasHeaders bool) 
 	case b.dispatchCh <- natsIncoming{event: evt}:
 	case <-b.closeCtx.Done():
 	default:
-		// 慢消费者保护：避免 dispatchCh 满载阻塞 readLoop 导致 PING/PONG 心跳超时
+		n := b.droppedCount.Add(1)
+		slog.Warn("nats dispatch queue full; dropping event", "event_id", evt.ID, "event_type", evt.Type, "dropped_total", n)
 	}
 	return nil
 }
@@ -712,10 +789,19 @@ func (b *NATSBus) dispatchLoop() {
 				if b.closeCtx.Err() != nil {
 					return
 				}
-				_ = h(b.closeCtx, item.event)
+				b.invokeHandlerSafe(h, item.event)
 			}
 		}
 	}
+}
+
+func (b *NATSBus) invokeHandlerSafe(h HandlerFunc, evt cloudevents.Event) {
+	defer func() {
+		if r := recover(); r != nil {
+			slog.Error("nats subscriber handler panicked", "event_id", evt.ID, "event_type", evt.Type, "panic", r)
+		}
+	}()
+	_ = h(b.closeCtx, evt)
 }
 
 func (b *NATSBus) appendRecent(evt cloudevents.Event) {
@@ -755,6 +841,8 @@ func (b *NATSBus) Close() error {
 		b.connMu.Lock()
 		if b.nc != nil {
 			_ = b.nc.Close()
+			b.nc = nil
+			b.bw = nil
 		}
 		b.connMu.Unlock()
 	})
@@ -763,7 +851,7 @@ func (b *NATSBus) Close() error {
 }
 
 func newInboxSubject() string {
-	var raw [8]byte
+	var raw [16]byte
 	if _, err := rand.Read(raw[:]); err != nil {
 		return fmt.Sprintf("_INBOX.%d", time.Now().UnixNano())
 	}

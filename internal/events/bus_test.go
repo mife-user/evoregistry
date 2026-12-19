@@ -590,3 +590,73 @@ type roundTripFunc func(*http.Request) (*http.Response, error)
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
 	return f(r)
 }
+
+func TestNATSBusHardeningH302(t *testing.T) {
+	// 1. readNATSLineBounded 超限拒绝
+	if _, err := readNATSLineBounded(bufio.NewReader(strings.NewReader(strings.Repeat("A", 128)+"\n")), 64); err == nil {
+		t.Fatal("expected oversized NATS protocol line rejected")
+	}
+
+	// 2. publishSubjectForEvent 拦截通配符与空段；subscribeSubjectForEvent 允许 "*"
+	bus := &NATSBus{
+		cfg:           NATSConfig{PublishTimeout: 50 * time.Millisecond},
+		subjectPrefix: "evo.events",
+		inboxes:       make(map[string]inboxEntry),
+		closeCtx:      context.Background(),
+		dispatchCh:    make(chan natsIncoming, 1),
+	}
+	for _, bad := range []string{"", "*", "a.*.b", "a.>", "a..b", ".a", "a.", "a b"} {
+		if _, err := bus.publishSubjectForEvent(bad); err == nil {
+			t.Fatalf("expected publishSubjectForEvent(%q) rejected", bad)
+		}
+	}
+	if got, err := bus.subscribeSubjectForEvent("*"); err != nil || got != "evo.events.>" {
+		t.Fatalf("expected subscribe wildcard accepted, got %q err=%v", got, err)
+	}
+
+	// 3. handleMSG 拒绝缺失 \r\n 尾分隔符的帧
+	badFrame := "evo.events.test 1 4\r\nabcdXX"
+	br := bufio.NewReader(strings.NewReader(badFrame))
+	line, err := readNATSLineBounded(br, maxNATSLineBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := bus.handleMSG(br, strings.TrimSpace(line), false); err == nil {
+		t.Fatal("expected handleMSG to reject frame without trailing CRLF")
+	}
+
+	// 4. 慢消费者丢消息计数
+	evtJSON, _ := json.Marshal(cloudevents.NewEvent("io.evoregistry.test", "src", "s1", nil))
+	msgBody := string(evtJSON) + "\r\n"
+	argsLine := fmt.Sprintf("evo.events.io.evoregistry.test 1 %d", len(evtJSON))
+	if err := bus.handleMSG(bufio.NewReader(strings.NewReader(msgBody)), argsLine, false); err != nil {
+		t.Fatalf("first handleMSG failed: %v", err)
+	}
+	if err := bus.handleMSG(bufio.NewReader(strings.NewReader(msgBody)), argsLine, false); err != nil {
+		t.Fatalf("second handleMSG failed: %v", err)
+	}
+	if bus.DroppedCount() != 1 {
+		t.Fatalf("expected DroppedCount=1 when dispatchCh cap=1 overflows, got %d", bus.DroppedCount())
+	}
+
+	// 5. invokeHandlerSafe 捕获 panic
+	bus.invokeHandlerSafe(func(_ context.Context, _ cloudevents.Event) error {
+		panic("boom handler")
+	}, cloudevents.Event{ID: "p1", Type: "t"})
+
+	// 6. writeWithTimeoutLocked 写超时立即关断连接避免 connMu 死锁
+	c1, c2 := net.Pipe()
+	defer c2.Close()
+	bus.nc = c1
+	bus.bw = bufio.NewWriter(c1)
+	bus.connMu.Lock()
+	wErr := bus.writeWithTimeoutLocked(func(bw *bufio.Writer) error {
+		_, err := bw.WriteString("PING\r\n")
+		return err
+	})
+	ncAfter := bus.nc
+	bus.connMu.Unlock()
+	if wErr == nil || ncAfter != nil {
+		t.Fatalf("expected write timeout to error and clear conn, err=%v nc=%v", wErr, ncAfter)
+	}
+}

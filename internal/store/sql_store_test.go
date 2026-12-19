@@ -321,9 +321,53 @@ func (c *stubConn) ExecContext(_ context.Context, query string, args []driver.Na
 		_ = json.Unmarshal([]byte(args[6].Value.(string)), &ap)
 		c.state.approvals[ap.ID] = ap
 		return driver.RowsAffected(1), nil
+	case strings.HasPrefix(q, "UPDATE alias_routes SET"):
+		uri := args[8].Value.(string)
+		wantVer := args[9].Value.(int64)
+		cur, ok := c.state.routes[uri]
+		if !ok || cur.Version != wantVer {
+			return driver.RowsAffected(0), nil
+		}
+		c.state.routes[uri] = v1.AliasRoute{
+			AliasURI:      uri,
+			ToolName:      args[0].Value.(string),
+			PrimaryHash:   args[1].Value.(string),
+			CandidateHash: args[2].Value.(string),
+			FallbackHash:  args[3].Value.(string),
+			Mode:          args[4].Value.(string),
+			CanaryWeight:  int(args[5].Value.(int64)),
+			SideEffect:    v1.SideEffectLevel(args[6].Value.(string)),
+			Version:       cur.Version + 1,
+			UpdatedAt:     args[7].Value.(time.Time),
+		}
+		return driver.RowsAffected(1), nil
 	case strings.HasPrefix(q, "INSERT INTO alias_routes"):
+		uri := args[0].Value.(string)
+		if strings.Contains(q, "DO NOTHING") {
+			if _, exists := c.state.routes[uri]; exists {
+				return driver.RowsAffected(0), nil
+			}
+			rt := v1.AliasRoute{
+				AliasURI:      uri,
+				ToolName:      args[1].Value.(string),
+				PrimaryHash:   args[2].Value.(string),
+				CandidateHash: args[3].Value.(string),
+				FallbackHash:  args[4].Value.(string),
+				Mode:          args[5].Value.(string),
+				CanaryWeight:  int(args[6].Value.(int64)),
+				SideEffect:    v1.SideEffectLevel(args[7].Value.(string)),
+				Version:       1,
+				UpdatedAt:     args[8].Value.(time.Time),
+			}
+			c.state.routes[uri] = rt
+			return driver.RowsAffected(1), nil
+		}
+		nextVer := args[8].Value.(int64)
+		if cur, exists := c.state.routes[uri]; exists {
+			nextVer = cur.Version + 1
+		}
 		rt := v1.AliasRoute{
-			AliasURI:      args[0].Value.(string),
+			AliasURI:      uri,
 			ToolName:      args[1].Value.(string),
 			PrimaryHash:   args[2].Value.(string),
 			CandidateHash: args[3].Value.(string),
@@ -331,9 +375,10 @@ func (c *stubConn) ExecContext(_ context.Context, query string, args []driver.Na
 			Mode:          args[5].Value.(string),
 			CanaryWeight:  int(args[6].Value.(int64)),
 			SideEffect:    v1.SideEffectLevel(args[7].Value.(string)),
-			UpdatedAt:     args[8].Value.(time.Time),
+			Version:       nextVer,
+			UpdatedAt:     args[9].Value.(time.Time),
 		}
-		c.state.routes[rt.AliasURI] = rt
+		c.state.routes[uri] = rt
 		return driver.RowsAffected(1), nil
 	case strings.HasPrefix(q, "INSERT INTO forensic_snapshots"):
 		var inPayload map[string]any
@@ -409,7 +454,11 @@ func (c *stubConn) QueryContext(_ context.Context, query string, args []driver.N
 		}
 		var rows [][]driver.Value
 		if c.state.pgColsPresent {
-			rows = append(rows, []driver.Value{"claimed_until"}, []driver.Value{"claimed_by"})
+			if strings.Contains(q, "alias_routes") {
+				rows = append(rows, []driver.Value{"version"})
+			} else {
+				rows = append(rows, []driver.Value{"claimed_until"}, []driver.Value{"claimed_by"})
+			}
 		}
 		return &stubRows{cols: []string{"column_name"}, rows: rows}, nil
 	case strings.HasPrefix(q, "SELECT content_hash FROM artifacts WHERE content_hash"):
@@ -436,21 +485,21 @@ func (c *stubConn) QueryContext(_ context.Context, query string, args []driver.N
 			rows = append(rows, []driver.Value{r.artJSON, r.state, r.updatedAt})
 		}
 		return &stubRows{cols: []string{"artifact_json", "state", "updated_at"}, rows: rows}, nil
-	case strings.HasPrefix(q, "SELECT alias_uri, tool_name, primary_hash, candidate_hash, fallback_hash, mode, canary_weight, side_effect_level, updated_at FROM alias_routes WHERE alias_uri"):
+	case strings.HasPrefix(q, "SELECT alias_uri, tool_name, primary_hash, candidate_hash, fallback_hash, mode, canary_weight, side_effect_level, version, updated_at FROM alias_routes WHERE alias_uri"):
 		uri := args[0].Value.(string)
 		if r, ok := c.state.routes[uri]; ok {
 			return &stubRows{
-				cols: []string{"alias_uri", "tool_name", "primary_hash", "candidate_hash", "fallback_hash", "mode", "canary_weight", "side_effect_level", "updated_at"},
-				rows: [][]driver.Value{{r.AliasURI, r.ToolName, r.PrimaryHash, nil, nil, r.Mode, int64(r.CanaryWeight), string(r.SideEffect), r.UpdatedAt}},
+				cols: []string{"alias_uri", "tool_name", "primary_hash", "candidate_hash", "fallback_hash", "mode", "canary_weight", "side_effect_level", "version", "updated_at"},
+				rows: [][]driver.Value{{r.AliasURI, r.ToolName, r.PrimaryHash, r.CandidateHash, r.FallbackHash, r.Mode, int64(r.CanaryWeight), string(r.SideEffect), r.Version, r.UpdatedAt}},
 			}, nil
 		}
-		return &stubRows{cols: []string{"alias_uri", "tool_name", "primary_hash", "candidate_hash", "fallback_hash", "mode", "canary_weight", "side_effect_level", "updated_at"}}, nil
-	case strings.HasPrefix(q, "SELECT alias_uri, tool_name, primary_hash, candidate_hash, fallback_hash, mode, canary_weight, side_effect_level, updated_at FROM alias_routes"):
+		return &stubRows{cols: []string{"alias_uri", "tool_name", "primary_hash", "candidate_hash", "fallback_hash", "mode", "canary_weight", "side_effect_level", "version", "updated_at"}}, nil
+	case strings.HasPrefix(q, "SELECT alias_uri, tool_name, primary_hash, candidate_hash, fallback_hash, mode, canary_weight, side_effect_level, version, updated_at FROM alias_routes"):
 		var rows [][]driver.Value
 		for _, r := range c.state.routes {
-			rows = append(rows, []driver.Value{r.AliasURI, r.ToolName, r.PrimaryHash, r.CandidateHash, r.FallbackHash, r.Mode, int64(r.CanaryWeight), string(r.SideEffect), r.UpdatedAt})
+			rows = append(rows, []driver.Value{r.AliasURI, r.ToolName, r.PrimaryHash, r.CandidateHash, r.FallbackHash, r.Mode, int64(r.CanaryWeight), string(r.SideEffect), r.Version, r.UpdatedAt})
 		}
-		return &stubRows{cols: []string{"alias_uri", "tool_name", "primary_hash", "candidate_hash", "fallback_hash", "mode", "canary_weight", "side_effect_level", "updated_at"}, rows: rows}, nil
+		return &stubRows{cols: []string{"alias_uri", "tool_name", "primary_hash", "candidate_hash", "fallback_hash", "mode", "canary_weight", "side_effect_level", "version", "updated_at"}, rows: rows}, nil
 	case strings.HasPrefix(q, "SELECT incident_id, tool_name, failed_hash, error_signature, redacted_input_json, error_type, stack_trace, http_exchange_json, captured_at FROM forensic_snapshots"):
 		var rows [][]driver.Value
 		for _, row := range c.state.snapshots {
@@ -1094,5 +1143,36 @@ func TestH207SQLStoreContextCASAttestationAndPGMigration(t *testing.T) {
 	}
 	if _, err := pgStore.ListApprovalsContext(canceledCtx); err == nil {
 		t.Fatal("expected canceled context error from ListApprovalsContext")
+	}
+
+	// 5. H3-01: PutRouteCAS 乐观锁与原子 Outbox + DeleteRouteWithOutbox
+	rEvt1 := cloudevents.NewEvent(cloudevents.EventRouteBound, "router", "tool:cas@stable", nil)
+	rt1, err := pgStore.PutRouteCAS(0, v1.AliasRoute{AliasURI: "tool:cas@stable", ToolName: "tool:cas", PrimaryHash: "h1", Mode: "direct"}, &rEvt1, "rt-owner-1", time.Second)
+	if err != nil || rt1.Version != 1 {
+		t.Fatalf("PutRouteCAS insert failed: rt=%+v err=%v", rt1, err)
+	}
+	if _, err := pgStore.PutRouteCAS(0, v1.AliasRoute{AliasURI: "tool:cas@stable", ToolName: "tool:cas", PrimaryHash: "h-dup", Mode: "direct"}, nil, "", 0); !errors.Is(err, ErrRouteConflict) {
+		t.Fatalf("expected ErrRouteConflict on duplicate insert CAS, got %v", err)
+	}
+	rEvt2 := cloudevents.NewEvent(cloudevents.EventRoutePromoted, "router", "tool:cas@stable", nil)
+	rt2, err := pgStore.PutRouteCAS(1, v1.AliasRoute{AliasURI: "tool:cas@stable", ToolName: "tool:cas", PrimaryHash: "h2", FallbackHash: "h1", Mode: "direct"}, &rEvt2, "rt-owner-2", time.Second)
+	if err != nil || rt2.Version != 2 {
+		t.Fatalf("PutRouteCAS update v1->v2 failed: rt=%+v err=%v", rt2, err)
+	}
+	if _, err := pgStore.PutRouteCAS(1, v1.AliasRoute{AliasURI: "tool:cas@stable", ToolName: "tool:cas", PrimaryHash: "h-stale", Mode: "direct"}, nil, "", 0); !errors.Is(err, ErrRouteConflict) {
+		t.Fatalf("expected ErrRouteConflict on stale version 1 CAS, got %v", err)
+	}
+	if _, ok := pgStore.GetOutbox(rEvt2.ID); !ok {
+		t.Fatal("expected atomic outbox event created alongside PutRouteCAS")
+	}
+	delEvt := cloudevents.NewEvent(cloudevents.EventRouteRolledBack, "router", "tool:cas@stable", nil)
+	if err := pgStore.DeleteRouteWithOutbox("tool:cas@stable", &delEvt, "rt-del", time.Second); err != nil {
+		t.Fatalf("DeleteRouteWithOutbox failed: %v", err)
+	}
+	if _, ok := pgStore.GetRoute("tool:cas@stable"); ok {
+		t.Fatal("expected route deleted by DeleteRouteWithOutbox")
+	}
+	if _, ok := pgStore.GetOutbox(delEvt.ID); !ok {
+		t.Fatal("expected delete outbox event persisted")
 	}
 }

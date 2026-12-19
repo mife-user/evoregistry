@@ -438,3 +438,85 @@ func TestMemoryWALH204LargeFrameCorruptionAndDeepCopy(t *testing.T) {
 		t.Fatal("expected readLineBounded to reject line exceeding maxBytes")
 	}
 }
+
+func TestMemoryWALFencedOutboxAndCloneHardening(t *testing.T) {
+	walPath := filepath.Join(t.TempDir(), "fenced.wal")
+	st, err := NewMemoryWALStoreWithOptions(walPath, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	evt := cloudevents.NewEvent(cloudevents.EventArtifactDraftCreated, "test", "sha256:fw1", nil)
+	art := v1.ToolArtifact{
+		Name:            "tool:fw1",
+		ContentHash:     "sha256:fw1",
+		ActorRole:       v1.ActorHuman,
+		CreatedBy:       "human:alice",
+		SideEffectLevel: v1.SideEffectReadOnly,
+	}
+	if err := st.PutArtifactWithOutboxClaim(ArtifactRecord{Artifact: art, State: model.ArtifactDraft}, &evt, "owner-a", 80*time.Millisecond); err != nil {
+		t.Fatalf("PutArtifactWithOutboxClaim: %v", err)
+	}
+	if st.TryClaimOutboxOwned(evt.ID, "owner-b", time.Second) {
+		t.Fatal("owner-b must not steal active pre-claim lease")
+	}
+	st.ReleaseOutboxClaimOwned(evt.ID, "owner-b")
+	if st.TryClaimOutboxOwned(evt.ID, "owner-b", time.Second) {
+		t.Fatal("owner-b release must not clear owner-a lease")
+	}
+	time.Sleep(100 * time.Millisecond)
+	if !st.TryClaimOutboxOwned(evt.ID, "owner-b", time.Second) {
+		t.Fatal("owner-b should acquire expired lease")
+	}
+	st.ReleaseOutboxClaimOwned(evt.ID, "owner-a")
+	if st.TryClaimOutboxOwned(evt.ID, "owner-a", time.Second) {
+		t.Fatal("stale owner-a must not release owner-b lease")
+	}
+
+	// clone.go: 非 nil 空切片保持非 nil，且扩展类型深拷贝隔离
+	if got := cloneSlice([]string{}); got == nil || len(got) != 0 {
+		t.Fatalf("expected non-nil empty slice preserved, got nil=%v len=%d", got == nil, len(got))
+	}
+	if got := cloneSlice([]string(nil)); got != nil {
+		t.Fatalf("expected nil slice preserved, got %#v", got)
+	}
+	origBytes := []byte("abc")
+	origInts := []int64{1, 2}
+	origBools := []bool{true, false}
+	origMaps := []map[string]any{{"k": "v"}}
+	origStrMaps := []map[string]string{{"sk": "sv"}}
+	origMapSlices := map[string][]string{"tags": {"a", "b"}}
+	src := map[string]any{
+		"bytes":      origBytes,
+		"ints":       origInts,
+		"bools":      origBools,
+		"maps":       origMaps,
+		"str_maps":   origStrMaps,
+		"map_slices": origMapSlices,
+	}
+	cloned := cloneAnyMap(src)
+	origBytes[0] = 'Z'
+	origInts[0] = 99
+	origBools[0] = false
+	origMaps[0]["k"] = "mut"
+	origStrMaps[0]["sk"] = "mut"
+	origMapSlices["tags"][0] = "mut"
+
+	if string(cloned["bytes"].([]byte)) != "abc" {
+		t.Fatalf("bytes slice mutated: %q", cloned["bytes"].([]byte))
+	}
+	if cloned["ints"].([]int64)[0] != 1 {
+		t.Fatalf("int64 slice mutated: %v", cloned["ints"])
+	}
+	if cloned["bools"].([]bool)[0] != true {
+		t.Fatalf("bool slice mutated: %v", cloned["bools"])
+	}
+	if cloned["maps"].([]map[string]any)[0]["k"] != "v" {
+		t.Fatalf("[]map[string]any mutated: %v", cloned["maps"])
+	}
+	if cloned["str_maps"].([]map[string]string)[0]["sk"] != "sv" {
+		t.Fatalf("[]map[string]string mutated: %v", cloned["str_maps"])
+	}
+	if cloned["map_slices"].(map[string][]string)["tags"][0] != "a" {
+		t.Fatalf("map[string][]string mutated: %v", cloned["map_slices"])
+	}
+}

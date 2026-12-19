@@ -88,3 +88,17 @@ type Store interface {
 	ListApprovals() []v1.ApprovalRequest
 	DeleteApproval(id string) error
 }
+
+// OutboxFencedStore 为支持 Fencing Token（ownerToken）与事务内原子预占的存储扩展契约。
+// 保留 Store 接口向后兼容性；ledger.Service 与 OutboxRelay 优先走此接口消除跨副本误释租约与先 Claim 后 Insert 失效。
+type OutboxFencedStore interface {
+	TryClaimOutboxOwned(eventID, ownerToken string, ttl time.Duration) bool
+	ReleaseOutboxClaimOwned(eventID, ownerToken string)
+	PutArtifactWithOutboxClaim(rec ArtifactRecord, outbox *cloudevents.Event, ownerToken string, ttl time.Duration) error
+	UpdateArtifactStateWithOutboxClaim(contentHash string, to model.ArtifactState, att *v1.Attestation, outbox *cloudevents.Event, ownerToken string, ttl time.Duration) (ArtifactRecord, error)
+}
+
+type outboxLease struct {
+	owner string
+	until time.Time
+}

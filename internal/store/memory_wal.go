@@ -46,7 +46,7 @@ type MemoryWALStore struct {
 	vcr          map[string]v1.VCRCassette
 	approvals    map[string]v1.ApprovalRequest
 	outbox       map[string]OutboxRecord
-	outboxLeases map[string]time.Time // 纯内存租约：防止即时发送与后台补偿并发双发，重启后自动失效以便补偿
+	outboxLeases map[string]outboxLease // 纯内存租约（带 Fencing Token）：防止即时发送与后台补偿并发双发，重启后自动失效以便补偿
 }
 
 // NewMemoryWALStore 创建存储实例；walPath 为空时运行在纯内存模式（默认开启 fsync）。
@@ -68,7 +68,7 @@ func NewMemoryWALStoreWithOptions(walPath string, disableFsync bool) (*MemoryWAL
 		vcr:          make(map[string]v1.VCRCassette),
 		approvals:    make(map[string]v1.ApprovalRequest),
 		outbox:       make(map[string]OutboxRecord),
-		outboxLeases: make(map[string]time.Time),
+		outboxLeases: make(map[string]outboxLease),
 	}
 	if walPath != "" {
 		if err := os.MkdirAll(filepath.Dir(walPath), 0o755); err != nil {
@@ -449,6 +449,10 @@ func (s *MemoryWALStore) applyWALEntryLocked(e walEntry, seenAttestations map[st
 }
 
 func (s *MemoryWALStore) PutArtifact(rec ArtifactRecord, outbox *cloudevents.Event) error {
+	return s.PutArtifactWithOutboxClaim(rec, outbox, "", 0)
+}
+
+func (s *MemoryWALStore) PutArtifactWithOutboxClaim(rec ArtifactRecord, outbox *cloudevents.Event, ownerToken string, ttl time.Duration) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if _, exists := s.artifacts[rec.Artifact.ContentHash]; exists {
@@ -477,6 +481,9 @@ func (s *MemoryWALStore) PutArtifact(rec ArtifactRecord, outbox *cloudevents.Eve
 	s.artifacts[stored.Artifact.ContentHash] = stored
 	if ob != nil {
 		s.outbox[ob.Event.ID] = *ob
+		if tok := strings.TrimSpace(ownerToken); tok != "" && ttl > 0 {
+			s.outboxLeases[ob.Event.ID] = outboxLease{owner: tok, until: now.Add(ttl)}
+		}
 	}
 	return nil
 }
@@ -505,6 +512,10 @@ func (s *MemoryWALStore) ListArtifacts() []ArtifactRecord {
 }
 
 func (s *MemoryWALStore) UpdateArtifactState(contentHash string, to model.ArtifactState, att *v1.Attestation, outbox *cloudevents.Event) (ArtifactRecord, error) {
+	return s.UpdateArtifactStateWithOutboxClaim(contentHash, to, att, outbox, "", 0)
+}
+
+func (s *MemoryWALStore) UpdateArtifactStateWithOutboxClaim(contentHash string, to model.ArtifactState, att *v1.Attestation, outbox *cloudevents.Event, ownerToken string, ttl time.Duration) (ArtifactRecord, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	rec, ok := s.artifacts[contentHash]
@@ -550,6 +561,9 @@ func (s *MemoryWALStore) UpdateArtifactState(contentHash string, to model.Artifa
 	}
 	if ob != nil {
 		s.outbox[ob.Event.ID] = *ob
+		if tok := strings.TrimSpace(ownerToken); tok != "" && ttl > 0 {
+			s.outboxLeases[ob.Event.ID] = outboxLease{owner: tok, until: now.Add(ttl)}
+		}
 	}
 	return cloneArtifactRecord(updated), nil
 }
@@ -752,7 +766,7 @@ func (s *MemoryWALStore) ListPendingOutbox(now time.Time) []OutboxRecord {
 		if o.Status != OutboxStatusPending {
 			continue
 		}
-		if until, leased := s.outboxLeases[o.Event.ID]; leased && until.After(now) {
+		if lease, leased := s.outboxLeases[o.Event.ID]; leased && lease.until.After(now) {
 			continue
 		}
 		if o.NextAttemptAt != nil && o.NextAttemptAt.After(now) {
@@ -770,7 +784,11 @@ func (s *MemoryWALStore) ListPendingOutbox(now time.Time) []OutboxRecord {
 }
 
 func (s *MemoryWALStore) TryClaimOutbox(eventID string, ttl time.Duration) bool {
-	if eventID == "" {
+	return s.TryClaimOutboxOwned(eventID, "__legacy__", ttl)
+}
+
+func (s *MemoryWALStore) TryClaimOutboxOwned(eventID, ownerToken string, ttl time.Duration) bool {
+	if eventID == "" || strings.TrimSpace(ownerToken) == "" {
 		return false
 	}
 	if ttl <= 0 {
@@ -779,15 +797,15 @@ func (s *MemoryWALStore) TryClaimOutbox(eventID string, ttl time.Duration) bool 
 	now := time.Now().UTC()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for id, u := range s.outboxLeases {
-		if !u.After(now) {
+	for id, l := range s.outboxLeases {
+		if !l.until.After(now) {
 			delete(s.outboxLeases, id)
 		}
 	}
-	if until, ok := s.outboxLeases[eventID]; ok && until.After(now) {
+	if l, ok := s.outboxLeases[eventID]; ok && l.until.After(now) {
 		return false
 	}
-	s.outboxLeases[eventID] = now.Add(ttl)
+	s.outboxLeases[eventID] = outboxLease{owner: strings.TrimSpace(ownerToken), until: now.Add(ttl)}
 	return true
 }
 
@@ -797,6 +815,18 @@ func (s *MemoryWALStore) ReleaseOutboxClaim(eventID string) {
 	}
 	s.mu.Lock()
 	delete(s.outboxLeases, eventID)
+	s.mu.Unlock()
+}
+
+func (s *MemoryWALStore) ReleaseOutboxClaimOwned(eventID, ownerToken string) {
+	if eventID == "" || strings.TrimSpace(ownerToken) == "" {
+		return
+	}
+	tok := strings.TrimSpace(ownerToken)
+	s.mu.Lock()
+	if l, ok := s.outboxLeases[eventID]; ok && l.owner == tok {
+		delete(s.outboxLeases, eventID)
+	}
 	s.mu.Unlock()
 }
 

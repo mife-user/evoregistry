@@ -464,6 +464,36 @@ func TestEmbeddedStoreLockNonMonotonicSeqAndDeadLetterMonotonicity(t *testing.T)
 	if err := stF2.Compact(); err == nil {
 		t.Fatal("expected Compact rejected when store is tainted")
 	}
+
+	// 6. EmbeddedStore fenced outbox pre-claim & owner-checked release
+	fencedDir := t.TempDir()
+	stFO, err := NewEmbeddedStore(EmbeddedConfig{DataDir: fencedDir, DisableFsync: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stFO.Close()
+	evtFO := cloudevents.NewEvent(cloudevents.EventArtifactDraftCreated, "test", "sha256:efo1", nil)
+	if err := stFO.PutArtifactWithOutboxClaim(ArtifactRecord{
+		Artifact: v1.ToolArtifact{ContentHash: "sha256:efo1", Name: "tool:efo1", CreatedAt: time.Now().UTC()},
+		State:    model.ArtifactDraft,
+	}, &evtFO, "emb-a", 80*time.Millisecond); err != nil {
+		t.Fatalf("EmbeddedStore PutArtifactWithOutboxClaim: %v", err)
+	}
+	if stFO.TryClaimOutboxOwned(evtFO.ID, "emb-b", time.Second) {
+		t.Fatal("emb-b must not claim active pre-claim lease")
+	}
+	stFO.ReleaseOutboxClaimOwned(evtFO.ID, "emb-b")
+	if stFO.TryClaimOutboxOwned(evtFO.ID, "emb-b", time.Second) {
+		t.Fatal("emb-b release must not clear emb-a lease")
+	}
+	time.Sleep(100 * time.Millisecond)
+	if !stFO.TryClaimOutboxOwned(evtFO.ID, "emb-b", time.Second) {
+		t.Fatal("emb-b should take over expired lease")
+	}
+	stFO.ReleaseOutboxClaimOwned(evtFO.ID, "emb-a")
+	if stFO.TryClaimOutboxOwned(evtFO.ID, "emb-a", time.Second) {
+		t.Fatal("stale emb-a must not release emb-b lease")
+	}
 }
 
 func mustJSON(v any) json.RawMessage {

@@ -18,15 +18,19 @@ const maxInternalBodyBytes = 2 << 20 // 2 MiB
 
 // putArtifactReq 是 POST /v1/internal/store/artifacts 的请求体。
 type putArtifactReq struct {
-	Record store.ArtifactRecord `json:"record"`
-	Outbox *cloudevents.Event   `json:"outbox,omitempty"`
+	Record     store.ArtifactRecord `json:"record"`
+	Outbox     *cloudevents.Event   `json:"outbox,omitempty"`
+	ClaimOwner string               `json:"claim_owner,omitempty"`
+	ClaimTTLMS int64                `json:"claim_ttl_ms,omitempty"`
 }
 
 // updateArtifactStateReq 是 POST /v1/internal/store/artifacts/{hash}/state 的请求体。
 type updateArtifactStateReq struct {
-	To     model.ArtifactState `json:"to"`
-	Att    *v1.Attestation     `json:"attestation,omitempty"`
-	Outbox *cloudevents.Event  `json:"outbox,omitempty"`
+	To         model.ArtifactState `json:"to"`
+	Att        *v1.Attestation     `json:"attestation,omitempty"`
+	Outbox     *cloudevents.Event  `json:"outbox,omitempty"`
+	ClaimOwner string              `json:"claim_owner,omitempty"`
+	ClaimTTLMS int64               `json:"claim_ttl_ms,omitempty"`
 }
 
 // outboxFailureReq 是 POST /v1/internal/store/outbox/{id}/fail 的请求体。
@@ -38,7 +42,13 @@ type outboxFailureReq struct {
 
 // outboxClaimReq 是 POST /v1/internal/store/outbox/{id}/claim 的请求体。
 type outboxClaimReq struct {
-	TTLMS int64 `json:"ttl_ms"`
+	TTLMS      int64  `json:"ttl_ms"`
+	OwnerToken string `json:"owner_token,omitempty"`
+}
+
+// outboxReleaseReq 是 POST /v1/internal/store/outbox/{id}/release 的请求体。
+type outboxReleaseReq struct {
+	OwnerToken string `json:"owner_token,omitempty"`
 }
 
 // executeToolReq 是 POST /v1/execute 的请求体。

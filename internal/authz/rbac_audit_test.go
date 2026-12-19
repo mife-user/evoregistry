@@ -233,3 +233,104 @@ func TestAuditLogHashChainPersistenceAndExport(t *testing.T) {
 		t.Fatal("expected tampered audit log JSONL to fail integrity verification")
 	}
 }
+
+func TestAuditLogStreamingFullDiskAndHardening(t *testing.T) {
+	dir := t.TempDir()
+	logFile := filepath.Join(dir, "stream_audit.jsonl")
+
+	al, err := NewAuditLogWithOptions(logFile, 5, true)
+	if err != nil {
+		t.Fatalf("NewAuditLogWithOptions failed: %v", err)
+	}
+	for i := 0; i < 12; i++ {
+		if _, err := al.RecordErr(AuditEntry{
+			Namespace:  "tenant-a",
+			ActorID:    "dev-a",
+			ActorRoles: []Role{RoleDeveloper},
+			Action:     "artifact.submit",
+			Resource:   "tool:item",
+			Outcome:    "allowed",
+			Details:    map[string]any{"idx": i},
+		}); err != nil {
+			t.Fatalf("RecordErr(%d) failed: %v", i, err)
+		}
+	}
+
+	// VerifyChain 必须验证全盘 12 条（超越 maxInMem=5）
+	if ok, broken, err := al.VerifyChain(); !ok || err != nil {
+		t.Fatalf("expected full-disk VerifyChain ok, got ok=%v broken=%d err=%v", ok, broken, err)
+	}
+
+	// ExportNDJSON / ExportCSV 必须流式导出全盘 12 条
+	var ndBuf bytes.Buffer
+	ndReceipt, err := al.ExportNDJSON(&ndBuf, AuditFilter{Namespace: "tenant-a"})
+	if err != nil || !ndReceipt.Verified || ndReceipt.Count != 12 {
+		t.Fatalf("expected 12 NDJSON records from disk, got err=%v receipt=%+v", err, ndReceipt)
+	}
+	var csvBuf bytes.Buffer
+	csvReceipt, err := al.ExportCSV(&csvBuf, AuditFilter{Namespace: "tenant-a"})
+	if err != nil || !csvReceipt.Verified || csvReceipt.Count != 12 {
+		t.Fatalf("expected 12 CSV records from disk, got err=%v receipt=%+v", err, csvReceipt)
+	}
+
+	// 写入 >4MB 单条审计记录并重新加载（突破旧 4MB bufio.Scanner 上限）
+	bigVal := strings.Repeat("X", 5*1024*1024)
+	if _, err := al.RecordErr(AuditEntry{
+		Namespace: "tenant-a",
+		ActorID:   "dev-a",
+		Action:    "artifact.large",
+		Resource:  "tool:big",
+		Outcome:   "allowed",
+		Details:   map[string]any{"blob": bigVal},
+	}); err != nil {
+		t.Fatalf("RecordErr(>4MB) failed: %v", err)
+	}
+	if err := al.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reloaded, err := NewAuditLogWithOptions(logFile, 5, true)
+	if err != nil {
+		t.Fatalf("reload with >4MB entry failed: %v", err)
+	}
+	defer reloaded.Close()
+	if ok, broken, err := reloaded.VerifyChain(); !ok || err != nil {
+		t.Fatalf("reloaded VerifyChain failed: ok=%v broken=%d err=%v", ok, broken, err)
+	}
+
+	// sanitizeCSVCell 强化校验
+	for _, sample := range []string{"\v=1+1", "\f+1+1", "\u00a0-1+1", "|cmd", "%COMSPEC%"} {
+		got := sanitizeCSVCell(sample)
+		if !strings.HasPrefix(got, "'") {
+			t.Fatalf("expected sanitizeCSVCell(%q) to prefix single quote, got %q", sample, got)
+		}
+	}
+
+	// tainted 状态阻断后续写入
+	reloaded.tainted = true
+	if _, err := reloaded.RecordErr(AuditEntry{Namespace: "tenant-a", ActorID: "x", Action: "a", Outcome: "allowed"}); err == nil {
+		t.Fatal("expected tainted AuditLog to reject RecordErr")
+	}
+
+	// 篡改早期已淘汰出内存的 seq=1 记录必须被 VerifyChain 检出
+	reloaded.tainted = false
+	_ = reloaded.Close()
+	raw, err := os.ReadFile(logFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	var first AuditEntry
+	if err := json.Unmarshal([]byte(lines[0]), &first); err != nil {
+		t.Fatal(err)
+	}
+	first.Outcome = "tampered-old"
+	badFirst, _ := json.Marshal(first)
+	lines[0] = string(badFirst)
+	if err := os.WriteFile(logFile, []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// 用仅加载前 check 的内存场景验证运行时 VerifyChain 会读盘检出 seq=1
+	if _, err := NewAuditLogWithOptions(logFile, 5, true); err == nil {
+		t.Fatal("expected tampered evicted seq=1 line to fail reload")
+	}
+}

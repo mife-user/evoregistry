@@ -64,6 +64,7 @@ type stubOutboxRow struct {
 	retryCount   int
 	lastError    string
 	nextAttempt  *time.Time
+	claimedBy    string
 	claimedUntil *time.Time
 	createdAt    time.Time
 	updatedAt    time.Time
@@ -152,33 +153,60 @@ func (c *stubConn) ExecContext(_ context.Context, query string, args []driver.Na
 		})
 		return driver.RowsAffected(1), nil
 	case strings.HasPrefix(q, "INSERT INTO outbox_events"):
-		c.state.outbox[args[0].Value.(string)] = stubOutboxRow{
-			payloadJSON: args[2].Value.(string),
-			status:      args[3].Value.(string),
-			createdAt:   args[4].Value.(time.Time),
-			updatedAt:   args[5].Value.(time.Time),
+		now := time.Now().UTC()
+		if strings.Contains(q, "INTERVAL '1 millisecond'") || strings.Contains(q, "datetime('now'") {
+			ttl := time.Duration(args[5].Value.(int64)) * time.Millisecond
+			until := now.Add(ttl)
+			c.state.outbox[args[0].Value.(string)] = stubOutboxRow{
+				payloadJSON:  args[2].Value.(string),
+				status:       args[3].Value.(string),
+				claimedBy:    args[4].Value.(string),
+				claimedUntil: &until,
+				createdAt:    args[6].Value.(time.Time),
+				updatedAt:    args[7].Value.(time.Time),
+			}
+		} else {
+			c.state.outbox[args[0].Value.(string)] = stubOutboxRow{
+				payloadJSON: args[2].Value.(string),
+				status:      args[3].Value.(string),
+				createdAt:   args[4].Value.(time.Time),
+				updatedAt:   args[5].Value.(time.Time),
+			}
 		}
 		return driver.RowsAffected(1), nil
-	case strings.HasPrefix(q, "UPDATE outbox_events SET claimed_until = NULL"):
+	case strings.HasPrefix(q, "UPDATE outbox_events SET claimed_by = '', claimed_until = NULL") && strings.Contains(q, "AND claimed_by ="):
 		id := args[0].Value.(string)
-		if row, ok := c.state.outbox[id]; ok {
+		owner := args[1].Value.(string)
+		if row, ok := c.state.outbox[id]; ok && row.claimedBy == owner {
+			row.claimedBy = ""
 			row.claimedUntil = nil
 			c.state.outbox[id] = row
 			return driver.RowsAffected(1), nil
 		}
 		return driver.RowsAffected(0), nil
-	case strings.HasPrefix(q, "UPDATE outbox_events SET claimed_until ="):
-		until := args[0].Value.(time.Time)
-		upd := args[1].Value.(time.Time)
+	case strings.HasPrefix(q, "UPDATE outbox_events SET claimed_by = '', claimed_until = NULL"):
+		id := args[0].Value.(string)
+		if row, ok := c.state.outbox[id]; ok {
+			row.claimedBy = ""
+			row.claimedUntil = nil
+			c.state.outbox[id] = row
+			return driver.RowsAffected(1), nil
+		}
+		return driver.RowsAffected(0), nil
+	case strings.HasPrefix(q, "UPDATE outbox_events SET claimed_by ="):
+		now := time.Now().UTC()
+		owner := args[0].Value.(string)
+		ttl := time.Duration(args[1].Value.(int64)) * time.Millisecond
 		id := args[2].Value.(string)
 		wantStatus := args[3].Value.(string)
-		now := args[4].Value.(time.Time)
 		row, ok := c.state.outbox[id]
 		if !ok || row.status != wantStatus || (row.claimedUntil != nil && row.claimedUntil.After(now)) {
 			return driver.RowsAffected(0), nil
 		}
+		until := now.Add(ttl)
+		row.claimedBy = owner
 		row.claimedUntil = &until
-		row.updatedAt = upd
+		row.updatedAt = now
 		c.state.outbox[id] = row
 		return driver.RowsAffected(1), nil
 	case strings.HasPrefix(q, "UPDATE outbox_events SET status = ?, last_error = '', next_attempt_at = NULL"):
@@ -187,6 +215,7 @@ func (c *stubConn) ExecContext(_ context.Context, query string, args []driver.Na
 		row.status = args[0].Value.(string)
 		row.lastError = ""
 		row.nextAttempt = nil
+		row.claimedBy = ""
 		row.claimedUntil = nil
 		row.updatedAt = args[1].Value.(time.Time)
 		dt := args[2].Value.(time.Time)
@@ -200,6 +229,7 @@ func (c *stubConn) ExecContext(_ context.Context, query string, args []driver.Na
 		row.retryCount = 0
 		row.lastError = ""
 		row.nextAttempt = nil
+		row.claimedBy = ""
 		row.claimedUntil = nil
 		row.updatedAt = args[1].Value.(time.Time)
 		c.state.outbox[id] = row
@@ -216,6 +246,7 @@ func (c *stubConn) ExecContext(_ context.Context, query string, args []driver.Na
 		} else {
 			row.nextAttempt = nil
 		}
+		row.claimedBy = ""
 		row.claimedUntil = nil
 		row.updatedAt = args[4].Value.(time.Time)
 		c.state.outbox[id] = row
@@ -451,9 +482,13 @@ func (c *stubConn) QueryContext(_ context.Context, query string, args []driver.N
 				if r.status != OutboxStatusPending {
 					continue
 				}
-				if len(args) >= 3 {
-					nowArg := args[2].Value.(time.Time)
-					if r.claimedUntil != nil && r.claimedUntil.After(nowArg) {
+				dbNow := time.Now().UTC()
+				if r.claimedUntil != nil && r.claimedUntil.After(dbNow) {
+					continue
+				}
+				if len(args) >= 2 {
+					nextLimit := args[1].Value.(time.Time)
+					if r.nextAttempt != nil && r.nextAttempt.After(nextLimit) {
 						continue
 					}
 				}
@@ -795,5 +830,50 @@ func TestSQLStoreCrossReplicaOutboxLease(t *testing.T) {
 	replicaB.ReleaseOutboxClaim(evt.ID)
 	if !replicaA.TryClaimOutbox(evt.ID, 2*time.Second) {
 		t.Fatal("replicaA should claim after release")
+	}
+
+	// 验证原子预占租约（PutArtifactWithOutboxClaim）与 Fencing Token 防误释放
+	evtPre := cloudevents.NewEvent(cloudevents.EventArtifactDraftCreated, "test", "h2", nil)
+	artPre := v1.ToolArtifact{
+		Name:            "tool:preclaim",
+		ContentHash:     "sha256:ha2",
+		ActorRole:       v1.ActorHuman,
+		CreatedBy:       "human:bob",
+		SideEffectLevel: v1.SideEffectReadOnly,
+	}
+	if err := replicaA.PutArtifactWithOutboxClaim(ArtifactRecord{Artifact: artPre, State: model.ArtifactDraft}, &evtPre, "owner-a", 80*time.Millisecond); err != nil {
+		t.Fatalf("PutArtifactWithOutboxClaim: %v", err)
+	}
+	if replicaB.TryClaimOutboxOwned(evtPre.ID, "owner-b", time.Second) {
+		t.Fatal("replicaB must not claim pre-claimed outbox event")
+	}
+	// 非持有者 release 必须被忽略
+	replicaB.ReleaseOutboxClaimOwned(evtPre.ID, "owner-b")
+	if replicaB.TryClaimOutboxOwned(evtPre.ID, "owner-b", time.Second) {
+		t.Fatal("stale owner release must not clear active lease")
+	}
+	// 租约过期后 B 可接管，且旧持有者 A 无法释放 B 的新租约
+	time.Sleep(100 * time.Millisecond)
+	if !replicaB.TryClaimOutboxOwned(evtPre.ID, "owner-b", time.Second) {
+		t.Fatal("replicaB should take over expired pre-claimed lease")
+	}
+	replicaA.ReleaseOutboxClaimOwned(evtPre.ID, "owner-a")
+	if replicaA.TryClaimOutboxOwned(evtPre.ID, "owner-a", time.Second) {
+		t.Fatal("expired owner A must not release owner B's active lease")
+	}
+	replicaB.ReleaseOutboxClaimOwned(evtPre.ID, "owner-b")
+	if !replicaA.TryClaimOutboxOwned(evtPre.ID, "owner-a-2", time.Second) {
+		t.Fatal("replicaA should claim after owner B releases")
+	}
+	// 验证 SQLite 方言下也使用 CURRENT_TIMESTAMP 预占
+	sqStore := NewSQLStore(newStubDB(DialectSQLite), DialectSQLite)
+	defer sqStore.Close()
+	evtSQ := cloudevents.NewEvent(cloudevents.EventArtifactDraftCreated, "test", "hsq", nil)
+	artSQ := v1.ToolArtifact{Name: "tool:sq", ContentHash: "sha256:sq1", ActorRole: v1.ActorHuman, CreatedBy: "human:sq", SideEffectLevel: v1.SideEffectReadOnly}
+	if err := sqStore.PutArtifactWithOutboxClaim(ArtifactRecord{Artifact: artSQ, State: model.ArtifactDraft}, &evtSQ, "sq-owner", 2*time.Second); err != nil {
+		t.Fatalf("sqlite PutArtifactWithOutboxClaim: %v", err)
+	}
+	if sqStore.TryClaimOutboxOwned(evtSQ.ID, "sq-other", time.Second) {
+		t.Fatal("sqlite pre-claimed outbox must block second owner")
 	}
 }

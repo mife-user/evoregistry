@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"strings"
 	"sync"
@@ -2253,12 +2254,14 @@ func (a *Application) Handler() http.Handler {
 			return
 		}
 
-		a.recordAudit(p, apNS, "approval.approved", ap.ID, "allowed", map[string]any{
+		if !a.recordAuditStrict(w, p, apNS, "approval.approved", ap.ID, "allowed", map[string]any{
 			"action":      ap.Action,
 			"target_hash": ap.TargetHash,
 			"alias_uri":   ap.AliasURI,
 			"comment":     ap.Comment,
-		})
+		}) {
+			return
+		}
 		if a.Bus != nil {
 			_ = a.Bus.Publish(r.Context(), cloudevents.NewEvent(
 				cloudevents.EventApprovalResolved,
@@ -2326,6 +2329,7 @@ func (a *Application) Handler() http.Handler {
 			writeJSON(w, http.StatusConflict, map[string]any{"error": fmt.Sprintf("approval %s is already %s", ap.ID, ap.Status)})
 			return
 		}
+		prevAp := ap
 		now := time.Now().UTC()
 		ap.Status = "rejected"
 		ap.ReviewedBy = reviewer
@@ -2335,12 +2339,15 @@ func (a *Application) Handler() http.Handler {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 			return
 		}
-		a.recordAudit(p, apNS, "approval.rejected", ap.ID, "allowed", map[string]any{
+		if !a.recordAuditStrict(w, p, apNS, "approval.rejected", ap.ID, "allowed", map[string]any{
 			"action":      ap.Action,
 			"target_hash": ap.TargetHash,
 			"alias_uri":   ap.AliasURI,
 			"comment":     ap.Comment,
-		})
+		}) {
+			_ = a.Store.PutApproval(prevAp)
+			return
+		}
 		if a.Bus != nil {
 			_ = a.Bus.Publish(r.Context(), cloudevents.NewEvent(
 				cloudevents.EventApprovalResolved,
@@ -2449,11 +2456,13 @@ func (a *Application) Handler() http.Handler {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 			return
 		}
-		a.recordAudit(p, routeNS, "route.unquarantine", req.AliasURI, "allowed", map[string]any{
+		if !a.recordAuditStrict(w, p, routeNS, "route.unquarantine", req.AliasURI, "allowed", map[string]any{
 			"target_hash": req.TargetHash,
 			"approver":    approver,
 			"reason":      req.Reason,
-		})
+		}) {
+			return
+		}
 		// 精确关闭匹配 rt.PrimaryHash 的 pending unquarantine 工单（防止 req.TargetHash=="" 误关他哈希工单）
 		now := time.Now().UTC()
 		for _, ap := range a.Store.ListApprovals() {
@@ -2833,7 +2842,7 @@ func (a *Application) recordAudit(p authz.Principal, namespace, action, resource
 	if a.Audit == nil {
 		return
 	}
-	a.Audit.Record(authz.AuditEntry{
+	if _, err := a.Audit.RecordErr(authz.AuditEntry{
 		Namespace:  namespace,
 		ActorID:    p.ID,
 		ActorRoles: p.Roles,
@@ -2841,7 +2850,41 @@ func (a *Application) recordAudit(p authz.Principal, namespace, action, resource
 		Resource:   resource,
 		Outcome:    outcome,
 		Details:    details,
-	})
+	}); err != nil {
+		slog.Error("audit log record failed",
+			"namespace", namespace,
+			"action", action,
+			"resource", resource,
+			"outcome", outcome,
+			"error", err,
+		)
+	}
+}
+
+func (a *Application) recordAuditStrict(w http.ResponseWriter, p authz.Principal, namespace, action, resource, outcome string, details map[string]any) bool {
+	if a.Audit == nil {
+		return true
+	}
+	if _, err := a.Audit.RecordErr(authz.AuditEntry{
+		Namespace:  namespace,
+		ActorID:    p.ID,
+		ActorRoles: p.Roles,
+		Action:     action,
+		Resource:   resource,
+		Outcome:    outcome,
+		Details:    details,
+	}); err != nil {
+		slog.Error("strict audit log record failed",
+			"namespace", namespace,
+			"action", action,
+			"resource", resource,
+			"outcome", outcome,
+			"error", err,
+		)
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "audit log persistence failed: " + err.Error()})
+		return false
+	}
+	return true
 }
 
 func normalizeSkillHashMaterial(sk v1.SkillSpec) map[string]any {

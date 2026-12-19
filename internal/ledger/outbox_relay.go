@@ -204,15 +204,26 @@ func (r *OutboxRelay) Sweep(ctx context.Context) (dispatched, failed, deadLetter
 
 	now := r.nowUTC()
 	pending := r.store.ListPendingOutbox(now)
+	fs, hasFenced := r.store.(store.OutboxFencedStore)
 	for _, rec := range pending {
 		if ctx.Err() != nil {
 			break
 		}
-		if !r.store.TryClaimOutbox(rec.Event.ID, defaultOutboxClaimTTL) {
+		var owner string
+		if hasFenced {
+			owner = newLeaseOwnerToken()
+			if !fs.TryClaimOutboxOwned(rec.Event.ID, owner, defaultOutboxClaimTTL) {
+				continue
+			}
+		} else if !r.store.TryClaimOutbox(rec.Event.ID, defaultOutboxClaimTTL) {
 			continue
 		}
 		ok, dead := r.deliverOne(ctx, rec)
-		r.store.ReleaseOutboxClaim(rec.Event.ID)
+		if hasFenced {
+			fs.ReleaseOutboxClaimOwned(rec.Event.ID, owner)
+		} else {
+			r.store.ReleaseOutboxClaim(rec.Event.ID)
+		}
 		if ctx.Err() != nil && !ok && !dead {
 			break
 		}
@@ -243,10 +254,18 @@ func (r *OutboxRelay) ReplayEvent(ctx context.Context, eventID string) (store.Ou
 	if r.bus == nil {
 		return rec, nil
 	}
-	if !r.store.TryClaimOutbox(eventID, defaultOutboxClaimTTL) {
-		return store.OutboxRecord{}, fmt.Errorf("outbox event %s is currently in-flight", eventID)
+	if fs, hasFenced := r.store.(store.OutboxFencedStore); hasFenced {
+		owner := newLeaseOwnerToken()
+		if !fs.TryClaimOutboxOwned(eventID, owner, defaultOutboxClaimTTL) {
+			return store.OutboxRecord{}, fmt.Errorf("outbox event %s is currently in-flight", eventID)
+		}
+		defer fs.ReleaseOutboxClaimOwned(eventID, owner)
+	} else {
+		if !r.store.TryClaimOutbox(eventID, defaultOutboxClaimTTL) {
+			return store.OutboxRecord{}, fmt.Errorf("outbox event %s is currently in-flight", eventID)
+		}
+		defer r.store.ReleaseOutboxClaim(eventID)
 	}
-	defer r.store.ReleaseOutboxClaim(eventID)
 
 	if pubErr := r.bus.Publish(ctx, rec.Event); pubErr == nil {
 		if markErr := r.store.MarkOutboxDispatched(rec.Event.ID); markErr != nil {

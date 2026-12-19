@@ -4,6 +4,15 @@ import (
 	"github.com/evoregistry/evoregistry/pkg/api/v1"
 )
 
+func cloneSlice[T any](in []T) []T {
+	if in == nil {
+		return nil
+	}
+	cp := make([]T, len(in))
+	copy(cp, in)
+	return cp
+}
+
 func cloneAnyMap(m map[string]any) map[string]any {
 	if m == nil {
 		return nil
@@ -32,16 +41,59 @@ func cloneAnyValue(v any) any {
 		return cloneAnyMap(tv)
 	case []any:
 		return cloneAnySlice(tv)
+	case []byte:
+		return cloneSlice(tv)
 	case []string:
-		return append([]string(nil), tv...)
+		return cloneSlice(tv)
 	case []int:
-		return append([]int(nil), tv...)
+		return cloneSlice(tv)
+	case []int64:
+		return cloneSlice(tv)
 	case []float64:
-		return append([]float64(nil), tv...)
+		return cloneSlice(tv)
+	case []bool:
+		return cloneSlice(tv)
+	case []map[string]any:
+		if tv == nil {
+			return nil
+		}
+		cp := make([]map[string]any, len(tv))
+		for i, m := range tv {
+			cp[i] = cloneAnyMap(m)
+		}
+		return cp
+	case []map[string]string:
+		if tv == nil {
+			return nil
+		}
+		cp := make([]map[string]string, len(tv))
+		for i, m := range tv {
+			if m == nil {
+				continue
+			}
+			sub := make(map[string]string, len(m))
+			for k, val := range m {
+				sub[k] = val
+			}
+			cp[i] = sub
+		}
+		return cp
 	case map[string]string:
+		if tv == nil {
+			return nil
+		}
 		cp := make(map[string]string, len(tv))
 		for k, val := range tv {
 			cp[k] = val
+		}
+		return cp
+	case map[string][]string:
+		if tv == nil {
+			return nil
+		}
+		cp := make(map[string][]string, len(tv))
+		for k, vals := range tv {
+			cp[k] = cloneSlice(vals)
 		}
 		return cp
 	default:
@@ -51,12 +103,8 @@ func cloneAnyValue(v any) any {
 
 func cloneArtifactRecord(rec ArtifactRecord) ArtifactRecord {
 	cp := rec
-	if rec.Artifact.SecurityManifest.EgressAllowlist != nil {
-		cp.Artifact.SecurityManifest.EgressAllowlist = append([]string(nil), rec.Artifact.SecurityManifest.EgressAllowlist...)
-	}
-	if rec.Artifact.SecurityManifest.ForbiddenSyscalls != nil {
-		cp.Artifact.SecurityManifest.ForbiddenSyscalls = append([]string(nil), rec.Artifact.SecurityManifest.ForbiddenSyscalls...)
-	}
+	cp.Artifact.SecurityManifest.EgressAllowlist = cloneSlice(rec.Artifact.SecurityManifest.EgressAllowlist)
+	cp.Artifact.SecurityManifest.ForbiddenSyscalls = cloneSlice(rec.Artifact.SecurityManifest.ForbiddenSyscalls)
 	if rec.Artifact.Contract.InputSchema != nil {
 		cp.Artifact.Contract.InputSchema = cloneAnyMap(rec.Artifact.Contract.InputSchema)
 	}
@@ -95,12 +143,8 @@ func cloneSnapshot(snap v1.ForensicSnapshot) v1.ForensicSnapshot {
 
 func cloneEvolutionRun(run v1.EvolutionRun) v1.EvolutionRun {
 	cp := run
-	if run.CandidateHashes != nil {
-		cp.CandidateHashes = append([]string(nil), run.CandidateHashes...)
-	}
-	if run.ProcessedEventIDs != nil {
-		cp.ProcessedEventIDs = append([]string(nil), run.ProcessedEventIDs...)
-	}
+	cp.CandidateHashes = cloneSlice(run.CandidateHashes)
+	cp.ProcessedEventIDs = cloneSlice(run.ProcessedEventIDs)
 	return cp
 }
 
@@ -116,9 +160,7 @@ func cloneSkillSpec(sk v1.SkillSpec) v1.SkillSpec {
 		cp.Nodes = make([]v1.SkillNode, len(sk.Nodes))
 		for i, n := range sk.Nodes {
 			nc := n
-			if n.DependsOn != nil {
-				nc.DependsOn = append([]string(nil), n.DependsOn...)
-			}
+			nc.DependsOn = cloneSlice(n.DependsOn)
 			if n.InputMapping != nil {
 				nc.InputMapping = make(map[string]string, len(n.InputMapping))
 				for k, v := range n.InputMapping {
@@ -161,7 +203,7 @@ func cloneVCRCassette(c v1.VCRCassette) v1.VCRCassette {
 	if c.ResponseHeaders != nil {
 		cp.ResponseHeaders = make(map[string][]string, len(c.ResponseHeaders))
 		for k, vals := range c.ResponseHeaders {
-			cp.ResponseHeaders[k] = append([]string(nil), vals...)
+			cp.ResponseHeaders[k] = cloneSlice(vals)
 		}
 	}
 	return cp

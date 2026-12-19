@@ -102,13 +102,19 @@ func (s *Service) SubmitArtifact(ctx context.Context, art v1.ToolArtifact, runID
 		State:     model.ArtifactPendingAudit, // draft -> pending_audit 原子推进
 		UpdatedAt: time.Now().UTC(),
 	}
-	if s.bus != nil {
-		// 先获取纯内存租约再落盘，防止后台 OutboxRelay 在同步投递完成前并发捞起同一事件。
-		s.store.TryClaimOutbox(evt.ID, defaultOutboxClaimTTL)
-		defer s.store.ReleaseOutboxClaim(evt.ID)
-	}
-	if err := s.store.PutArtifact(rec, &evt); err != nil {
-		return store.ArtifactRecord{}, err
+	owner := ""
+	fs, hasFenced := s.store.(store.OutboxFencedStore)
+	if s.bus != nil && hasFenced {
+		// 事务内原子写入并预占租约，彻底消除 SQLStore 先 Claim 后 Insert 失效与跨副本误释租约
+		owner = newLeaseOwnerToken()
+		if err := fs.PutArtifactWithOutboxClaim(rec, &evt, owner, defaultOutboxClaimTTL); err != nil {
+			return store.ArtifactRecord{}, err
+		}
+		defer fs.ReleaseOutboxClaimOwned(evt.ID, owner)
+	} else {
+		if err := s.store.PutArtifact(rec, &evt); err != nil {
+			return store.ArtifactRecord{}, err
+		}
 	}
 
 	if s.bus != nil {
@@ -168,13 +174,27 @@ func (s *Service) TransitionWithAttestation(
 		att.ID = newAttestationID()
 		att.IssuedAt = time.Now().UTC()
 	}
+	var rec store.ArtifactRecord
+	var err error
 	if evt != nil && s.bus != nil {
-		s.store.TryClaimOutbox(evt.ID, defaultOutboxClaimTTL)
-		defer s.store.ReleaseOutboxClaim(evt.ID)
-	}
-	rec, err := s.store.UpdateArtifactState(contentHash, to, att, evt)
-	if err != nil {
-		return store.ArtifactRecord{}, err
+		if fs, hasFenced := s.store.(store.OutboxFencedStore); hasFenced {
+			owner := newLeaseOwnerToken()
+			rec, err = fs.UpdateArtifactStateWithOutboxClaim(contentHash, to, att, evt, owner, defaultOutboxClaimTTL)
+			if err != nil {
+				return store.ArtifactRecord{}, err
+			}
+			defer fs.ReleaseOutboxClaimOwned(evt.ID, owner)
+		} else {
+			rec, err = s.store.UpdateArtifactState(contentHash, to, att, evt)
+			if err != nil {
+				return store.ArtifactRecord{}, err
+			}
+		}
+	} else {
+		rec, err = s.store.UpdateArtifactState(contentHash, to, att, evt)
+		if err != nil {
+			return store.ArtifactRecord{}, err
+		}
 	}
 	if evt != nil && s.bus != nil {
 		if pubErr := s.bus.Publish(ctx, *evt); pubErr == nil {
@@ -232,4 +252,12 @@ func newAttestationID() string {
 		return fmt.Sprintf("att-%d", time.Now().UnixNano())
 	}
 	return "att-" + hex.EncodeToString(b[:])
+}
+
+func newLeaseOwnerToken() string {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return fmt.Sprintf("lease-%d", time.Now().UnixNano())
+	}
+	return "lease-" + hex.EncodeToString(b[:])
 }

@@ -85,7 +85,7 @@ type EmbeddedStore struct {
 	vcr          map[string]v1.VCRCassette
 	approvals    map[string]v1.ApprovalRequest
 	outbox       map[string]OutboxRecord
-	outboxLeases map[string]time.Time
+	outboxLeases map[string]outboxLease
 }
 
 // NewEmbeddedStore 初始化并从 snapshot.json + delta.wal 恢复纯 Go 持久化存储引擎。
@@ -118,7 +118,7 @@ func NewEmbeddedStore(cfg EmbeddedConfig) (*EmbeddedStore, error) {
 		vcr:          make(map[string]v1.VCRCassette),
 		approvals:    make(map[string]v1.ApprovalRequest),
 		outbox:       make(map[string]OutboxRecord),
-		outboxLeases: make(map[string]time.Time),
+		outboxLeases: make(map[string]outboxLease),
 	}
 	if err := s.recover(); err != nil {
 		_ = lock.Release()
@@ -702,6 +702,10 @@ func (s *EmbeddedStore) maybeAutoCompactLocked() {
 }
 
 func (s *EmbeddedStore) PutArtifact(rec ArtifactRecord, outbox *cloudevents.Event) error {
+	return s.PutArtifactWithOutboxClaim(rec, outbox, "", 0)
+}
+
+func (s *EmbeddedStore) PutArtifactWithOutboxClaim(rec ArtifactRecord, outbox *cloudevents.Event, ownerToken string, ttl time.Duration) error {
 	if strings.TrimSpace(rec.Artifact.ContentHash) == "" {
 		return errors.New("artifact content_hash is required")
 	}
@@ -742,6 +746,9 @@ func (s *EmbeddedStore) PutArtifact(rec ArtifactRecord, outbox *cloudevents.Even
 	s.artifacts[stored.Artifact.ContentHash] = stored
 	if ob != nil {
 		s.outbox[ob.Event.ID] = *ob
+		if tok := strings.TrimSpace(ownerToken); tok != "" && ttl > 0 {
+			s.outboxLeases[ob.Event.ID] = outboxLease{owner: tok, until: now.Add(ttl)}
+		}
 	}
 	s.maybeAutoCompactLocked()
 	return nil
@@ -771,6 +778,10 @@ func (s *EmbeddedStore) ListArtifacts() []ArtifactRecord {
 }
 
 func (s *EmbeddedStore) UpdateArtifactState(contentHash string, to model.ArtifactState, att *v1.Attestation, outbox *cloudevents.Event) (ArtifactRecord, error) {
+	return s.UpdateArtifactStateWithOutboxClaim(contentHash, to, att, outbox, "", 0)
+}
+
+func (s *EmbeddedStore) UpdateArtifactStateWithOutboxClaim(contentHash string, to model.ArtifactState, att *v1.Attestation, outbox *cloudevents.Event, ownerToken string, ttl time.Duration) (ArtifactRecord, error) {
 	if outbox != nil && strings.TrimSpace(outbox.ID) == "" {
 		return ArtifactRecord{}, errors.New("outbox event id is required")
 	}
@@ -841,6 +852,9 @@ func (s *EmbeddedStore) UpdateArtifactState(contentHash string, to model.Artifac
 	}
 	if ob != nil {
 		s.outbox[ob.Event.ID] = *ob
+		if tok := strings.TrimSpace(ownerToken); tok != "" && ttl > 0 {
+			s.outboxLeases[ob.Event.ID] = outboxLease{owner: tok, until: now.Add(ttl)}
+		}
 	}
 	s.maybeAutoCompactLocked()
 	return cloneArtifactRecord(updated), nil
@@ -1060,7 +1074,7 @@ func (s *EmbeddedStore) ListPendingOutbox(now time.Time) []OutboxRecord {
 		if o.Status != OutboxStatusPending {
 			continue
 		}
-		if until, leased := s.outboxLeases[o.Event.ID]; leased && until.After(now) {
+		if lease, leased := s.outboxLeases[o.Event.ID]; leased && lease.until.After(now) {
 			continue
 		}
 		if o.NextAttemptAt != nil && o.NextAttemptAt.After(now) {
@@ -1078,7 +1092,11 @@ func (s *EmbeddedStore) ListPendingOutbox(now time.Time) []OutboxRecord {
 }
 
 func (s *EmbeddedStore) TryClaimOutbox(eventID string, ttl time.Duration) bool {
-	if eventID == "" {
+	return s.TryClaimOutboxOwned(eventID, "__legacy__", ttl)
+}
+
+func (s *EmbeddedStore) TryClaimOutboxOwned(eventID, ownerToken string, ttl time.Duration) bool {
+	if eventID == "" || strings.TrimSpace(ownerToken) == "" {
 		return false
 	}
 	if ttl <= 0 {
@@ -1087,15 +1105,15 @@ func (s *EmbeddedStore) TryClaimOutbox(eventID string, ttl time.Duration) bool {
 	now := time.Now().UTC()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for id, u := range s.outboxLeases {
-		if !u.After(now) {
+	for id, l := range s.outboxLeases {
+		if !l.until.After(now) {
 			delete(s.outboxLeases, id)
 		}
 	}
-	if until, ok := s.outboxLeases[eventID]; ok && until.After(now) {
+	if l, ok := s.outboxLeases[eventID]; ok && l.until.After(now) {
 		return false
 	}
-	s.outboxLeases[eventID] = now.Add(ttl)
+	s.outboxLeases[eventID] = outboxLease{owner: strings.TrimSpace(ownerToken), until: now.Add(ttl)}
 	return true
 }
 
@@ -1105,6 +1123,18 @@ func (s *EmbeddedStore) ReleaseOutboxClaim(eventID string) {
 	}
 	s.mu.Lock()
 	delete(s.outboxLeases, eventID)
+	s.mu.Unlock()
+}
+
+func (s *EmbeddedStore) ReleaseOutboxClaimOwned(eventID, ownerToken string) {
+	if eventID == "" || strings.TrimSpace(ownerToken) == "" {
+		return
+	}
+	tok := strings.TrimSpace(ownerToken)
+	s.mu.Lock()
+	if l, ok := s.outboxLeases[eventID]; ok && l.owner == tok {
+		delete(s.outboxLeases, eventID)
+	}
 	s.mu.Unlock()
 }
 

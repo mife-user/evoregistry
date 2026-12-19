@@ -111,9 +111,15 @@ func NewRemoteStore(coreURL, internalToken string, client *http.Client) *RemoteS
 }
 
 func (s *RemoteStore) PutArtifact(rec store.ArtifactRecord, outbox *cloudevents.Event) error {
+	return s.PutArtifactWithOutboxClaim(rec, outbox, "", 0)
+}
+
+func (s *RemoteStore) PutArtifactWithOutboxClaim(rec store.ArtifactRecord, outbox *cloudevents.Event, ownerToken string, ttl time.Duration) error {
 	_, _, err := s.caller.doJSON(context.Background(), http.MethodPost, "/v1/internal/store/artifacts", putArtifactReq{
-		Record: rec,
-		Outbox: outbox,
+		Record:     rec,
+		Outbox:     outbox,
+		ClaimOwner: strings.TrimSpace(ownerToken),
+		ClaimTTLMS: ttl.Milliseconds(),
 	}, nil)
 	return err
 }
@@ -153,14 +159,20 @@ func (s *RemoteStore) ListArtifacts() []store.ArtifactRecord {
 }
 
 func (s *RemoteStore) UpdateArtifactState(contentHash string, to model.ArtifactState, att *v1.Attestation, outbox *cloudevents.Event) (store.ArtifactRecord, error) {
+	return s.UpdateArtifactStateWithOutboxClaim(contentHash, to, att, outbox, "", 0)
+}
+
+func (s *RemoteStore) UpdateArtifactStateWithOutboxClaim(contentHash string, to model.ArtifactState, att *v1.Attestation, outbox *cloudevents.Event, ownerToken string, ttl time.Duration) (store.ArtifactRecord, error) {
 	if strings.TrimSpace(contentHash) == "" {
 		return store.ArtifactRecord{}, errors.New("content_hash is required")
 	}
 	var rec store.ArtifactRecord
 	status, msg, err := s.caller.doJSON(context.Background(), http.MethodPost, "/v1/internal/store/artifacts/"+url.PathEscape(contentHash)+"/state", updateArtifactStateReq{
-		To:     to,
-		Att:    att,
-		Outbox: outbox,
+		To:         to,
+		Att:        att,
+		Outbox:     outbox,
+		ClaimOwner: strings.TrimSpace(ownerToken),
+		ClaimTTLMS: ttl.Milliseconds(),
 	}, &rec)
 	if err != nil {
 		if status == http.StatusConflict {
@@ -358,17 +370,30 @@ func (s *RemoteStore) ListPendingOutbox(now time.Time) []store.OutboxRecord {
 }
 
 func (s *RemoteStore) TryClaimOutbox(eventID string, ttl time.Duration) bool {
+	return s.TryClaimOutboxOwned(eventID, "", ttl)
+}
+
+func (s *RemoteStore) TryClaimOutboxOwned(eventID, ownerToken string, ttl time.Duration) bool {
 	var resp struct {
 		Claimed bool `json:"claimed"`
 	}
 	_, _, err := s.caller.doJSON(context.Background(), http.MethodPost, "/v1/internal/store/outbox/"+url.PathEscape(eventID)+"/claim", outboxClaimReq{
-		TTLMS: ttl.Milliseconds(),
+		TTLMS:      ttl.Milliseconds(),
+		OwnerToken: strings.TrimSpace(ownerToken),
 	}, &resp)
 	return err == nil && resp.Claimed
 }
 
 func (s *RemoteStore) ReleaseOutboxClaim(eventID string) {
-	_, _, _ = s.caller.doJSON(context.Background(), http.MethodPost, "/v1/internal/store/outbox/"+url.PathEscape(eventID)+"/release", nil, nil)
+	s.ReleaseOutboxClaimOwned(eventID, "")
+}
+
+func (s *RemoteStore) ReleaseOutboxClaimOwned(eventID, ownerToken string) {
+	var body any
+	if tok := strings.TrimSpace(ownerToken); tok != "" {
+		body = outboxReleaseReq{OwnerToken: tok}
+	}
+	_, _, _ = s.caller.doJSON(context.Background(), http.MethodPost, "/v1/internal/store/outbox/"+url.PathEscape(eventID)+"/release", body, nil)
 }
 
 func (s *RemoteStore) MarkOutboxDispatched(eventID string) error {

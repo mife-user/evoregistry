@@ -87,6 +87,7 @@ func SchemaStatements(dialect SQLDialect) []string {
     retry_count         INTEGER NOT NULL DEFAULT 0,
     last_error          TEXT,
     next_attempt_at     ` + tsType + `,
+    claimed_by          TEXT NOT NULL DEFAULT '',
     claimed_until       ` + tsType + `,
     created_at          ` + tsType + ` NOT NULL,
     updated_at          ` + tsType + ` NOT NULL,
@@ -118,7 +119,10 @@ func SchemaStatements(dialect SQLDialect) []string {
 )`,
 	}
 	if dialect == DialectPostgres {
-		stmts = append(stmts, `ALTER TABLE outbox_events ADD COLUMN IF NOT EXISTS claimed_until TIMESTAMPTZ`)
+		stmts = append(stmts,
+			`ALTER TABLE outbox_events ADD COLUMN IF NOT EXISTS claimed_until TIMESTAMPTZ`,
+			`ALTER TABLE outbox_events ADD COLUMN IF NOT EXISTS claimed_by TEXT NOT NULL DEFAULT ''`,
+		)
 	}
 	return stmts
 }

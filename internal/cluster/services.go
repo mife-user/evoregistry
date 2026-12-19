@@ -357,7 +357,13 @@ func (s *CoreService) Handler() http.Handler {
 		if !decodeInternalJSON(w, r, &req) {
 			return
 		}
-		if err := s.Store.PutArtifact(req.Record, req.Outbox); err != nil {
+		var err error
+		if fs, ok := s.Store.(store.OutboxFencedStore); ok && strings.TrimSpace(req.ClaimOwner) != "" && req.ClaimTTLMS > 0 {
+			err = fs.PutArtifactWithOutboxClaim(req.Record, req.Outbox, req.ClaimOwner, time.Duration(req.ClaimTTLMS)*time.Millisecond)
+		} else {
+			err = s.Store.PutArtifact(req.Record, req.Outbox)
+		}
+		if err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 			return
 		}
@@ -388,7 +394,13 @@ func (s *CoreService) Handler() http.Handler {
 		if !decodeInternalJSON(w, r, &req) {
 			return
 		}
-		rec, err := s.Store.UpdateArtifactState(r.PathValue("hash"), req.To, req.Att, req.Outbox)
+		var rec store.ArtifactRecord
+		var err error
+		if fs, ok := s.Store.(store.OutboxFencedStore); ok && strings.TrimSpace(req.ClaimOwner) != "" && req.ClaimTTLMS > 0 {
+			rec, err = fs.UpdateArtifactStateWithOutboxClaim(r.PathValue("hash"), req.To, req.Att, req.Outbox, req.ClaimOwner, time.Duration(req.ClaimTTLMS)*time.Millisecond)
+		} else {
+			rec, err = s.Store.UpdateArtifactState(r.PathValue("hash"), req.To, req.Att, req.Outbox)
+		}
 		if err != nil {
 			status := http.StatusBadRequest
 			if errors.Is(err, store.ErrArtifactTransitionConflict) {
@@ -596,14 +608,27 @@ func (s *CoreService) Handler() http.Handler {
 		} else if ttlMS > 300000 {
 			ttlMS = 300000
 		}
-		claimed := s.Store.TryClaimOutbox(r.PathValue("id"), time.Duration(ttlMS)*time.Millisecond)
+		var claimed bool
+		if fs, ok := s.Store.(store.OutboxFencedStore); ok && strings.TrimSpace(req.OwnerToken) != "" {
+			claimed = fs.TryClaimOutboxOwned(r.PathValue("id"), req.OwnerToken, time.Duration(ttlMS)*time.Millisecond)
+		} else {
+			claimed = s.Store.TryClaimOutbox(r.PathValue("id"), time.Duration(ttlMS)*time.Millisecond)
+		}
 		writeJSON(w, http.StatusOK, map[string]any{"claimed": claimed})
 	})
 	mux.HandleFunc("POST /v1/internal/store/outbox/{id}/release", func(w http.ResponseWriter, r *http.Request) {
 		if !authorizeBearer(w, r, s.cfg.InternalToken, s.cfg.AllowInsecureNoAuth) {
 			return
 		}
-		s.Store.ReleaseOutboxClaim(r.PathValue("id"))
+		var req outboxReleaseReq
+		if r.Body != nil && r.ContentLength != 0 {
+			_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req)
+		}
+		if fs, ok := s.Store.(store.OutboxFencedStore); ok && strings.TrimSpace(req.OwnerToken) != "" {
+			fs.ReleaseOutboxClaimOwned(r.PathValue("id"), req.OwnerToken)
+		} else {
+			s.Store.ReleaseOutboxClaim(r.PathValue("id"))
+		}
 		writeJSON(w, http.StatusOK, map[string]any{"status": "ok"})
 	})
 	mux.HandleFunc("POST /v1/internal/store/outbox/{id}/dispatched", func(w http.ResponseWriter, r *http.Request) {

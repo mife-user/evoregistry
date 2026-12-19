@@ -10,7 +10,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/evoregistry/evoregistry/internal/model"
@@ -23,9 +22,6 @@ import (
 type SQLStore struct {
 	db      *sql.DB
 	dialect SQLDialect
-
-	leaseMu sync.Mutex
-	leases  map[string]time.Time
 }
 
 // NewSQLStore 创建标准 database/sql 存储适配器。
@@ -36,7 +32,6 @@ func NewSQLStore(db *sql.DB, dialect SQLDialect) *SQLStore {
 	return &SQLStore{
 		db:      db,
 		dialect: dialect,
-		leases:  make(map[string]time.Time),
 	}
 }
 
@@ -169,6 +164,10 @@ func (s *SQLStore) rebind(query string) string {
 }
 
 func (s *SQLStore) PutArtifact(rec ArtifactRecord, outbox *cloudevents.Event) error {
+	return s.PutArtifactWithOutboxClaim(rec, outbox, "", 0)
+}
+
+func (s *SQLStore) PutArtifactWithOutboxClaim(rec ArtifactRecord, outbox *cloudevents.Event, ownerToken string, ttl time.Duration) error {
 	if strings.TrimSpace(rec.Artifact.ContentHash) == "" {
 		return errors.New("artifact content_hash is required")
 	}
@@ -218,21 +217,49 @@ func (s *SQLStore) PutArtifact(rec ArtifactRecord, outbox *cloudevents.Event) er
 	}
 
 	if outbox != nil {
-		if err := s.insertOutboxTx(ctx, tx, *outbox, now); err != nil {
+		if err := s.insertOutboxTx(ctx, tx, *outbox, now, ownerToken, ttl); err != nil {
 			return err
 		}
 	}
 	return tx.Commit()
 }
 
-func (s *SQLStore) insertOutboxTx(ctx context.Context, tx *sql.Tx, evt cloudevents.Event, now time.Time) error {
+func (s *SQLStore) insertOutboxTx(ctx context.Context, tx *sql.Tx, evt cloudevents.Event, now time.Time, ownerToken string, claimTTL time.Duration) error {
 	payloadBytes, err := json.Marshal(evt)
 	if err != nil {
 		return err
 	}
+	ownerToken = strings.TrimSpace(ownerToken)
+	if ownerToken != "" && claimTTL > 0 {
+		ttlMS := claimTTL.Milliseconds()
+		if ttlMS <= 0 {
+			ttlMS = 1
+		}
+		var q string
+		if s.dialect == DialectPostgres {
+			q = `INSERT INTO outbox_events (
+		event_id, event_type, payload_json, status, retry_count, last_error, next_attempt_at, claimed_by, claimed_until, created_at, updated_at, dispatched_at
+	) VALUES (?, ?, ?, ?, 0, '', NULL, ?, NOW() + (? * INTERVAL '1 millisecond'), ?, ?, NULL)`
+		} else {
+			q = `INSERT INTO outbox_events (
+		event_id, event_type, payload_json, status, retry_count, last_error, next_attempt_at, claimed_by, claimed_until, created_at, updated_at, dispatched_at
+	) VALUES (?, ?, ?, ?, 0, '', NULL, ?, datetime('now', '+' || ? || ' milliseconds'), ?, ?, NULL)`
+		}
+		_, err = tx.ExecContext(ctx, s.rebind(q),
+			evt.ID,
+			evt.Type,
+			string(payloadBytes),
+			OutboxStatusPending,
+			ownerToken,
+			ttlMS,
+			now,
+			now,
+		)
+		return err
+	}
 	_, err = tx.ExecContext(ctx, s.rebind(`INSERT INTO outbox_events (
-		event_id, event_type, payload_json, status, retry_count, last_error, next_attempt_at, created_at, updated_at, dispatched_at
-	) VALUES (?, ?, ?, ?, 0, '', NULL, ?, ?, NULL)`),
+		event_id, event_type, payload_json, status, retry_count, last_error, next_attempt_at, claimed_by, claimed_until, created_at, updated_at, dispatched_at
+	) VALUES (?, ?, ?, ?, 0, '', NULL, '', NULL, ?, ?, NULL)`),
 		evt.ID,
 		evt.Type,
 		string(payloadBytes),
@@ -296,6 +323,10 @@ func (s *SQLStore) ListArtifacts() []ArtifactRecord {
 }
 
 func (s *SQLStore) UpdateArtifactState(contentHash string, to model.ArtifactState, att *v1.Attestation, outbox *cloudevents.Event) (ArtifactRecord, error) {
+	return s.UpdateArtifactStateWithOutboxClaim(contentHash, to, att, outbox, "", 0)
+}
+
+func (s *SQLStore) UpdateArtifactStateWithOutboxClaim(contentHash string, to model.ArtifactState, att *v1.Attestation, outbox *cloudevents.Event, ownerToken string, ttl time.Duration) (ArtifactRecord, error) {
 	if outbox != nil && strings.TrimSpace(outbox.ID) == "" {
 		return ArtifactRecord{}, errors.New("outbox event id is required")
 	}
@@ -371,7 +402,7 @@ func (s *SQLStore) UpdateArtifactState(contentHash string, to model.ArtifactStat
 	}
 
 	if outbox != nil {
-		if err := s.insertOutboxTx(ctx, tx, *outbox, now); err != nil {
+		if err := s.insertOutboxTx(ctx, tx, *outbox, now, ownerToken, ttl); err != nil {
 			return ArtifactRecord{}, err
 		}
 	}
@@ -771,89 +802,73 @@ func (s *SQLStore) GetOutbox(eventID string) (OutboxRecord, bool) {
 
 func (s *SQLStore) ListPendingOutbox(now time.Time) []OutboxRecord {
 	nowUTC := now.UTC()
-	rows, err := s.db.Query(s.rebind(`SELECT payload_json, status, retry_count, last_error, next_attempt_at, created_at, updated_at, dispatched_at FROM outbox_events WHERE status = ? AND (next_attempt_at IS NULL OR next_attempt_at <= ?) AND (claimed_until IS NULL OR claimed_until <= ?) ORDER BY created_at ASC, event_id ASC`),
-		OutboxStatusPending, nowUTC, nowUTC)
+	var q string
+	if s.dialect == DialectPostgres {
+		q = `SELECT payload_json, status, retry_count, last_error, next_attempt_at, created_at, updated_at, dispatched_at FROM outbox_events WHERE status = ? AND (next_attempt_at IS NULL OR next_attempt_at <= ?) AND (claimed_until IS NULL OR claimed_until <= NOW()) ORDER BY created_at ASC, event_id ASC`
+	} else {
+		q = `SELECT payload_json, status, retry_count, last_error, next_attempt_at, created_at, updated_at, dispatched_at FROM outbox_events WHERE status = ? AND (next_attempt_at IS NULL OR next_attempt_at <= ?) AND (claimed_until IS NULL OR claimed_until <= CURRENT_TIMESTAMP) ORDER BY created_at ASC, event_id ASC`
+	}
+	rows, err := s.db.Query(s.rebind(q), OutboxStatusPending, nowUTC)
 	if err != nil {
 		return nil
 	}
+	defer rows.Close()
 
-	var scanned []OutboxRecord
+	var out []OutboxRecord
 	for rows.Next() {
 		rec, err := scanOutboxRecord(rows)
 		if err != nil {
 			continue
 		}
-		scanned = append(scanned, rec)
-	}
-	rowsErr := rows.Err()
-	_ = rows.Close()
-	if rowsErr != nil {
-		return nil
-	}
-
-	s.leaseMu.Lock()
-	for id, until := range s.leases {
-		if !until.After(now) {
-			delete(s.leases, id)
-		}
-	}
-	out := make([]OutboxRecord, 0, len(scanned))
-	for _, rec := range scanned {
-		if until, ok := s.leases[rec.Event.ID]; ok && until.After(now) {
-			continue
-		}
 		out = append(out, rec)
 	}
-	s.leaseMu.Unlock()
+	if rows.Err() != nil {
+		return nil
+	}
 	return out
 }
 
 func (s *SQLStore) TryClaimOutbox(eventID string, ttl time.Duration) bool {
-	if eventID == "" {
+	return s.TryClaimOutboxOwned(eventID, "__legacy__", ttl)
+}
+
+func (s *SQLStore) TryClaimOutboxOwned(eventID, ownerToken string, ttl time.Duration) bool {
+	if eventID == "" || strings.TrimSpace(ownerToken) == "" {
 		return false
 	}
 	if ttl <= 0 {
 		ttl = 10 * time.Second
 	}
-	now := time.Now().UTC()
-	until := now.Add(ttl)
-
-	s.leaseMu.Lock()
-	for id, exp := range s.leases {
-		if !exp.After(now) {
-			delete(s.leases, id)
-		}
+	ttlMS := ttl.Milliseconds()
+	if ttlMS <= 0 {
+		ttlMS = 1
 	}
-	if exp, ok := s.leases[eventID]; ok && exp.After(now) {
-		s.leaseMu.Unlock()
-		return false
+	var q string
+	if s.dialect == DialectPostgres {
+		q = `UPDATE outbox_events SET claimed_by = ?, claimed_until = NOW() + (? * INTERVAL '1 millisecond'), updated_at = NOW() WHERE event_id = ? AND status = ? AND (claimed_until IS NULL OR claimed_until <= NOW())`
+	} else {
+		q = `UPDATE outbox_events SET claimed_by = ?, claimed_until = datetime('now', '+' || ? || ' milliseconds'), updated_at = CURRENT_TIMESTAMP WHERE event_id = ? AND status = ? AND (claimed_until IS NULL OR claimed_until <= CURRENT_TIMESTAMP)`
 	}
-	s.leaseMu.Unlock()
-
-	res, err := s.db.Exec(s.rebind(`UPDATE outbox_events SET claimed_until = ?, updated_at = ? WHERE event_id = ? AND status = ? AND (claimed_until IS NULL OR claimed_until <= ?)`),
-		until, now, eventID, OutboxStatusPending, now)
+	res, err := s.db.Exec(s.rebind(q), strings.TrimSpace(ownerToken), ttlMS, eventID, OutboxStatusPending)
 	if err != nil {
 		return false
 	}
 	aff, err := res.RowsAffected()
-	if err != nil || aff <= 0 {
-		return false
-	}
-
-	s.leaseMu.Lock()
-	s.leases[eventID] = until
-	s.leaseMu.Unlock()
-	return true
+	return err == nil && aff > 0
 }
 
 func (s *SQLStore) ReleaseOutboxClaim(eventID string) {
 	if eventID == "" {
 		return
 	}
-	_, _ = s.db.Exec(s.rebind(`UPDATE outbox_events SET claimed_until = NULL WHERE event_id = ?`), eventID)
-	s.leaseMu.Lock()
-	delete(s.leases, eventID)
-	s.leaseMu.Unlock()
+	_, _ = s.db.Exec(s.rebind(`UPDATE outbox_events SET claimed_by = '', claimed_until = NULL WHERE event_id = ?`), eventID)
+}
+
+func (s *SQLStore) ReleaseOutboxClaimOwned(eventID, ownerToken string) {
+	if eventID == "" || strings.TrimSpace(ownerToken) == "" {
+		return
+	}
+	_, _ = s.db.Exec(s.rebind(`UPDATE outbox_events SET claimed_by = '', claimed_until = NULL WHERE event_id = ? AND claimed_by = ?`), eventID, strings.TrimSpace(ownerToken))
 }
 
 func (s *SQLStore) MarkOutboxDispatched(eventID string) error {
@@ -883,17 +898,11 @@ func (s *SQLStore) MarkOutboxDispatched(eventID string) error {
 		return fmt.Errorf("outbox event %s is %s; requeue before marking dispatched", eventID, status)
 	}
 	now := time.Now().UTC()
-	if _, err := tx.ExecContext(ctx, s.rebind(`UPDATE outbox_events SET status = ?, last_error = '', next_attempt_at = NULL, claimed_until = NULL, updated_at = ?, dispatched_at = ? WHERE event_id = ?`),
+	if _, err := tx.ExecContext(ctx, s.rebind(`UPDATE outbox_events SET status = ?, last_error = '', next_attempt_at = NULL, claimed_by = '', claimed_until = NULL, updated_at = ?, dispatched_at = ? WHERE event_id = ?`),
 		OutboxStatusDispatched, now, now, eventID); err != nil {
 		return err
 	}
-	if err := tx.Commit(); err != nil {
-		return err
-	}
-	s.leaseMu.Lock()
-	delete(s.leases, eventID)
-	s.leaseMu.Unlock()
-	return nil
+	return tx.Commit()
 }
 
 func (s *SQLStore) RecordOutboxFailure(eventID, lastErr string, nextAttempt time.Time, maxRetries int) (OutboxRecord, error) {
@@ -932,16 +941,13 @@ func (s *SQLStore) RecordOutboxFailure(eventID, lastErr string, nextAttempt time
 		t := nextAttempt.UTC()
 		rec.NextAttemptAt = &t
 	}
-	if _, err := tx.ExecContext(ctx, s.rebind(`UPDATE outbox_events SET status = ?, retry_count = ?, last_error = ?, next_attempt_at = ?, claimed_until = NULL, updated_at = ? WHERE event_id = ?`),
+	if _, err := tx.ExecContext(ctx, s.rebind(`UPDATE outbox_events SET status = ?, retry_count = ?, last_error = ?, next_attempt_at = ?, claimed_by = '', claimed_until = NULL, updated_at = ? WHERE event_id = ?`),
 		rec.Status, rec.RetryCount, rec.LastError, rec.NextAttemptAt, now, eventID); err != nil {
 		return OutboxRecord{}, err
 	}
 	if err := tx.Commit(); err != nil {
 		return OutboxRecord{}, err
 	}
-	s.leaseMu.Lock()
-	delete(s.leases, eventID)
-	s.leaseMu.Unlock()
 	return rec, nil
 }
 
@@ -974,16 +980,13 @@ func (s *SQLStore) RequeueDeadLetter(eventID string) (OutboxRecord, error) {
 	rec.LastError = ""
 	rec.NextAttemptAt = nil
 	rec.UpdatedAt = now
-	if _, err := tx.ExecContext(ctx, s.rebind(`UPDATE outbox_events SET status = ?, retry_count = 0, last_error = '', next_attempt_at = NULL, claimed_until = NULL, updated_at = ? WHERE event_id = ?`),
+	if _, err := tx.ExecContext(ctx, s.rebind(`UPDATE outbox_events SET status = ?, retry_count = 0, last_error = '', next_attempt_at = NULL, claimed_by = '', claimed_until = NULL, updated_at = ? WHERE event_id = ?`),
 		OutboxStatusPending, now, eventID); err != nil {
 		return OutboxRecord{}, err
 	}
 	if err := tx.Commit(); err != nil {
 		return OutboxRecord{}, err
 	}
-	s.leaseMu.Lock()
-	delete(s.leases, eventID)
-	s.leaseMu.Unlock()
 	return rec, nil
 }
 

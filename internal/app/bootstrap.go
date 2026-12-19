@@ -269,10 +269,12 @@ func NewAllInOneWithDeps(cfg config.Config, customStore store.Store, customBus e
 					Secret: cfg.EventBusWebhookSecret,
 				})
 			}
+			isDev := strings.EqualFold(strings.TrimSpace(cfg.Mode), "dev")
 			bus, err = events.NewWebhookBus(events.WebhookConfig{
-				NodeID:        cfg.NodeID,
-				Endpoints:     eps,
-				SigningSecret: cfg.EventBusWebhookSecret,
+				NodeID:         cfg.NodeID,
+				Endpoints:      eps,
+				SigningSecret:  cfg.EventBusWebhookSecret,
+				BlockLinkLocal: !isDev,
 			})
 		default:
 			err = fmt.Errorf("unsupported event_bus driver %q", cfg.EventBusDriver)
@@ -318,7 +320,11 @@ func NewAllInOneWithDeps(cfg config.Config, customStore store.Store, customBus e
 		if egressAddr == "" {
 			egressAddr = "127.0.0.1:0"
 		}
-		egressProxy = egress.NewTransparentProxy(vcr, egress.WithAllowPrivateIPs(strings.EqualFold(strings.TrimSpace(cfg.Mode), "dev")))
+		isDevEgress := strings.EqualFold(strings.TrimSpace(cfg.Mode), "dev")
+		egressProxy = egress.NewTransparentProxy(vcr,
+			egress.WithAllowPrivateIPs(isDevEgress),
+			egress.WithBlockLinkLocal(true),
+		)
 		if err := egressProxy.Start(egressAddr); err != nil {
 			cleanupDeps()
 			return nil, fmt.Errorf("start egress proxy on %s: %w", egressAddr, err)

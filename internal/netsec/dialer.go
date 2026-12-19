@@ -35,14 +35,28 @@ var (
 		"::/128",        // 未指定
 		"::1/128",       // 回环
 		"::/96",         // 废弃 IPv4-compatible IPv6
+		"::ffff:0:0:0/96", // RFC 2765 IPv4-translated
 		"64:ff9b::/96",  // RFC 6052 NAT64 well-known prefix
 		"64:ff9b:1::/48", // RFC 8215 NAT64 local-use prefix
 		"100::/64",      // RFC 6666 discard-only
+		"2001::/32",     // RFC 4380 Teredo
 		"2001:db8::/32", // RFC 3849 文档网段
+		"2002::/16",     // RFC 3056 6to4
+		"3fff::/20",     // RFC 9637 文档网段
 		"fc00::/7",      // RFC 4193 ULA 私网
 		"fe80::/10",     // 链路本地
+		"fec0::/10",     // 废弃 site-local
 		"ff00::/8",      // 组播
 	)
+
+	prefixNAT64WellKnown  = netip.MustParsePrefix("64:ff9b::/96")
+	prefixNAT64LocalUse   = netip.MustParsePrefix("64:ff9b:1::/48")
+	prefixIPv4Compatible  = netip.MustParsePrefix("::/96")
+	prefixIPv4Translated  = netip.MustParsePrefix("::ffff:0:0:0/96")
+	prefix6to4            = netip.MustParsePrefix("2002::/16")
+	prefixTeredo          = netip.MustParsePrefix("2001::/32")
+	addrAliyunMetadata    = netip.MustParseAddr("100.100.100.200")
+	addrAWSMetadataIPv6   = netip.MustParseAddr("fd00:ec2::254")
 )
 
 func mustParsePrefixes(raw ...string) []netip.Prefix {
@@ -54,12 +68,12 @@ func mustParsePrefixes(raw ...string) []netip.Prefix {
 }
 
 // IsDisallowedAddr 判断 netip.Addr 是否属于被零信任 SSRF 守卫阻断的地址。
-// 会先调用 Unmap() 剥离 IPv4-mapped IPv6（如 ::ffff:127.0.0.1）以统一按 IPv4 规则检查。
+// 会先调用 Unmap().WithZone("") 剥离 IPv4-mapped IPv6 与 IPv6 Zone ID 以防止 Prefix.Contains 绕过。
 func IsDisallowedAddr(addr netip.Addr) bool {
 	if !addr.IsValid() {
 		return true
 	}
-	a := addr.Unmap()
+	a := addr.Unmap().WithZone("")
 	if a.IsLoopback() || a.IsPrivate() || a.IsLinkLocalUnicast() || a.IsLinkLocalMulticast() || a.IsMulticast() || a.IsUnspecified() {
 		return true
 	}
@@ -83,7 +97,7 @@ func IsDisallowedIP(ip net.IP) bool {
 	return IsDisallowedAddr(addr)
 }
 
-// IsLinkLocalOrUnspecifiedIP 仅判定链路本地、未指定或组播地址（含 IPv4-mapped IPv6 与 NAT64 映射的链路本地地址）。
+// IsLinkLocalOrUnspecifiedIP 判定链路本地、未指定、组播、过渡隧道地址及常见云实例元数据地址。
 func IsLinkLocalOrUnspecifiedIP(ip net.IP) bool {
 	if len(ip) == 0 {
 		return true
@@ -92,15 +106,22 @@ func IsLinkLocalOrUnspecifiedIP(ip net.IP) bool {
 	if !ok {
 		return true
 	}
-	a := addr.Unmap()
+	a := addr.Unmap().WithZone("")
 	if a.IsLinkLocalUnicast() || a.IsLinkLocalMulticast() || a.IsUnspecified() || a.IsMulticast() {
 		return true
 	}
-	// 检查 NAT64 前缀是否嵌入了链路本地或未指定 IPv4
-	if a.Is6() && (netip.MustParsePrefix("64:ff9b::/96").Contains(a) || netip.MustParsePrefix("64:ff9b:1::/48").Contains(a)) {
-		b := a.As16()
-		embedded := netip.AddrFrom4([4]byte{b[12], b[13], b[14], b[15]})
-		return embedded.IsLinkLocalUnicast() || embedded.IsLinkLocalMulticast() || embedded.IsUnspecified() || embedded.IsMulticast()
+	if a == addrAliyunMetadata || a == addrAWSMetadataIPv6 {
+		return true
+	}
+	if a.Is6() {
+		if prefixNAT64LocalUse.Contains(a) || prefix6to4.Contains(a) || prefixTeredo.Contains(a) {
+			return true
+		}
+		if prefixNAT64WellKnown.Contains(a) || prefixIPv4Translated.Contains(a) || (prefixIPv4Compatible.Contains(a) && !a.IsLoopback()) {
+			b := a.As16()
+			embedded := netip.AddrFrom4([4]byte{b[12], b[13], b[14], b[15]})
+			return embedded.IsLinkLocalUnicast() || embedded.IsLinkLocalMulticast() || embedded.IsUnspecified() || embedded.IsMulticast() || embedded == addrAliyunMetadata
+		}
 	}
 	return false
 }
@@ -117,7 +138,7 @@ func ValidateHost(host string, allowPrivate bool) error {
 	if allowPrivate {
 		return nil
 	}
-	lower := strings.ToLower(strings.TrimSuffix(unbracketed, "."))
+	lower := strings.ToLower(strings.TrimRight(unbracketed, "."))
 	if lower == "localhost" || strings.HasSuffix(lower, ".localhost") {
 		return fmt.Errorf("%w: host %q", ErrDisallowedAddress, host)
 	}
@@ -137,8 +158,8 @@ func NewSafeDialContext(base *net.Dialer, allowPrivate bool) func(ctx context.Co
 	return NewSafeDialContextWithLookup(base, allowPrivate, false, nil)
 }
 
-// NewSafeDialContextWithLookup 支持显式控制 blockPrivate / blockLinkLocal 及注入 DNS 解析函数。
-func NewSafeDialContextWithLookup(base *net.Dialer, allowPrivate, blockLinkLocalOnly bool, lookup LookupFunc) func(ctx context.Context, network, addr string) (net.Conn, error) {
+// NewSafeDialContextWithLookup 支持显式控制 allowPrivate / blockLinkLocal 及注入 DNS 解析函数。
+func NewSafeDialContextWithLookup(base *net.Dialer, allowPrivate, blockLinkLocal bool, lookup LookupFunc) func(ctx context.Context, network, addr string) (net.Conn, error) {
 	if base == nil {
 		base = &net.Dialer{}
 	}
@@ -146,7 +167,7 @@ func NewSafeDialContextWithLookup(base *net.Dialer, allowPrivate, blockLinkLocal
 		lookup = net.DefaultResolver.LookupIPAddr
 	}
 	return func(ctx context.Context, network, addr string) (net.Conn, error) {
-		if allowPrivate && !blockLinkLocalOnly {
+		if allowPrivate && !blockLinkLocal {
 			return base.DialContext(ctx, network, addr)
 		}
 		host, port, err := net.SplitHostPort(addr)
@@ -159,14 +180,14 @@ func NewSafeDialContextWithLookup(base *net.Dialer, allowPrivate, blockLinkLocal
 			if !allowPrivate && IsDisallowedIP(ip) {
 				return fmt.Errorf("%w: host %q resolved to %s", ErrDisallowedAddress, host, ip.String())
 			}
-			if blockLinkLocalOnly && IsLinkLocalOrUnspecifiedIP(ip) {
-				return fmt.Errorf("%w: host %q resolved to link-local/unspecified %s", ErrDisallowedAddress, host, ip.String())
+			if blockLinkLocal && IsLinkLocalOrUnspecifiedIP(ip) {
+				return fmt.Errorf("%w: host %q resolved to link-local/metadata/unspecified %s", ErrDisallowedAddress, host, ip.String())
 			}
 			return nil
 		}
 
 		if !allowPrivate {
-			lower := strings.ToLower(strings.TrimSuffix(unbracketed, "."))
+			lower := strings.ToLower(strings.TrimRight(unbracketed, "."))
 			if lower == "localhost" || strings.HasSuffix(lower, ".localhost") {
 				return nil, fmt.Errorf("%w: host %q", ErrDisallowedAddress, host)
 			}
@@ -178,7 +199,7 @@ func NewSafeDialContextWithLookup(base *net.Dialer, allowPrivate, blockLinkLocal
 			if err := checkIP(ip); err != nil {
 				return nil, err
 			}
-			return base.DialContext(ctx, network, net.JoinHostPort(parsed.String(), port))
+			return base.DialContext(ctx, network, net.JoinHostPort(parsed.WithZone("").String(), port))
 		}
 
 		ips, err := lookup(ctx, unbracketed)

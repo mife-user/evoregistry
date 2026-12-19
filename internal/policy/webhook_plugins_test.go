@@ -327,3 +327,23 @@ func TestLiveDeliveryHMACRetryAndSSRFGuards(t *testing.T) {
 		t.Fatalf("expected UTF-8 safe truncation to 2 chars (6 bytes), got %q", got)
 	}
 }
+
+func TestDispatchWebhookShortCircuitsSSRFWithoutRetry(t *testing.T) {
+	evt := cloudevents.NewEvent(cloudevents.EventEvolutionQuarantined, "core", "tool:a", nil)
+	start := time.Now()
+	_, err := dispatchWebhook(
+		context.Background(),
+		DeliveryConfig{AllowPrivateIPs: false},
+		Rule{WebhookURL: "http://169.254.169.254/hook", Plugin: "webhook"},
+		evt,
+		"dlv-ssrf",
+		"",
+		"secret",
+	)
+	if err == nil || !strings.Contains(err.Error(), "SSRF") {
+		t.Fatalf("expected SSRF rejection, got %v", err)
+	}
+	if time.Since(start) > 200*time.Millisecond {
+		t.Fatalf("expected immediate SSRF short-circuit, took %s", time.Since(start))
+	}
+}

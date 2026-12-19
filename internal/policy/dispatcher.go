@@ -70,15 +70,12 @@ func validateWebhookURL(rawURL string, allowPrivate bool) (*url.URL, error) {
 	return u, nil
 }
 
-func isDisallowedIP(ip net.IP) bool {
-	return netsec.IsDisallowedIP(ip)
-}
-
 func newPolicyTransport(allowPrivate bool) *http.Transport {
 	dialer := &net.Dialer{Timeout: defaultDispatchTimeout}
 	return &http.Transport{
 		Proxy:               nil,
 		DialContext:         netsec.NewSafeDialContext(dialer, allowPrivate),
+		TLSHandshakeTimeout: defaultDispatchTimeout,
 		MaxIdleConnsPerHost: 16,
 		IdleConnTimeout:     30 * time.Second,
 	}
@@ -182,6 +179,9 @@ func dispatchWebhookWithTransport(ctx context.Context, cfg DeliveryConfig, share
 		resp, err := client.Do(req)
 		if err != nil {
 			lastErr = err
+			if errors.Is(err, netsec.ErrDisallowedAddress) {
+				return 0, lastErr
+			}
 			continue
 		}
 		respBody, _ := io.ReadAll(io.LimitReader(resp.Body, maxResponseReadBytes))

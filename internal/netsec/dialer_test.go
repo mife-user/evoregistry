@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/netip"
 	"testing"
+	"time"
 )
 
 func TestIsDisallowedAddr(t *testing.T) {
@@ -119,5 +120,78 @@ func TestNewSafeDialContextBlocksDNSRebinding(t *testing.T) {
 	_, err = dialLinkLocal(context.Background(), "tcp", "meta.example:80")
 	if !errors.Is(err, ErrDisallowedAddress) {
 		t.Fatalf("expected NAT64 link-local blocked, got %v", err)
+	}
+}
+
+func TestIsDisallowedAddrZoneAndTransitionPrefixes(t *testing.T) {
+	blocked := []string{
+		"64:ff9b::169.254.169.254%eth0",
+		"64:ff9b:1::10.0.0.1%eth0",
+		"::127.0.0.1%eth0",
+		"100::1%eth0",
+		"2001:db8::1%eth0",
+		"fe80::1%eth0",
+		"::1%lo0",
+		"2002:a9fe:a9fe::1",
+		"2001::1",
+		"::ffff:0:127.0.0.1",
+		"fec0::1",
+		"3fff::1",
+	}
+	for _, s := range blocked {
+		addr, err := netip.ParseAddr(s)
+		if err != nil {
+			t.Fatalf("parse %q failed: %v", s, err)
+		}
+		if !IsDisallowedAddr(addr) {
+			t.Errorf("expected %s to be disallowed", s)
+		}
+	}
+
+	if err := ValidateHost("[64:ff9b::169.254.169.254%eth0]", false); !errors.Is(err, ErrDisallowedAddress) {
+		t.Fatalf("expected zoned NAT64 host blocked, got %v", err)
+	}
+	if err := ValidateHost("localhost..", false); !errors.Is(err, ErrDisallowedAddress) {
+		t.Fatalf("expected localhost.. blocked, got %v", err)
+	}
+}
+
+func TestIsLinkLocalOrUnspecifiedIPAndAllowLoopback(t *testing.T) {
+	blocked := []string{
+		"169.254.169.254",
+		"100.100.100.200",
+		"fd00:ec2::254",
+		"fe80::1",
+		"0.0.0.0",
+		"::169.254.169.254",
+		"::ffff:0:169.254.169.254",
+		"64:ff9b::169.254.169.254",
+		"64:ff9b:1::10.0.0.1",
+		"2002:a9fe:a9fe::",
+		"2001::1",
+	}
+	for _, s := range blocked {
+		if !IsLinkLocalOrUnspecifiedIP(net.ParseIP(s)) {
+			t.Errorf("expected %s blocked by IsLinkLocalOrUnspecifiedIP", s)
+		}
+	}
+	for _, s := range []string{"127.0.0.1", "10.0.0.1", "192.168.1.10", "::1"} {
+		if IsLinkLocalOrUnspecifiedIP(net.ParseIP(s)) {
+			t.Errorf("expected %s allowed by IsLinkLocalOrUnspecifiedIP", s)
+		}
+	}
+
+	// 验证 allowPrivate=true, blockLinkLocal=true 不会以 ErrDisallowedAddress 拦截回环地址
+	dial := NewSafeDialContextWithLookup(&net.Dialer{Timeout: 50 * time.Millisecond}, true, true, nil)
+	conn, err := dial(context.Background(), "tcp", "127.0.0.1:1")
+	if err == nil {
+		_ = conn.Close()
+	} else if errors.Is(err, ErrDisallowedAddress) {
+		t.Fatalf("expected loopback dial not blocked by SSRF guard when allowPrivate=true, blockLinkLocal=true, got %v", err)
+	}
+	// 验证同一组合下 NAT64 元数据地址仍被 ErrDisallowedAddress 拦截
+	_, err = dial(context.Background(), "tcp", "[64:ff9b::169.254.169.254]:80")
+	if !errors.Is(err, ErrDisallowedAddress) {
+		t.Fatalf("expected NAT64 metadata blocked when allowPrivate=true, blockLinkLocal=true, got %v", err)
 	}
 }

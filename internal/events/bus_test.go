@@ -454,6 +454,37 @@ func TestWebhookBusBroadcastHMACDedupAndRetry(t *testing.T) {
 	}
 }
 
+func TestWebhookBusIgnoresEnvProxyAndBlocksSSRF(t *testing.T) {
+	t.Setenv("HTTP_PROXY", "http://127.0.0.1:9")
+	t.Setenv("HTTPS_PROXY", "http://127.0.0.1:9")
+
+	bus, err := NewWebhookBus(WebhookConfig{
+		NodeID:          "ssrf-check",
+		SigningSecret:   "secret",
+		BlockPrivateIPs: true,
+		BlockLinkLocal:  true,
+		Endpoints: []WebhookEndpoint{
+			{URL: "http://169.254.169.254/latest/meta-data/", MaxRetries: 3, Timeout: 500 * time.Millisecond},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bus.Close()
+
+	start := time.Now()
+	err = bus.Publish(context.Background(), cloudevents.NewEvent(cloudevents.EventRoutePromoted, "core", "tool:a@stable", nil))
+	if err == nil || !strings.Contains(err.Error(), "ssrf guard") {
+		t.Fatalf("expected ssrf guard block even with HTTP_PROXY set, got %v", err)
+	}
+	if time.Since(start) > 100*time.Millisecond {
+		t.Fatalf("expected deterministic SSRF error not to retry/backoff, took %s", time.Since(start))
+	}
+	if err := validateWebhookURL("http://user:pass@example.com/hook"); err == nil {
+		t.Fatal("expected webhook URL with embedded credentials rejected")
+	}
+}
+
 type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {

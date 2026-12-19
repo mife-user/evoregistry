@@ -28,8 +28,9 @@ const (
 	defaultMaxBodyCapture    = 16 * 1024
 	maxVCRBodyBytes          = 1 << 20 // 1MB VCR 响应体录制上限
 	defaultMaxSessions       = 4096
-	defaultMaxTransferBytes  = 64 << 20 // 64MB 单连接转发流量上限
+	defaultMaxTransferBytes  = 64 << 20 // 64MB 单方向传输流量上限
 	defaultTunnelIdleTimeout = 60 * time.Second
+	defaultMaxTunnelDuration = 5 * time.Minute
 	defaultProxyHTTPTimeout  = 30 * time.Second
 )
 
@@ -352,28 +353,129 @@ func ValidateEgressURL(rawURL string, allowlist []string) error {
 	return fmt.Errorf("egress denied: url %q does not match any security_manifest allowlist rule", rawURL)
 }
 
-// isLiteralNon443PortAllowed 确保非 443 端口规则显式字面约束目标端口，拒绝 [0-9]{2,4} 等宽泛通配放行敏感端口。
-func isLiteralNon443PortAllowed(authPat, port string) bool {
-	// 必须显式出现 ":<port>" 字面量，避免字符类/量词放行 22/3306/6379 等内网端口
+// isLiteralNon443PortAllowed 确保非 443 端口规则中存在明确绑定在 authority 末尾的纯字面 ":<port>"，
+// 拒绝 [0-9]{2,4}、可选后缀 :844(?:3)? 及 user:5432@host 异位子串绕过，并避免多分支前项掩盖合法分支。
+func isLiteralNon443PortAllowed(authPat, hostToken, port string) bool {
+	branches := splitAuthorityBranches(authPat)
 	needle := ":" + port
-	idx := strings.Index(authPat, needle)
-	if idx < 0 {
-		return false
-	}
-	after := idx + len(needle)
-	if after < len(authPat) {
-		ch := authPat[after]
-		if ch >= '0' && ch <= '9' {
-			return false
+	for _, br := range branches {
+		br = strings.TrimSpace(br)
+		if br == "" || !strings.HasSuffix(br, needle) {
+			continue
+		}
+		// 剥离末尾字面 ":<port>" 后，前部必须能单独匹配目标 hostToken（且不能含有未闭合的 user:pass@）
+		hostPart := br[:len(br)-len(needle)]
+		if hostPart == "" {
+			continue
+		}
+		// 禁止端口紧邻前部的可选/分组修饰造成歧义（例如 (?:a:8443)? 已被剥离外层括号后不会命中）
+		re, err := regexp.Compile("^(?:" + hostPart + ")$")
+		if err != nil {
+			continue
+		}
+		if re.MatchString(hostToken) {
+			return true
 		}
 	}
-	return true
+	return false
+}
+
+// splitAuthorityBranches 展开 authority 正则中的顶层分组与 | 分支（用于结构化验证字面端口）。
+func splitAuthorityBranches(pat string) []string {
+	p := strings.TrimSpace(pat)
+	for strings.HasPrefix(p, "(") && strings.HasSuffix(p, ")") {
+		// 仅剥离真正包裹整个表达式的最外层括号
+		inner := p
+		if strings.HasPrefix(inner, "(?:") {
+			inner = inner[3 : len(inner)-1]
+		} else {
+			inner = inner[1 : len(inner)-1]
+		}
+		if !isBalancedParens(inner) {
+			break
+		}
+		p = strings.TrimSpace(inner)
+	}
+	var out []string
+	escaped := false
+	inClass := false
+	depth := 0
+	start := 0
+	for i := 0; i < len(p); i++ {
+		ch := p[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if ch == '\\' {
+			escaped = true
+			continue
+		}
+		if inClass {
+			if ch == ']' {
+				inClass = false
+			}
+			continue
+		}
+		switch ch {
+		case '[':
+			inClass = true
+		case '(':
+			depth++
+		case ')':
+			if depth > 0 {
+				depth--
+			}
+		case '|':
+			if depth == 0 {
+				out = append(out, p[start:i])
+				start = i + 1
+			}
+		}
+	}
+	out = append(out, p[start:])
+	return out
+}
+
+func isBalancedParens(s string) bool {
+	escaped := false
+	inClass := false
+	depth := 0
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if ch == '\\' {
+			escaped = true
+			continue
+		}
+		if inClass {
+			if ch == ']' {
+				inClass = false
+			}
+			continue
+		}
+		switch ch {
+		case '[':
+			inClass = true
+		case '(':
+			depth++
+		case ')':
+			depth--
+			if depth < 0 {
+				return false
+			}
+		}
+	}
+	return depth == 0 && !inClass
 }
 
 // ValidateConnectAuthority 针对 HTTPS CONNECT 隧道校验目标 host:port：
 // 1. 拒绝纯 http:// 规则放行 CONNECT；
 // 2. 结合括号深度与字符类状态安全提取协议后的 authority 正则段；
-// 3. 端口 443 默认允许匹配主机或 host:443；非 443 端口仅当规则显式字面约束端口且拒绝哨兵端口与裸主机时才放行。
+// 3. 端口 443 默认允许匹配主机或 host:443；非 443 端口仅当规则分支显式以纯字面 :<port> 结尾且不匹配裸主机或其他哨兵端口时才放行。
 func ValidateConnectAuthority(hostPort string, allowlist []string) error {
 	if len(allowlist) == 0 {
 		return fmt.Errorf("egress denied: empty allowlist blocks CONNECT %q", hostPort)
@@ -388,6 +490,7 @@ func ValidateConnectAuthority(hostPort string, allowlist []string) error {
 		hostToken = "[" + host + "]"
 	}
 	hostWithPort := net.JoinHostPort(host, port)
+	sentinelPorts := []string{"65534", "1", "22", "80", "3306", "6379", "8080"}
 
 	for _, pattern := range allowlist {
 		if _, err := regexp.Compile(pattern); err != nil {
@@ -407,17 +510,21 @@ func ValidateConnectAuthority(hostPort string, allowlist []string) error {
 			}
 			continue
 		}
-		// 非 443 端口防绕过：规则必须显式字面包含目标 :port，且不得靠 .* / [0-9]{2,4} 等通配匹配敏感哨兵端口或裸主机
-		if authRe.MatchString(hostWithPort) &&
-			isLiteralNon443PortAllowed(authPat, port) &&
-			!authRe.MatchString(hostToken) &&
-			!authRe.MatchString(net.JoinHostPort(host, "65534")) &&
-			!authRe.MatchString(net.JoinHostPort(host, "1")) &&
-			!authRe.MatchString(net.JoinHostPort(host, "22")) &&
-			!authRe.MatchString(net.JoinHostPort(host, "80")) &&
-			!authRe.MatchString(net.JoinHostPort(host, "3306")) &&
-			!authRe.MatchString(net.JoinHostPort(host, "6379")) &&
-			!authRe.MatchString(net.JoinHostPort(host, "8080")) {
+		// 非 443 端口防绕过：规则分支必须显式以纯字面 :port 结尾且匹配 hostToken，并拒绝通配匹配裸主机及其他哨兵端口
+		if !authRe.MatchString(hostWithPort) || !isLiteralNon443PortAllowed(authPat, hostToken, port) || authRe.MatchString(hostToken) {
+			continue
+		}
+		matchedSentinel := false
+		for _, sp := range sentinelPorts {
+			if sp == port {
+				continue
+			}
+			if authRe.MatchString(net.JoinHostPort(host, sp)) {
+				matchedSentinel = true
+				break
+			}
+		}
+		if !matchedSentinel {
 			return nil
 		}
 	}
@@ -443,11 +550,19 @@ func splitHostPortDefault443(hostPort string) (string, string, error) {
 	if host == "" {
 		return "", "", errors.New("empty host")
 	}
+	if port == "" || port[0] == '0' {
+		return "", "", fmt.Errorf("invalid port %q", port)
+	}
+	for i := 0; i < len(port); i++ {
+		if port[i] < '0' || port[i] > '9' {
+			return "", "", fmt.Errorf("invalid port %q", port)
+		}
+	}
 	pNum, err := strconv.Atoi(port)
 	if err != nil || pNum < 1 || pNum > 65535 {
 		return "", "", fmt.Errorf("invalid port %q", port)
 	}
-	return host, port, nil
+	return host, strconv.Itoa(pNum), nil
 }
 
 func extractHTTPSAuthorityPattern(pattern string) (string, bool) {
@@ -557,7 +672,7 @@ func (p *ControlledProxy) Do(req *http.Request, allowlist []string, sideEffect v
 		return nil, err
 	}
 
-	vcrKey := req.Method + " " + rawURL
+	vcrKey := redactVCRKey(req.Method + " " + rawURL)
 	if replayVCR && sideEffect != v1.SideEffectReadOnly {
 		if stub, ok := p.vcr.Lookup(vcrKey); ok {
 			cp := stub
@@ -594,10 +709,25 @@ type proxySession struct {
 	id           string
 	artifact     v1.ToolArtifact
 	replayVCR    bool
+	ctx          context.Context
+	cancel       context.CancelFunc
 	exchanges    []v1.HTTPExchange
 	blockedError string
 	conns        map[net.Conn]struct{}
 	closed       bool
+}
+
+func (s *proxySession) isClosed() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.closed
+}
+
+func (s *proxySession) context() context.Context {
+	if s.ctx != nil {
+		return s.ctx
+	}
+	return context.Background()
 }
 
 func (s *proxySession) addConn(cs ...net.Conn) bool {
@@ -626,6 +756,7 @@ func (s *proxySession) removeConn(c net.Conn) {
 func (s *proxySession) closeAndSummary() SessionSummary {
 	s.mu.Lock()
 	s.closed = true
+	cancel := s.cancel
 	toClose := make([]net.Conn, 0, len(s.conns))
 	for c := range s.conns {
 		toClose = append(toClose, c)
@@ -634,6 +765,9 @@ func (s *proxySession) closeAndSummary() SessionSummary {
 	out := s.summaryLocked()
 	s.mu.Unlock()
 
+	if cancel != nil {
+		cancel()
+	}
 	for _, c := range toClose {
 		_ = c.Close()
 	}
@@ -703,6 +837,13 @@ func WithAllowPrivateIPs(allow bool) ProxyOption {
 	}
 }
 
+// WithBlockLinkLocal 即使在 allowPrivateIPs=true 时仍强制阻断链路本地/云元数据/未指定地址。
+func WithBlockLinkLocal(block bool) ProxyOption {
+	return func(p *TransparentProxy) {
+		p.blockLinkLocal = block
+	}
+}
+
 // WithMaxSessions 设置并发会话上限，防止代理会话表无界堆积。
 func WithMaxSessions(max int) ProxyOption {
 	return func(p *TransparentProxy) {
@@ -712,7 +853,7 @@ func WithMaxSessions(max int) ProxyOption {
 	}
 }
 
-// WithTransferLimits 设置单次 HTTP/CONNECT 传输字节上限与隧道空闲超时。
+// WithTransferLimits 设置单方向 HTTP/CONNECT 传输字节上限与隧道空闲超时。
 func WithTransferLimits(maxBytes int64, idleTimeout time.Duration) ProxyOption {
 	return func(p *TransparentProxy) {
 		if maxBytes > 0 {
@@ -720,6 +861,15 @@ func WithTransferLimits(maxBytes int64, idleTimeout time.Duration) ProxyOption {
 		}
 		if idleTimeout > 0 {
 			p.tunnelIdleTimeout = idleTimeout
+		}
+	}
+}
+
+// WithMaxTunnelDuration 设置 CONNECT 隧道总生命周期超时（防止慢速保活永久占槽）。
+func WithMaxTunnelDuration(d time.Duration) ProxyOption {
+	return func(p *TransparentProxy) {
+		if d > 0 {
+			p.maxTunnelDuration = d
 		}
 	}
 }
@@ -734,10 +884,12 @@ type TransparentProxy struct {
 	dialContext       func(ctx context.Context, network, addr string) (net.Conn, error)
 	customDialer      bool
 	allowPrivateIPs   bool
+	blockLinkLocal    bool
 	maxSessions       int
 	maxBodyCapture    int
 	maxTransferBytes  int64
 	tunnelIdleTimeout time.Duration
+	maxTunnelDuration time.Duration
 	httpClient        *http.Client
 	server            *http.Server
 	addr              string
@@ -746,6 +898,7 @@ type TransparentProxy struct {
 }
 
 // NewTransparentProxy 创建透明出向代理实例（默认开启 SSRF / DNS Rebinding 阻断）。
+// 注意：WithDialContext 会绕过默认 netsec 安全拨号器，仅用于离线测试或自带 SSRF 防护的自定义拨号器。
 func NewTransparentProxy(vcr *VCRStore, opts ...ProxyOption) *TransparentProxy {
 	if vcr == nil {
 		vcr = NewVCRStore()
@@ -759,6 +912,7 @@ func NewTransparentProxy(vcr *VCRStore, opts ...ProxyOption) *TransparentProxy {
 		maxBodyCapture:    defaultMaxBodyCapture,
 		maxTransferBytes:  defaultMaxTransferBytes,
 		tunnelIdleTimeout: defaultTunnelIdleTimeout,
+		maxTunnelDuration: defaultMaxTunnelDuration,
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -766,7 +920,7 @@ func NewTransparentProxy(vcr *VCRStore, opts ...ProxyOption) *TransparentProxy {
 		}
 	}
 	if p.dialContext == nil {
-		p.dialContext = netsec.NewSafeDialContext(dialer, p.allowPrivateIPs)
+		p.dialContext = netsec.NewSafeDialContextWithLookup(dialer, p.allowPrivateIPs, p.blockLinkLocal, nil)
 	} else {
 		p.customDialer = true
 	}
@@ -935,10 +1089,13 @@ func (p *TransparentProxy) StartSession(artifact v1.ToolArtifact, replayVCR bool
 		p.mu.Unlock()
 		return "", "", fmt.Errorf("transparent proxy session limit (%d) reached", p.maxSessions)
 	}
+	sessCtx, sessCancel := context.WithCancel(context.Background())
 	p.sessions[token] = &proxySession{
 		id:        token,
 		artifact:  artifact,
 		replayVCR: replayVCR,
+		ctx:       sessCtx,
+		cancel:    sessCancel,
 	}
 	p.mu.Unlock()
 	return token, fmt.Sprintf("http://evoreg:%s@%s", token, addr), nil
@@ -1039,11 +1196,23 @@ func (p *TransparentProxy) handleHTTP(w http.ResponseWriter, r *http.Request, se
 		return
 	}
 
+	if sess.isClosed() {
+		http.Error(w, "proxy session closed", http.StatusProxyAuthRequired)
+		return
+	}
+	if p.maxTransferBytes > 0 && r.ContentLength > p.maxTransferBytes {
+		http.Error(w, "request body exceeds egress transfer limit", http.StatusRequestEntityTooLarge)
+		return
+	}
+
+	reqCtx, reqCancel := mergeCancel(r.Context(), sess.context())
+	defer reqCancel()
+
 	var reqBody io.ReadCloser = r.Body
 	if r.Body != nil && r.Body != http.NoBody && p.maxTransferBytes > 0 {
 		reqBody = http.MaxBytesReader(w, r.Body, p.maxTransferBytes)
 	}
-	outReq, err := http.NewRequestWithContext(r.Context(), r.Method, rawURL, reqBody)
+	outReq, err := http.NewRequestWithContext(reqCtx, r.Method, rawURL, reqBody)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
@@ -1056,6 +1225,18 @@ func (p *TransparentProxy) handleHTTP(w http.ResponseWriter, r *http.Request, se
 
 	resp, err := p.httpClient.Do(outReq)
 	if err != nil {
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			http.Error(w, "request body exceeds egress transfer limit", http.StatusRequestEntityTooLarge)
+			return
+		}
+		clientMsg := "upstream egress failed"
+		if errors.Is(err, netsec.ErrDisallowedAddress) {
+			sess.recordBlock(err.Error())
+			clientMsg = "target address blocked by egress policy"
+		} else {
+			clientMsg = "upstream egress failed: " + err.Error()
+		}
 		sess.addExchange(v1.HTTPExchange{
 			RequestMethod:      r.Method,
 			RequestURL:         rawURL,
@@ -1063,10 +1244,15 @@ func (p *TransparentProxy) handleHTTP(w http.ResponseWriter, r *http.Request, se
 			ResponseStatus:     http.StatusBadGateway,
 			ResponseBodySample: err.Error(),
 		})
-		http.Error(w, "upstream egress failed: "+err.Error(), http.StatusBadGateway)
+		http.Error(w, clientMsg, http.StatusBadGateway)
 		return
 	}
 	defer resp.Body.Close()
+
+	if p.maxTransferBytes > 0 && resp.ContentLength > p.maxTransferBytes {
+		http.Error(w, "upstream response exceeds egress transfer limit", http.StatusBadGateway)
+		return
+	}
 
 	copyHeadersWithoutHopByHop(w.Header(), resp.Header)
 	w.WriteHeader(resp.StatusCode)
@@ -1082,11 +1268,21 @@ func (p *TransparentProxy) handleHTTP(w http.ResponseWriter, r *http.Request, se
 		vcrCap = &cappedWriter{buf: &vcrBuf, limit: maxVCRBodyBytes}
 		writers = append(writers, vcrCap)
 	}
-	respReader := io.Reader(resp.Body)
+	transferTruncated := false
+	var copyErr error
 	if p.maxTransferBytes > 0 {
-		respReader = io.LimitReader(resp.Body, p.maxTransferBytes)
+		// 多读 1 字节以检测未知 Content-Length 的响应是否超出上限，避免把截断体写入 VCR
+		n, err := io.Copy(io.MultiWriter(writers...), io.LimitReader(resp.Body, p.maxTransferBytes))
+		copyErr = err
+		if err == nil && n == p.maxTransferBytes {
+			var probe [1]byte
+			if pn, _ := resp.Body.Read(probe[:]); pn > 0 {
+				transferTruncated = true
+			}
+		}
+	} else {
+		_, copyErr = io.Copy(io.MultiWriter(writers...), resp.Body)
 	}
-	_, copyErr := io.Copy(io.MultiWriter(writers...), respReader)
 
 	ex := v1.HTTPExchange{
 		RequestMethod:      r.Method,
@@ -1097,13 +1293,26 @@ func (p *TransparentProxy) handleHTTP(w http.ResponseWriter, r *http.Request, se
 	}
 	sess.addExchange(ex)
 
-	// 仅在完整读取成功且未超截断上限时录制 VCR 响应，防止残缺/截断体污染回放桩
-	if needFullVCR && copyErr == nil && vcrCap != nil && !vcrCap.truncated {
+	// 仅在会话未关闭、完整读取成功且未超截断上限时录制 VCR 响应，防止残缺/截断体污染回放桩
+	if needFullVCR && copyErr == nil && !transferTruncated && vcrCap != nil && !vcrCap.truncated && !sess.isClosed() {
 		p.vcr.RecordCassette(vcrKey, sess.artifact.Name, sess.artifact.ContentHash, ex, resp.Header, vcrBuf.Bytes())
 	}
 }
 
+func mergeCancel(parent, watch context.Context) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(parent)
+	stop := context.AfterFunc(watch, cancel)
+	return ctx, func() {
+		stop()
+		cancel()
+	}
+}
+
 func (p *TransparentProxy) handleConnect(w http.ResponseWriter, r *http.Request, sess *proxySession) {
+	if sess.isClosed() {
+		http.Error(w, "proxy session closed", http.StatusProxyAuthRequired)
+		return
+	}
 	if strings.HasPrefix(r.RequestURI, "/") {
 		http.Error(w, "invalid CONNECT target", http.StatusBadRequest)
 		return
@@ -1127,15 +1336,28 @@ func (p *TransparentProxy) handleConnect(w http.ResponseWriter, r *http.Request,
 	}
 	targetAddr := net.JoinHostPort(host, port)
 
-	upstreamConn, err := p.dialContext(r.Context(), "tcp", targetAddr)
+	dialCtx, dialCancel := mergeCancel(r.Context(), sess.context())
+	upstreamConn, err := p.dialContext(dialCtx, "tcp", targetAddr)
+	dialCancel()
 	if err != nil {
+		clientMsg := "connect upstream failed"
+		if errors.Is(err, netsec.ErrDisallowedAddress) {
+			sess.recordBlock(err.Error())
+			clientMsg = "target address blocked by egress policy"
+		} else {
+			clientMsg = "connect upstream failed: " + err.Error()
+		}
 		sess.addExchange(v1.HTTPExchange{
 			RequestMethod:      http.MethodConnect,
 			RequestURL:         "https://" + targetAddr,
 			ResponseStatus:     http.StatusBadGateway,
 			ResponseBodySample: err.Error(),
 		})
-		http.Error(w, "connect upstream failed: "+err.Error(), http.StatusBadGateway)
+		http.Error(w, clientMsg, http.StatusBadGateway)
+		return
+	}
+	if sess.isClosed() {
+		_ = upstreamConn.Close()
 		return
 	}
 
@@ -1151,18 +1373,6 @@ func (p *TransparentProxy) handleConnect(w http.ResponseWriter, r *http.Request,
 		return
 	}
 
-	if _, err := io.WriteString(clientConn, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
-		_ = upstreamConn.Close()
-		_ = clientConn.Close()
-		return
-	}
-
-	sess.addExchange(v1.HTTPExchange{
-		RequestMethod:  http.MethodConnect,
-		RequestURL:     "https://" + targetAddr,
-		ResponseStatus: http.StatusOK,
-	})
-
 	if !sess.addConn(clientConn, upstreamConn) {
 		_ = upstreamConn.Close()
 		_ = clientConn.Close()
@@ -1176,8 +1386,30 @@ func (p *TransparentProxy) handleConnect(w http.ResponseWriter, r *http.Request,
 		return
 	}
 
+	_ = clientConn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+	if _, err := io.WriteString(clientConn, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
+		p.tunnelWG.Done()
+		sess.removeConn(clientConn)
+		sess.removeConn(upstreamConn)
+		p.untrackConn(clientConn)
+		p.untrackConn(upstreamConn)
+		_ = upstreamConn.Close()
+		_ = clientConn.Close()
+		return
+	}
+
+	sess.addExchange(v1.HTTPExchange{
+		RequestMethod:  http.MethodConnect,
+		RequestURL:     "https://" + targetAddr,
+		ResponseStatus: http.StatusOK,
+	})
+
 	idleTimeout := p.tunnelIdleTimeout
 	maxBytes := p.maxTransferBytes
+	var totalDeadline time.Time
+	if p.maxTunnelDuration > 0 {
+		totalDeadline = time.Now().Add(p.maxTunnelDuration)
+	}
 
 	go func() {
 		defer p.tunnelWG.Done()
@@ -1200,12 +1432,11 @@ func (p *TransparentProxy) handleConnect(w http.ResponseWriter, r *http.Request,
 				n, readErr := io.ReadFull(bufRW.Reader, buffered)
 				if n > 0 {
 					if maxBytes > 0 && int64(n) > maxBytes {
-						closeWrite(upstreamConn)
+						_ = upstreamConn.Close()
+						_ = clientConn.Close()
 						return
 					}
-					if idleTimeout > 0 {
-						_ = upstreamConn.SetWriteDeadline(time.Now().Add(idleTimeout))
-					}
+					setConnDeadline(upstreamConn, idleTimeout, totalDeadline, true)
 					if _, writeErr := upstreamConn.Write(buffered[:n]); writeErr != nil {
 						closeWrite(upstreamConn)
 						return
@@ -1217,18 +1448,35 @@ func (p *TransparentProxy) handleConnect(w http.ResponseWriter, r *http.Request,
 					return
 				}
 			}
-			remaining := int64(0)
+			if maxBytes > 0 && sent >= maxBytes {
+				_ = upstreamConn.Close()
+				_ = clientConn.Close()
+				return
+			}
+			remaining := int64(-1)
 			if maxBytes > 0 {
 				remaining = maxBytes - sent
 			}
-			copyWithIdleAndLimit(upstreamConn, clientConn, idleTimeout, remaining)
+			if copyWithIdleAndLimit(upstreamConn, clientConn, idleTimeout, totalDeadline, remaining) {
+				_ = upstreamConn.Close()
+				_ = clientConn.Close()
+				return
+			}
 			closeWrite(upstreamConn)
 		}()
 
 		// 上游 -> 客户端
 		go func() {
 			defer wg.Done()
-			copyWithIdleAndLimit(clientConn, upstreamConn, idleTimeout, maxBytes)
+			limit := int64(-1)
+			if maxBytes > 0 {
+				limit = maxBytes
+			}
+			if copyWithIdleAndLimit(clientConn, upstreamConn, idleTimeout, totalDeadline, limit) {
+				_ = upstreamConn.Close()
+				_ = clientConn.Close()
+				return
+			}
 			closeWrite(clientConn)
 		}()
 
@@ -1236,29 +1484,51 @@ func (p *TransparentProxy) handleConnect(w http.ResponseWriter, r *http.Request,
 	}()
 }
 
-func copyWithIdleAndLimit(dst, src net.Conn, idleTimeout time.Duration, maxBytes int64) {
+func setConnDeadline(c net.Conn, idleTimeout time.Duration, totalDeadline time.Time, write bool) {
+	var dl time.Time
+	if idleTimeout > 0 {
+		dl = time.Now().Add(idleTimeout)
+	}
+	if !totalDeadline.IsZero() && (dl.IsZero() || totalDeadline.Before(dl)) {
+		dl = totalDeadline
+	}
+	if dl.IsZero() {
+		return
+	}
+	if write {
+		_ = c.SetWriteDeadline(dl)
+	} else {
+		_ = c.SetReadDeadline(dl)
+	}
+}
+
+// copyWithIdleAndLimit 返回 true 表示命中字节配额或超时需要双端强关以防 tarpit 挂死。
+func copyWithIdleAndLimit(dst, src net.Conn, idleTimeout time.Duration, totalDeadline time.Time, maxBytes int64) bool {
+	if maxBytes == 0 {
+		return true
+	}
 	buf := make([]byte, 32*1024)
 	var total int64
 	for {
-		if idleTimeout > 0 {
-			_ = src.SetReadDeadline(time.Now().Add(idleTimeout))
-		}
+		setConnDeadline(src, idleTimeout, totalDeadline, false)
 		nr, rErr := src.Read(buf)
 		if nr > 0 {
 			if maxBytes > 0 && total+int64(nr) > maxBytes {
-				return
+				return true
 			}
-			if idleTimeout > 0 {
-				_ = dst.SetWriteDeadline(time.Now().Add(idleTimeout))
-			}
+			setConnDeadline(dst, idleTimeout, totalDeadline, true)
 			nw, wErr := dst.Write(buf[:nr])
 			total += int64(nw)
 			if wErr != nil || nw != nr {
-				return
+				return false
 			}
 		}
 		if rErr != nil {
-			return
+			var ne net.Error
+			if errors.As(rErr, &ne) && ne.Timeout() {
+				return true
+			}
+			return false
 		}
 	}
 }

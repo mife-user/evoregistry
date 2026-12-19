@@ -87,6 +87,7 @@ func NewWebhookBus(cfg WebhookConfig) (*WebhookBus, error) {
 	if client == nil {
 		tr := http.DefaultTransport.(*http.Transport).Clone()
 		if cfg.BlockPrivateIPs || cfg.BlockLinkLocal {
+			tr.Proxy = nil // 严禁通过环境 HTTP_PROXY/HTTPS_PROXY 绕过 SSRF 拨号守卫
 			dialer := &net.Dialer{Timeout: defaultWebhookExpiry}
 			tr.DialContext = netsec.NewSafeDialContextWithLookup(dialer, !cfg.BlockPrivateIPs, cfg.BlockLinkLocal, nil)
 		}
@@ -128,7 +129,7 @@ func NewWebhookBus(cfg WebhookConfig) (*WebhookBus, error) {
 
 func validateWebhookURL(raw string) error {
 	u, err := url.Parse(strings.TrimSpace(raw))
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil {
 		return fmt.Errorf("invalid webhook endpoint url %q", raw)
 	}
 	return nil
@@ -305,6 +306,9 @@ func (b *WebhookBus) deliverWithRetry(ctx context.Context, ep WebhookEndpoint, e
 		} else {
 			cancel()
 			lastErr = fmt.Errorf("webhook %s request failed: %w", ep.URL, err)
+			if errors.Is(err, netsec.ErrDisallowedAddress) {
+				return lastErr
+			}
 		}
 
 		if attempt+1 < attempts {
@@ -473,10 +477,6 @@ func newNodeID() string {
 		return fmt.Sprintf("node-%d", time.Now().UnixNano())
 	}
 	return "node-" + hex.EncodeToString(raw[:])
-}
-
-func isBlockedWebhookIP(ip net.IP) bool {
-	return netsec.IsDisallowedIP(ip)
 }
 
 func writeHTTPJSON(w http.ResponseWriter, status int, payload any) {

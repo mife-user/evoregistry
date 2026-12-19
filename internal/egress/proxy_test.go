@@ -819,3 +819,249 @@ func TestTransparentProxyMaxSessions(t *testing.T) {
 	proxy.EndSession(s2)
 	proxy.EndSession(s3)
 }
+
+func TestValidateConnectAuthorityEdgeCasesAndPortParsing(t *testing.T) {
+	// 异位子串 user:5432@host:543[0-9] 与可选后缀 :844(?:3)? 必须拦截
+	cases := []struct {
+		hostPort string
+		rule     string
+		wantOK   bool
+	}{
+		{"api.example.com:5432", `^https://(?:u:5432@)?api\.example\.com:543[0-9]/.*`, false},
+		{"api.example.com:5432", `^https://(?:legacy:5432|api\.example\.com:5[0-9]{3})/.*`, false},
+		{"api.example.com:844", `^https://api\.example\.com:844(?:3)?/.*`, false},
+		{"b.com:8443", `^https://(?:a\.com:84430|b\.com:8443)/.*`, true},
+		{"api.example.com:8080", `^https://api\.example\.com:8080/.*`, true},
+		{"api.example.com:+443", `^https://api\.example\.com/.*`, false},
+		{"api.example.com:0443", `^https://api\.example\.com/.*`, false},
+	}
+	for _, tc := range cases {
+		err := ValidateConnectAuthority(tc.hostPort, []string{tc.rule})
+		if tc.wantOK && err != nil {
+			t.Errorf("expected %s allowed by %s, got err=%v", tc.hostPort, tc.rule, err)
+		}
+		if !tc.wantOK && err == nil {
+			t.Errorf("expected %s blocked by %s", tc.hostPort, tc.rule)
+		}
+	}
+}
+
+func TestTransparentProxyDefaultSafeDialerBlocksSSRF(t *testing.T) {
+	proxyLn := newPipeListener("127.0.0.1:18087")
+	proxy := NewTransparentProxy(NewVCRStore())
+	if err := proxy.Serve(proxyLn); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = proxy.Close(ctx)
+	}()
+
+	art := v1.ToolArtifact{
+		Name:             "tool:ssrf_probe",
+		SideEffectLevel:  v1.SideEffectReadOnly,
+		SecurityManifest: v1.SecurityManifest{EgressAllowlist: []string{`^http://.*`, `^https://.*`}},
+	}
+	sessID, proxyURL, err := proxy.StartSession(art, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer proxy.EndSession(sessID)
+	c, _ := newProxiedHTTPClient(proxyLn, proxyURL)
+	for _, target := range []string{"http://127.0.0.1:1/", "http://169.254.169.254/latest/meta-data/", "http://[::ffff:127.0.0.1]/"} {
+		resp, err := c.Get(target)
+		if err != nil {
+			t.Fatalf("unexpected transport err for %s: %v", target, err)
+		}
+		b, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusBadGateway {
+			t.Fatalf("expected 502 SSRF block for %s, got %d %s", target, resp.StatusCode, b)
+		}
+		if strings.Contains(string(b), "127.0.0.1") || strings.Contains(string(b), "169.254.169.254") {
+			t.Fatalf("expected sanitized error message without internal IP, got %q", b)
+		}
+	}
+}
+
+func TestHandleHTTPTransferLimitsAndVCRProtection(t *testing.T) {
+	upstreamLn, stopUpstream := startMemoryUpstreamHTTP(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/chunked-big" {
+			w.Header().Set("Content-Type", "text/plain")
+			w.WriteHeader(http.StatusOK)
+			fl, _ := w.(http.Flusher)
+			_, _ = w.Write([]byte(strings.Repeat("A", 80)))
+			if fl != nil {
+				fl.Flush()
+			}
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer stopUpstream()
+
+	vcr := NewVCRStore()
+	proxyLn := newPipeListener("127.0.0.1:18088")
+	proxy := NewTransparentProxy(vcr,
+		WithTransferLimits(64, 5*time.Second),
+		WithDialContext(func(_ context.Context, _, _ string) (net.Conn, error) {
+			return upstreamLn.Dial()
+		}),
+	)
+	if err := proxy.Serve(proxyLn); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = proxy.Close(ctx)
+	}()
+
+	art := v1.ToolArtifact{
+		Name:             "tool:limit_check",
+		SideEffectLevel:  v1.SideEffectIdempotentWrite,
+		SecurityManifest: v1.SecurityManifest{EgressAllowlist: []string{`^http://limit\.internal/.*`}},
+	}
+	sessID, proxyURL, err := proxy.StartSession(art, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer proxy.EndSession(sessID)
+	c, _ := newProxiedHTTPClient(proxyLn, proxyURL)
+
+	// 1. 请求体超限必须返回 413
+	r1, err := c.Post("http://limit.internal/upload", "text/plain", strings.NewReader(strings.Repeat("X", 100)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = r1.Body.Close()
+	if r1.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413 for oversized request body, got %d", r1.StatusCode)
+	}
+
+	// 2. 响应体超限不得把截断体写入 VCR
+	r2, err := c.Get("http://limit.internal/chunked-big")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.ReadAll(r2.Body)
+	_ = r2.Body.Close()
+	if _, ok := vcr.Lookup("GET http://limit.internal/chunked-big"); ok {
+		t.Fatal("truncated oversized response must not be recorded into VCR")
+	}
+}
+
+func TestHandleConnectPipelinedExactMaxBytesEnforcesLimit(t *testing.T) {
+	proxyLn := newPipeListener("127.0.0.1:18089")
+	var received atomic.Int64
+	closed := make(chan struct{})
+	proxy := NewTransparentProxy(NewVCRStore(),
+		WithTransferLimits(8, 2*time.Second),
+		WithDialContext(func(_ context.Context, _, _ string) (net.Conn, error) {
+			clientSide, serverSide := net.Pipe()
+			go func() {
+				defer serverSide.Close()
+				defer close(closed)
+				n, _ := io.Copy(io.Discard, serverSide)
+				received.Store(n)
+			}()
+			return clientSide, nil
+		}),
+	)
+	if err := proxy.Serve(proxyLn); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = proxy.Close(ctx)
+	}()
+
+	art := v1.ToolArtifact{
+		Name:             "tool:exact_limit",
+		SideEffectLevel:  v1.SideEffectReadOnly,
+		SecurityManifest: v1.SecurityManifest{EgressAllowlist: []string{`^https://api\.example\.com/.*`}},
+	}
+	sessID, _, err := proxy.StartSession(art, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer proxy.EndSession(sessID)
+	conn, err := proxyLn.Dial()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	auth := base64.StdEncoding.EncodeToString([]byte("evoreg:" + sessID))
+	// 管线化恰好 8 字节（等于 maxBytes）后再尝试继续写入，必须立即终止隧道而不是关闭限流
+	rawReq := fmt.Sprintf("CONNECT api.example.com:443 HTTP/1.1\r\nHost: api.example.com:443\r\nProxy-Authorization: Basic %s\r\n\r\n12345678", auth)
+	if _, err := io.WriteString(conn, rawReq); err != nil {
+		t.Fatal(err)
+	}
+	br := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodConnect})
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 CONNECT, got resp=%+v err=%v", resp, err)
+	}
+	_, _ = io.WriteString(conn, "OVERFLOW")
+	select {
+	case <-closed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected tunnel closed immediately when pipelined bytes == maxBytes")
+	}
+	if got := received.Load(); got > 8 {
+		t.Fatalf("expected at most 8 bytes forwarded, got %d", got)
+	}
+}
+
+func TestEndSessionCancelsInflightConnectDial(t *testing.T) {
+	proxyLn := newPipeListener("127.0.0.1:18090")
+	dialStarted := make(chan struct{})
+	dialCanceled := make(chan struct{})
+	proxy := NewTransparentProxy(NewVCRStore(), WithDialContext(func(ctx context.Context, _, _ string) (net.Conn, error) {
+		close(dialStarted)
+		<-ctx.Done()
+		close(dialCanceled)
+		return nil, ctx.Err()
+	}))
+	if err := proxy.Serve(proxyLn); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = proxy.Close(ctx)
+	}()
+
+	art := v1.ToolArtifact{
+		Name:             "tool:cancel_dial",
+		SideEffectLevel:  v1.SideEffectReadOnly,
+		SecurityManifest: v1.SecurityManifest{EgressAllowlist: []string{`^https://slow\.example\.com/.*`}},
+	}
+	sessID, _, err := proxy.StartSession(art, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn, err := proxyLn.Dial()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	auth := base64.StdEncoding.EncodeToString([]byte("evoreg:" + sessID))
+	rawReq := fmt.Sprintf("CONNECT slow.example.com:443 HTTP/1.1\r\nHost: slow.example.com:443\r\nProxy-Authorization: Basic %s\r\n\r\n", auth)
+	_, _ = io.WriteString(conn, rawReq)
+
+	select {
+	case <-dialStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("dial did not start")
+	}
+	_ = proxy.EndSession(sessID)
+	select {
+	case <-dialCanceled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected EndSession to cancel in-flight dialContext")
+	}
+}

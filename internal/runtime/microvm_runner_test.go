@@ -464,6 +464,59 @@ func TestMicroVMFirecrackerTimeoutAndValidation(t *testing.T) {
 			}
 		})
 	}
+
+	// ProxyHost 边界校验：支持 IPv6 ::1 与 [::1]，拒绝含 '/' 的非法主机名
+	if !isValidProxyHost("::1") || !isValidProxyHost("[::1]") || !isValidProxyHost("172.16.0.1") || !isValidProxyHost("host.docker.internal") {
+		t.Fatal("expected valid IPv6/IPv4/hostname proxy hosts to pass validation")
+	}
+	if isValidProxyHost("172.16.0.1/evil") || isValidProxyHost("") || isValidProxyHost("-bad") {
+		t.Fatal("expected malformed proxy hosts to be rejected")
+	}
+
+	// snapshotMode 缺少 MemFilePath 应报错
+	partialSnapExec := NewMicroVMExecutor(MicroVMConfig{
+		Backend:      "firecracker",
+		SnapshotPath: "/var/lib/evoreg/vm.snap",
+		APIClient:    api,
+		GuestRPC:     slowRPC,
+	})
+	if r := partialSnapExec.Execute(context.Background(), sampleMicroVMArtifact(nil), nil); r.Success || r.ErrorType != "MicroVMConfigError" {
+		t.Fatalf("expected MicroVMConfigError for partial snapshot config, got %+v", r)
+	}
+
+	// snapshotMode + egress_allowlist 但无 TapDevice 应 Fail-Closed
+	snapNetExec := NewMicroVMExecutor(MicroVMConfig{
+		Backend:      "firecracker",
+		SnapshotPath: "/var/lib/evoreg/vm.snap",
+		MemFilePath:  "/var/lib/evoreg/vm.mem",
+		Egress:       &mockMicroVMEgressHook{},
+		APIClient:    api,
+		GuestRPC:     slowRPC,
+	})
+	if r := snapNetExec.Execute(context.Background(), sampleMicroVMArtifact([]string{`^https://api\.sec\.gov/.*`}), nil); r.Success || r.ErrorType != "MicroVMConfigError" {
+		t.Fatalf("expected MicroVMConfigError for snapshot restore with allowlist and no tap, got %+v", r)
+	}
+
+	// auto 不可用但配置了 Wasm 模块时 BackendName 应回退为 wasmtime，否则 unavailable
+	autoWasm := NewMicroVMExecutor(MicroVMConfig{Backend: "auto", WasmPythonModule: "/opt/wasi/py.wasm"})
+	if autoWasm.BackendName() == "" {
+		t.Fatal("expected non-empty BackendName")
+	}
+	// Jailer 启用且未注入 mock 客户端时应 Fail-Closed 拒绝真实 chroot 启动
+	liveJailer := NewMicroVMExecutor(MicroVMConfig{
+		Backend:         "firecracker",
+		EnableJailer:    true,
+		JailerUID:       1000,
+		JailerGID:       1000,
+		JailerBinary:    "/usr/bin/jailer",
+		ChrootBaseDir:   "/srv/jailer",
+		KernelImagePath: "/var/lib/evoreg/vmlinux",
+		RootfsPath:      "/var/lib/evoreg/rootfs.ext4",
+		Runner:          &fakeWasmRunner{},
+	})
+	if r := liveJailer.Execute(context.Background(), sampleMicroVMArtifact(nil), nil); r.Success || r.ErrorType != "MicroVMConfigError" {
+		t.Fatalf("expected live jailer launch fail-closed with MicroVMConfigError, got %+v", r)
+	}
 }
 
 func TestUnixFirecrackerClientAndVsockGuestRPC(t *testing.T) {

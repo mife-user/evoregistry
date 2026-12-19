@@ -68,7 +68,10 @@ type runtimeFlagSet struct {
 	firecrackerSnapshot *string
 	firecrackerMemFile  *string
 	firecrackerTap      *string
+	microvmProxyHost    *string
 	wasmtimeBin         *string
+	wasmPythonModule    *string
+	wasmNodeModule      *string
 	egressAddr          *string
 	llmProvider        *string
 	llmModel           *string
@@ -100,7 +103,10 @@ func registerRuntimeFlags(fs *flag.FlagSet) *runtimeFlagSet {
 		firecrackerSnapshot: fs.String("firecracker-snapshot", "", "Firecracker 温快照状态文件路径（用于 <500ms 极速恢复）"),
 		firecrackerMemFile:  fs.String("firecracker-memfile", "", "Firecracker 温快照内存文件路径"),
 		firecrackerTap:      fs.String("firecracker-tap", "", "Firecracker 受控出向 TAP 网络设备名"),
+		microvmProxyHost:    fs.String("microvm-proxy-host", "", "MicroVM 内部访问宿主机 Egress Proxy 的主机名或 IP"),
 		wasmtimeBin:         fs.String("wasmtime-bin", "", "Wasmtime CLI 可执行文件路径（默认查找 PATH 中的 wasmtime）"),
+		wasmPythonModule:    fs.String("wasm-python-module", "", "Wasmtime Python WASI 运行时 .wasm 模块路径"),
+		wasmNodeModule:      fs.String("wasm-node-module", "", "Wasmtime Node/JS WASI 运行时 .wasm 模块路径"),
 		egressAddr:          fs.String("egress-addr", "127.0.0.1:0", "透明出向代理监听地址（subprocess/container/microvm 模式自动启用）"),
 		llmProvider:        fs.String("llm-provider", "deterministic_local", "Darwin 修复模型提供方：deterministic_local | openai | openai_compatible | anthropic"),
 		llmModel:           fs.String("llm-model", "", "Darwin 修复使用的模型名称（留空使用对应提供方默认模型）"),
@@ -196,8 +202,17 @@ func resolveConfigFromFlags(fs *flag.FlagSet, rf *runtimeFlagSet) (config.Config
 	if setFlags["firecracker-tap"] {
 		cfg.FirecrackerTap = *rf.firecrackerTap
 	}
+	if setFlags["microvm-proxy-host"] {
+		cfg.MicroVMProxyHost = *rf.microvmProxyHost
+	}
 	if setFlags["wasmtime-bin"] {
 		cfg.WasmtimeBinary = *rf.wasmtimeBin
+	}
+	if setFlags["wasm-python-module"] {
+		cfg.WasmPythonModule = *rf.wasmPythonModule
+	}
+	if setFlags["wasm-node-module"] {
+		cfg.WasmNodeModule = *rf.wasmNodeModule
 	}
 	if setFlags["egress-addr"] {
 		cfg.EgressProxyAddr = *rf.egressAddr

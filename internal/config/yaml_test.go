@@ -300,4 +300,21 @@ sandbox:
 		wtCfg.WasmNodeModule != "/opt/wasi/node.wasm" {
 		t.Fatalf("unexpected microvm wasmtime config: %+v", wtCfg)
 	}
+
+	// 非法 sandbox.driver 和 microvm_backend 必须报错，禁止静默回退到 mock
+	badDrvPath := filepath.Join(dir, "bad-drv.yaml")
+	if err := os.WriteFile(badDrvPath, []byte("sandbox:\n  driver: fireracker\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadConfigFile(badDrvPath); err == nil {
+		t.Fatal("expected LoadConfigFile to reject invalid sandbox.driver")
+	}
+
+	badBackendPath := filepath.Join(dir, "bad-backend.yaml")
+	if err := os.WriteFile(badBackendPath, []byte("sandbox:\n  driver: microvm\n  microvm_backend: qemu\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadConfigFile(badBackendPath); err == nil {
+		t.Fatal("expected LoadConfigFile to reject invalid sandbox.microvm_backend")
+	}
 }

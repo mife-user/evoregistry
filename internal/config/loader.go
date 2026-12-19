@@ -158,6 +158,8 @@ func LoadConfigFile(path string) (Config, error) {
 				cfg.MicroVMBackend = "wasmtime"
 			case "mock":
 				cfg.ExecutorMode = "mock"
+			default:
+				return Config{}, fmt.Errorf("config %q invalid sandbox.driver %q (expected mock, subprocess, container, microvm, firecracker, or wasmtime)", path, drv)
 			}
 		}
 		if eng, ok := asString(sb["container_engine"]); ok && eng != "" {
@@ -170,7 +172,12 @@ func LoadConfigFile(path string) (Config, error) {
 			cfg.ContainerProxyHost = proxyHost
 		}
 		if backend, ok := asString(sb["microvm_backend"]); ok && backend != "" {
-			cfg.MicroVMBackend = backend
+			switch strings.ToLower(strings.TrimSpace(backend)) {
+			case "auto", "firecracker", "wasmtime":
+				cfg.MicroVMBackend = strings.ToLower(strings.TrimSpace(backend))
+			default:
+				return Config{}, fmt.Errorf("config %q invalid sandbox.microvm_backend %q (expected auto, firecracker, or wasmtime)", path, backend)
+			}
 		}
 		if v, ok := asString(sb["firecracker_kernel"]); ok {
 			cfg.FirecrackerKernel = v

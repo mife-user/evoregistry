@@ -59,6 +59,7 @@ const (
 var (
 	macAddressPattern = regexp.MustCompile(`^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$`)
 	tapDevicePattern  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,14}$`)
+	proxyHostnamePat  = regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$`)
 )
 
 // FirecrackerAPIClient 抽象 Firecracker 控制面 Unix Socket REST API 调用层。
@@ -205,7 +206,10 @@ func (e *MicroVMExecutor) BackendName() string {
 	if cfg.Backend == "firecracker" || cfg.Backend == "wasmtime" {
 		return cfg.Backend
 	}
-	return "firecracker"
+	if cfg.WasmPythonModule != "" || cfg.WasmNodeModule != "" {
+		return "wasmtime"
+	}
+	return "unavailable"
 }
 
 func (e *MicroVMExecutor) hasCustomRunner(cfg MicroVMConfig) bool {
@@ -333,6 +337,14 @@ func (e *MicroVMExecutor) executeFirecracker(
 				DurationMS:   MeasureExecution(start),
 			}
 		}
+		if err := validateSafeFSPath("jailer_binary", cfg.JailerBinary, true); err != nil {
+			return ExecutionResult{
+				Success:      false,
+				ErrorType:    "MicroVMConfigError",
+				ErrorMessage: err.Error(),
+				DurationMS:   MeasureExecution(start),
+			}
+		}
 		if err := validateSafeFSPath("chroot_base_dir", cfg.ChrootBaseDir, true); err != nil {
 			return ExecutionResult{
 				Success:      false,
@@ -346,6 +358,14 @@ func (e *MicroVMExecutor) executeFirecracker(
 				Success:      false,
 				ErrorType:    "MicroVMConfigError",
 				ErrorMessage: err.Error(),
+				DurationMS:   MeasureExecution(start),
+			}
+		}
+		if cfg.APIClient == nil || cfg.GuestRPC == nil {
+			return ExecutionResult{
+				Success:      false,
+				ErrorType:    "MicroVMConfigError",
+				ErrorMessage: "jailer chroot asset mapping is not yet implemented for live process launch",
 				DurationMS:   MeasureExecution(start),
 			}
 		}
@@ -408,7 +428,7 @@ func (e *MicroVMExecutor) executeFirecracker(
 			DurationMS:   MeasureExecution(start),
 		}
 	}
-	if cfg.ProxyHost != "" && !containerSafeToken.MatchString(strings.Trim(cfg.ProxyHost, "[]")) {
+	if cfg.ProxyHost != "" && !isValidProxyHost(cfg.ProxyHost) {
 		return ExecutionResult{
 			Success:      false,
 			ErrorType:    "MicroVMConfigError",
@@ -431,6 +451,14 @@ func (e *MicroVMExecutor) executeFirecracker(
 			Success:      false,
 			ErrorType:    "MicroVMConfigError",
 			ErrorMessage: "egress_allowlist requires explicit tap device when RequireTapNetwork is enabled",
+			DurationMS:   MeasureExecution(start),
+		}
+	}
+	if hasAllowlist && snapshotMode && strings.TrimSpace(cfg.TapDevice) == "" {
+		return ExecutionResult{
+			Success:      false,
+			ErrorType:    "MicroVMConfigError",
+			ErrorMessage: "snapshot restore with egress_allowlist requires explicit tap device to guarantee network isolation parity",
 			DurationMS:   MeasureExecution(start),
 		}
 	}
@@ -488,6 +516,14 @@ func (e *MicroVMExecutor) executeFirecracker(
 	vmID := newMicroVMID()
 	apiSock := filepath.Join(tmpDir, firecrackerVMSockFileName)
 	vsockPath := filepath.Join(tmpDir, firecrackerVsockUDSFileName)
+	if len(apiSock) >= 100 || len(vsockPath) >= 100 {
+		return ExecutionResult{
+			Success:      false,
+			ErrorType:    "MicroVMConfigError",
+			ErrorMessage: fmt.Sprintf("unix socket path too long (%d bytes); set a shorter WorkBaseDir", max(len(apiSock), len(vsockPath))),
+			DurationMS:   MeasureExecution(start),
+		}
+	}
 
 	// 仅在未同时注入测试用 APIClient 和 GuestRPC 时启动真实 Firecracker / Jailer 进程
 	injectedMock := cfg.APIClient != nil && cfg.GuestRPC != nil
@@ -616,6 +652,8 @@ func (e *MicroVMExecutor) executeFirecracker(
 		"PYTHONUTF8":            "1",
 		"NODE_DISABLE_COLORS":   "1",
 	}
+	// 注意：短期会话代理凭据通过 --env 传入时在 Linux 上可能对同权限 /proc/<pid>/cmdline 可见，
+	// 生产环境应搭配短生命周期会话 Token 与受限宿主机命名空间。
 	if hasAllowlist && egressSess != nil && egressSess.ProxyURL != "" {
 		rewritten, err := rewriteProxyHostForContainer(egressSess.ProxyURL, cfg.ProxyHost)
 		if err != nil {
@@ -839,6 +877,15 @@ func (e *MicroVMExecutor) executeWasmtime(
 ) ExecutionResult {
 	start := time.Now()
 
+	if err := validateSafeFSPath("wasmtime_binary", wasmBin, true); err != nil {
+		return ExecutionResult{
+			Success:      false,
+			ErrorType:    "MicroVMConfigError",
+			ErrorMessage: err.Error(),
+			DurationMS:   MeasureExecution(start),
+		}
+	}
+
 	hasAllowlist := len(artifact.SecurityManifest.EgressAllowlist) > 0
 	if hasAllowlist && cfg.Egress == nil {
 		return ExecutionResult{
@@ -862,7 +909,7 @@ func (e *MicroVMExecutor) executeWasmtime(
 
 	codeDir := filepath.Join(tmpDir, "code")
 	outDir := filepath.Join(tmpDir, "out")
-	if err := os.MkdirAll(codeDir, 0o755); err != nil {
+	if err := os.MkdirAll(codeDir, 0o700); err != nil {
 		return ExecutionResult{
 			Success:      false,
 			ErrorType:    "SandboxSetupError",
@@ -870,7 +917,7 @@ func (e *MicroVMExecutor) executeWasmtime(
 			DurationMS:   MeasureExecution(start),
 		}
 	}
-	if err := os.MkdirAll(outDir, 0o755); err != nil {
+	if err := os.MkdirAll(outDir, 0o700); err != nil {
 		return ExecutionResult{
 			Success:      false,
 			ErrorType:    "SandboxSetupError",
@@ -1064,6 +1111,8 @@ func (e *MicroVMExecutor) executeWasmtime(
 		"--env", "PYTHONDONTWRITEBYTECODE=1",
 		"--env", "PYTHONUTF8=1",
 	}
+	// 注意：短期会话代理凭据通过 --env 传入时在 Linux 上可能对同权限 /proc/<pid>/cmdline 可见，
+	// 生产环境应搭配短生命周期会话 Token 与受限宿主机命名空间。
 	if hasAllowlist && egressSess != nil && egressSess.ProxyURL != "" {
 		args = append(args,
 			"-S", "http=y",
@@ -1321,12 +1370,12 @@ func (g *vsockGuestRPC) Invoke(ctx context.Context, vsockPath string, port uint3
 	})
 	defer stopWatch()
 
-	// Firecracker vsock 握手: 发送 "CONNECT <port>\n"，期待 "OK <host_port>\n"
+	// Firecracker vsock 握手: 发送 "CONNECT <port>\n"，期待 "OK <host_port>\n"（严格限制握手行 <= 256 字节）
 	if _, err := fmt.Fprintf(conn, "CONNECT %d\n", port); err != nil {
 		return harnessResult{}, fmt.Errorf("send vsock CONNECT: %w", err)
 	}
-	br := bufio.NewReader(io.LimitReader(conn, maxResultFileBytes+4096))
-	ack, err := br.ReadString('\n')
+	handshakeReader := bufio.NewReader(io.LimitReader(conn, 256))
+	ack, err := handshakeReader.ReadString('\n')
 	if err != nil {
 		return harnessResult{}, fmt.Errorf("read vsock ack: %w", err)
 	}
@@ -1343,20 +1392,10 @@ func (g *vsockGuestRPC) Invoke(ctx context.Context, vsockPath string, port uint3
 		return harnessResult{}, fmt.Errorf("write guest request: %w", err)
 	}
 
-	respBytes, err := io.ReadAll(io.LimitReader(br, maxResultFileBytes+1))
-	if err != nil {
-		return harnessResult{}, fmt.Errorf("read guest response: %w", err)
-	}
-	if len(respBytes) > maxResultFileBytes {
-		return harnessResult{}, fmt.Errorf("guest response exceeds maximum allowed size %d bytes", maxResultFileBytes)
-	}
-	respBytes = bytes.TrimSpace(respBytes)
-	if len(respBytes) == 0 {
-		return harnessResult{}, errors.New("guest returned empty response")
-	}
-
+	// 支持 Guest Agent 按单条 JSON 行响应，无需强依赖对端立即关闭连接（EOF）
+	dec := json.NewDecoder(io.MultiReader(handshakeReader, io.LimitReader(conn, maxResultFileBytes+1)))
 	var parsed harnessResult
-	if err := json.Unmarshal(respBytes, &parsed); err != nil {
+	if err := dec.Decode(&parsed); err != nil {
 		return harnessResult{}, fmt.Errorf("decode guest response JSON: %w", err)
 	}
 	return parsed, nil
@@ -1368,8 +1407,19 @@ func waitForSocket(ctx context.Context, sockPath string, timeout time.Duration, 
 	defer ticker.Stop()
 
 	for {
-		if _, err := os.Stat(sockPath); err == nil {
-			return nil
+		if info, err := os.Lstat(sockPath); err == nil {
+			if info.Mode()&os.ModeSocket != 0 {
+				return nil
+			}
+			return fmt.Errorf("api socket path %s exists but is not a unix socket (mode %s)", sockPath, info.Mode())
+		}
+		select {
+		case err := <-procDone:
+			if err != nil {
+				return fmt.Errorf("firecracker exited before socket ready: %w", err)
+			}
+			return errors.New("firecracker exited unexpectedly before socket ready")
+		default:
 		}
 		if time.Now().After(deadline) {
 			return fmt.Errorf("timed out after %s waiting for %s", timeout, sockPath)
@@ -1433,6 +1483,18 @@ func validateSafeFSPath(label, p string, required bool) error {
 		return fmt.Errorf("%s contains forbidden control character", label)
 	}
 	return nil
+}
+
+func isValidProxyHost(host string) bool {
+	trimmed := strings.TrimSpace(host)
+	trimmed = strings.TrimPrefix(strings.TrimSuffix(trimmed, "]"), "[")
+	if trimmed == "" {
+		return false
+	}
+	if net.ParseIP(trimmed) != nil {
+		return true
+	}
+	return proxyHostnamePat.MatchString(trimmed)
 }
 
 func isRawWasm(src string) bool {

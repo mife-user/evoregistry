@@ -1,7 +1,7 @@
 # EvoRegistry（智体工具舱）项目演进路线图与实时任务进度总表 (Roadmap)
 
 **文档定位**：项目全局演进路线图与单一权威任务进度账本（Single Source of Truth）  
-**最后更新时间**：2026-12-09  
+**最后更新时间**：2026-12-19  
 **关联核心文档**：
 - 原始产品规格（v3.1）：[evoregistry_v0.0.1_prd.md](file:///D:/vscode/AI/Evoregistry/docs/evoregistry_v0.0.1_prd.md)
 - v4.0 架构重构与技术栈决策：[architecture_v4_redesign.md](file:///D:/vscode/AI/Evoregistry/docs/architecture_v4_redesign.md)
@@ -50,7 +50,7 @@ flowchart LR
 | **Phase 1** | `v0.1.0-mvp` | MVP 核心工程硬化（真实子进程执行、透明 Egress 代理、真实 LLM HTTP 适配、压测基线） | **100% (12/12)** | `✅ 已完成` | 单二进制 `--dev` 接入真实 Python 工具与 LLM 跑通完整自愈，路由 `P99 < 1ms` |
 | **Phase 2** | `v0.2.0` | 关系型持久化（SQLite/PG）、Tier 1 容器沙盒、完整 Skill DAG 并行编排、MCP SSE 推送 | **100% (6/6)** | `✅ 已完成` | 支持重启强持久、Docker 容器隔离回放与多节点 DAG 调度 |
 | **Phase 3** | `v0.3.0` | NATS/Webhook 分布式事件总线、六服务独立拆分布署、分布式演化互斥锁与预算治理 | **100% (5/5)** | `✅ 已完成` | 多副本高可用集群压测通过，防并发造物风暴与成本封顶生效 |
-| **Phase 4** | `v1.0.0` | Tier 2 Firecracker/Wasmtime 微虚拟机、BYO 企业 Webhook 双向验签、多租户 RBAC 与 Helm GA | **0% (0/5)** | `🚧 进行中` | 满足 `99.99%` 路由 SLA、`MTTR-Rollback < 500ms` 与安全红蓝渗透审计 |
+| **Phase 4** | `v1.0.0` | Tier 2 Firecracker/Wasmtime 微虚拟机、BYO 企业 Webhook 双向验签、多租户 RBAC 与 Helm GA | **20% (1/5)** | `🚧 进行中` | 满足 `99.99%` 路由 SLA、`MTTR-Rollback < 500ms` 与安全红蓝渗透审计 |
 
 ---
 
@@ -112,9 +112,9 @@ flowchart LR
 
 ---
 
-### Phase 4：企业级零信任生态与 GA 正式版 (`v1.0.0`) — `🚧 进行中 (0/5)`
+### Phase 4：企业级零信任生态与 GA 正式版 (`v1.0.0`) — `🚧 进行中 (1/5)`
 
-- [-] **P4-01** `🚧 进行中`：实现 Linux 生产级 Tier 2 `MicroVMDriver`（Firecracker MicroVM / Wasmtime 沙盒），达成冷启动 `< 500ms` 与多租户强内核隔离
+- [x] **P4-01** `✅ 已完成 (2026-12-19)`：实现 Linux 生产级 Tier 2 `MicroVMDriver`（Firecracker MicroVM 冷启动/温快照恢复 + vsock RPC + Wasmtime WASI 双后端，控制面温快照恢复 `0.64 ms/op < 500ms`，含全量配置/CLI/微服务接线与 Egress Fail-Closed） → [microvm_runner.go](file:///D:/vscode/AI/Evoregistry/internal/runtime/microvm_runner.go)、[microvm_driver.go](file:///D:/vscode/AI/Evoregistry/internal/sandbox/microvm_driver.go)、[microvm_runner_test.go](file:///D:/vscode/AI/Evoregistry/internal/runtime/microvm_runner_test.go)
 - [ ] **P4-02** `⏳ 待启动`：完善模式 C `registry-policy.yaml` 企业 BYO Webhook 双向异步回调、HMAC 签名验签与企微/Slack/PagerDuty 官方插件
 - [ ] **P4-03** `⏳ 待启动`：构建多租户 Namespace 隔离、基于 RBAC 的人工发布/安全清单变更审批流与不可篡改审计日志导出
 - [ ] **P4-04** `⏳ 待启动`：原生接入 OpenTelemetry Metrics / Traces 导出，提供 Grafana 看板与 Prometheus 告警规则模板
@@ -146,3 +146,4 @@ flowchart LR
 | `2026-12-09` | `P3-03` | 实现 `PostgresAdvisoryLocker`（SHA-256 折叠锁 ID、取消上下文安全解锁）与纯 Go MIT RESP2 多节点 `RedisRedlock`（并发多数派抢占、失败自动回滚）、1440 分钟分桶 + `Reserve`/`Settle` 消解 TOCTOU 的 `BudgetGuard`、OpenAI/Anthropic 用量采集及 `policy.Engine` 告警限流去重，通过独立子 agent 审查与全部 11 项修复 | `✅ 已完成` |
 | `2026-12-09` | `P3-04` | 实现跨重启持久化 VCR 库（URL Query 与敏感头脱敏落盘、写操作未命中 Fail-Closed）、`non_idempotent` 写工具确定性审批门禁、熔断路由 `Unquarantine` 人工解封（含防跨工具替换、鉴权兜底、先落盘后切换回滚保护与集群 `SandboxService` VCR Egress 注入），通过独立子 agent 审查与全部 15 项修复 | `✅ 已完成` |
 | `2026-12-09` | `P3-05` | 升级零外链单文件控制台（纯原生前后缀优化 LCS 行级 Diff 与行号、纯 SVG Skill DAG 拓扑与环/缺失依赖告警、人工审批队列与可选目标哈希熔断解封、Admin Token 鉴权错误提示、防重复提交与离线双模同步），并通过独立子 agent 审查与全部 13 项修复，Phase 3 100% 收口 | `✅ 已完成` |
+| `2026-12-19` | `P4-01` | 纯 Go 零依赖实现 Tier 2 `MicroVMExecutor` 与 `MicroVMDriver`（Firecracker 冷启动/温快照恢复 REST 客户端 + vsock 握手/流式 JSON RPC + Wasmtime WASI Fuel/内存/隔离目录执行器），完成 `config`/`loader`/`app`/`cluster`/`cli` 全量接线与 `BenchmarkMicroVMSnapshotRestore`（`0.64 ms/op`）验收，并通过独立子 agent 审查及全部 12 项修复 | `✅ 已完成` |

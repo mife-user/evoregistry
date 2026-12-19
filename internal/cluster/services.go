@@ -735,6 +735,14 @@ func NewRuntimeService(cfg RuntimeServiceConfig) (*RuntimeService, error) {
 			if mode == "firecracker" || mode == "wasmtime" {
 				vmCfg.Backend = mode
 			}
+			switch strings.ToLower(strings.TrimSpace(vmCfg.Backend)) {
+			case "", "auto", "firecracker", "wasmtime":
+			default:
+				if proxy != nil {
+					_ = proxy.Close(context.Background())
+				}
+				return nil, fmt.Errorf("unsupported microvm backend %q (expected auto, firecracker, or wasmtime)", vmCfg.Backend)
+			}
 			vmCfg.Egress = hook
 			exec = runtime.NewMicroVMExecutor(vmCfg)
 		default:
@@ -910,6 +918,17 @@ func NewSandboxService(cfg SandboxServiceConfig) (*SandboxService, error) {
 			vmCfg := cfg.MicroVM
 			if drvLower == "firecracker" || drvLower == "wasmtime" {
 				vmCfg.Backend = drvLower
+			}
+			switch strings.ToLower(strings.TrimSpace(vmCfg.Backend)) {
+			case "", "auto", "firecracker", "wasmtime":
+			default:
+				if egressProxy != nil {
+					_ = egressProxy.Close(context.Background())
+				}
+				if rbus != nil {
+					_ = rbus.Close()
+				}
+				return nil, fmt.Errorf("unsupported microvm backend %q (expected auto, firecracker, or wasmtime)", vmCfg.Backend)
 			}
 			vmCfg.Egress = egressHook
 			sbDriver = sandbox.NewMicroVMDriver(runtime.NewMicroVMExecutor(vmCfg))

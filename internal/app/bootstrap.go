@@ -204,7 +204,7 @@ func NewAllInOneWithDeps(cfg config.Config, customStore store.Store, customBus e
 
 	vcr := egress.NewPersistentVCRStore(st)
 	var egressHook runtime.EgressHook
-	if cfg.EnableEgressProxy || execMode == "subprocess" || execMode == "container" || execMode == "microvm" {
+	if cfg.EnableEgressProxy || execMode == "subprocess" || execMode == "container" || execMode == "microvm" || execMode == "firecracker" || execMode == "wasmtime" {
 		egressAddr := strings.TrimSpace(cfg.EgressProxyAddr)
 		if egressAddr == "" {
 			egressAddr = "127.0.0.1:0"
@@ -257,13 +257,31 @@ func NewAllInOneWithDeps(cfg config.Config, customStore store.Store, customBus e
 		}
 		prodExec = ctrExec
 		sbDriver = sandbox.NewContainerDriver(ctrExec)
-	case "microvm":
+	case "microvm", "firecracker", "wasmtime":
 		backend := strings.ToLower(strings.TrimSpace(cfg.MicroVMBackend))
+		if execMode == "firecracker" || execMode == "wasmtime" {
+			backend = execMode
+		}
 		switch backend {
 		case "", "auto", "firecracker", "wasmtime":
 		default:
 			cleanupDeps()
 			return nil, fmt.Errorf("unsupported microvm_backend %q (expected auto, firecracker, or wasmtime)", cfg.MicroVMBackend)
+		}
+		if backend != "" && backend != microVMExec.BackendName() && (execMode == "firecracker" || execMode == "wasmtime") {
+			microVMExec = runtime.NewMicroVMExecutor(runtime.MicroVMConfig{
+				Backend:          backend,
+				KernelImagePath:  cfg.FirecrackerKernel,
+				RootfsPath:       cfg.FirecrackerRootfs,
+				SnapshotPath:     cfg.FirecrackerSnapshot,
+				MemFilePath:      cfg.FirecrackerMemFile,
+				TapDevice:        cfg.FirecrackerTap,
+				ProxyHost:        cfg.MicroVMProxyHost,
+				WasmtimeBinary:   cfg.WasmtimeBinary,
+				WasmPythonModule: cfg.WasmPythonModule,
+				WasmNodeModule:   cfg.WasmNodeModule,
+				Egress:           egressHook,
+			})
 		}
 		prodExec = microVMExec
 		sbDriver = sandbox.NewMicroVMDriver(microVMExec)

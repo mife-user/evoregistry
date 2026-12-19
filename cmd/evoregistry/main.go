@@ -16,6 +16,7 @@ import (
 	"github.com/evoregistry/evoregistry/internal/cluster"
 	"github.com/evoregistry/evoregistry/internal/config"
 	"github.com/evoregistry/evoregistry/internal/events"
+	"github.com/evoregistry/evoregistry/internal/runtime"
 )
 
 func main() {
@@ -57,11 +58,18 @@ type runtimeFlagSet struct {
 	webhookEndpoints   *string
 	webhookSecret      *string
 	adminToken         *string
-	executorMode       *string
-	containerEngine    *string
-	containerNetwork   *string
-	containerProxyHost *string
-	egressAddr         *string
+	executorMode        *string
+	containerEngine     *string
+	containerNetwork    *string
+	containerProxyHost  *string
+	microvmBackend      *string
+	firecrackerKernel   *string
+	firecrackerRootfs   *string
+	firecrackerSnapshot *string
+	firecrackerMemFile  *string
+	firecrackerTap      *string
+	wasmtimeBin         *string
+	egressAddr          *string
 	llmProvider        *string
 	llmModel           *string
 	llmBaseURL         *string
@@ -82,11 +90,18 @@ func registerRuntimeFlags(fs *flag.FlagSet) *runtimeFlagSet {
 		webhookEndpoints:   fs.String("webhook-endpoints", "", "逗号分隔的远端 Webhook 事件接收端点 URL"),
 		webhookSecret:      fs.String("webhook-secret", "", "Webhook 事件总线 HMAC-SHA256 签名密钥"),
 		adminToken:         fs.String("admin-token", "", "可选控制面写接口 Bearer 鉴权令牌"),
-		executorMode:       fs.String("executor", "mock", "工具执行驱动模式：mock（演示模拟）、subprocess（Tier 0 子进程）或 container（Tier 1 容器沙盒）"),
-		containerEngine:    fs.String("container-engine", "auto", "Tier 1 容器引擎：auto | docker | podman"),
-		containerNetwork:   fs.String("container-network", "", "Tier 1 容器隔离网络名称（留空使用引擎默认网络，无白名单自动强制 --network=none）"),
-		containerProxyHost: fs.String("container-proxy-host", "", "容器内部访问宿主机 Egress Proxy 的主机名（默认 docker=host.docker.internal, podman=host.containers.internal）"),
-		egressAddr:         fs.String("egress-addr", "127.0.0.1:0", "透明出向代理监听地址（subprocess/container 模式自动启用）"),
+		executorMode:        fs.String("executor", "mock", "工具执行驱动模式：mock（演示模拟）、subprocess（Tier 0 子进程）、container（Tier 1 容器沙盒）或 microvm（Tier 2 Firecracker/Wasmtime 沙盒）"),
+		containerEngine:     fs.String("container-engine", "auto", "Tier 1 容器引擎：auto | docker | podman"),
+		containerNetwork:    fs.String("container-network", "", "Tier 1 容器隔离网络名称（留空使用引擎默认网络，无白名单自动强制 --network=none）"),
+		containerProxyHost:  fs.String("container-proxy-host", "", "容器内部访问宿主机 Egress Proxy 的主机名（默认 docker=host.docker.internal, podman=host.containers.internal）"),
+		microvmBackend:      fs.String("microvm-backend", "auto", "Tier 2 微虚拟机后端：auto | firecracker | wasmtime"),
+		firecrackerKernel:   fs.String("firecracker-kernel", "", "Firecracker Linux 内核镜像路径"),
+		firecrackerRootfs:   fs.String("firecracker-rootfs", "", "Firecracker 只读 rootfs 镜像路径"),
+		firecrackerSnapshot: fs.String("firecracker-snapshot", "", "Firecracker 温快照状态文件路径（用于 <500ms 极速恢复）"),
+		firecrackerMemFile:  fs.String("firecracker-memfile", "", "Firecracker 温快照内存文件路径"),
+		firecrackerTap:      fs.String("firecracker-tap", "", "Firecracker 受控出向 TAP 网络设备名"),
+		wasmtimeBin:         fs.String("wasmtime-bin", "", "Wasmtime CLI 可执行文件路径（默认查找 PATH 中的 wasmtime）"),
+		egressAddr:          fs.String("egress-addr", "127.0.0.1:0", "透明出向代理监听地址（subprocess/container/microvm 模式自动启用）"),
 		llmProvider:        fs.String("llm-provider", "deterministic_local", "Darwin 修复模型提供方：deterministic_local | openai | openai_compatible | anthropic"),
 		llmModel:           fs.String("llm-model", "", "Darwin 修复使用的模型名称（留空使用对应提供方默认模型）"),
 		llmBaseURL:         fs.String("llm-base-url", "", "Darwin OpenAI 兼容或 Anthropic 自定义 API BaseURL"),
@@ -162,6 +177,27 @@ func resolveConfigFromFlags(fs *flag.FlagSet, rf *runtimeFlagSet) (config.Config
 	}
 	if setFlags["container-proxy-host"] {
 		cfg.ContainerProxyHost = *rf.containerProxyHost
+	}
+	if setFlags["microvm-backend"] {
+		cfg.MicroVMBackend = *rf.microvmBackend
+	}
+	if setFlags["firecracker-kernel"] {
+		cfg.FirecrackerKernel = *rf.firecrackerKernel
+	}
+	if setFlags["firecracker-rootfs"] {
+		cfg.FirecrackerRootfs = *rf.firecrackerRootfs
+	}
+	if setFlags["firecracker-snapshot"] {
+		cfg.FirecrackerSnapshot = *rf.firecrackerSnapshot
+	}
+	if setFlags["firecracker-memfile"] {
+		cfg.FirecrackerMemFile = *rf.firecrackerMemFile
+	}
+	if setFlags["firecracker-tap"] {
+		cfg.FirecrackerTap = *rf.firecrackerTap
+	}
+	if setFlags["wasmtime-bin"] {
+		cfg.WasmtimeBinary = *rf.wasmtimeBin
 	}
 	if setFlags["egress-addr"] {
 		cfg.EgressProxyAddr = *rf.egressAddr
@@ -285,7 +321,7 @@ func runSplitComponent(component string, args []string) {
 	telemetryURL := fs.String("telemetry-url", "", "Core 上报远程 Telemetry 服务地址（如 http://telemetry:8080）")
 	internalToken := fs.String("internal-token", os.Getenv("EVOREGISTRY_INTERNAL_TOKEN"), "集群微服务间内部 RPC Bearer Token")
 	allowInsecure := fs.Bool("allow-insecure-no-auth", false, "仅限本地调试：允许内部 RPC 与入站 Webhook 在未配置令牌时运行")
-	driver := fs.String("driver", "", "Sandbox 驱动模式（mock | subprocess | container）")
+	driver := fs.String("driver", "", "Sandbox 驱动模式（mock | subprocess | container | microvm | firecracker | wasmtime）")
 	maxAttempts := fs.Int("max-attempts", 3, "Darwin Worker 最大有界自愈尝试次数")
 	redactPII := fs.Bool("redact-pii", true, "Telemetry 是否开启 PII/凭证递归脱敏")
 	seedDemo := fs.Bool("seed-demo", true, "Core 空库启动时是否写入示例财务查询工具")
@@ -347,10 +383,22 @@ func runSplitComponent(component string, args []string) {
 		})
 	case "runtime":
 		svc, err = cluster.NewRuntimeService(cluster.RuntimeServiceConfig{
-			ExecutorMode:        cfg.ExecutorMode,
-			ContainerEngine:     cfg.ContainerEngine,
-			ContainerNetwork:    cfg.ContainerNetwork,
-			ProxyHost:           cfg.ContainerProxyHost,
+			ExecutorMode:     cfg.ExecutorMode,
+			ContainerEngine:  cfg.ContainerEngine,
+			ContainerNetwork: cfg.ContainerNetwork,
+			ProxyHost:        cfg.ContainerProxyHost,
+			MicroVM: runtime.MicroVMConfig{
+				Backend:          cfg.MicroVMBackend,
+				KernelImagePath:  cfg.FirecrackerKernel,
+				RootfsPath:       cfg.FirecrackerRootfs,
+				SnapshotPath:     cfg.FirecrackerSnapshot,
+				MemFilePath:      cfg.FirecrackerMemFile,
+				TapDevice:        cfg.FirecrackerTap,
+				ProxyHost:        cfg.MicroVMProxyHost,
+				WasmtimeBinary:   cfg.WasmtimeBinary,
+				WasmPythonModule: cfg.WasmPythonModule,
+				WasmNodeModule:   cfg.WasmNodeModule,
+			},
 			EgressProxyAddr:     cfg.EgressProxyAddr,
 			InternalToken:       *internalToken,
 			AllowInsecureNoAuth: *allowInsecure,
@@ -365,6 +413,18 @@ func runSplitComponent(component string, args []string) {
 		svc, err = cluster.NewSandboxService(cluster.SandboxServiceConfig{
 			ComponentServiceConfig: compCfg,
 			DriverName:             drv,
+			MicroVM: runtime.MicroVMConfig{
+				Backend:          cfg.MicroVMBackend,
+				KernelImagePath:  cfg.FirecrackerKernel,
+				RootfsPath:       cfg.FirecrackerRootfs,
+				SnapshotPath:     cfg.FirecrackerSnapshot,
+				MemFilePath:      cfg.FirecrackerMemFile,
+				TapDevice:        cfg.FirecrackerTap,
+				ProxyHost:        cfg.MicroVMProxyHost,
+				WasmtimeBinary:   cfg.WasmtimeBinary,
+				WasmPythonModule: cfg.WasmPythonModule,
+				WasmNodeModule:   cfg.WasmNodeModule,
+			},
 		})
 	case "telemetry":
 		telCfg := cfg.Telemetry
@@ -431,9 +491,9 @@ func printUsage() {
   evoregistry <command> [flags]
 
 可用子命令:
-  server --dev [--addr 127.0.0.1:8080] [--executor mock|subprocess|container] [--llm-provider deterministic_local|openai|anthropic]
+  server --dev [--addr 127.0.0.1:8080] [--executor mock|subprocess|container|microvm] [--llm-provider deterministic_local|openai|anthropic]
                                          模式 A：单进程拉起四平面全组件与内嵌可视化控制台
-  mcp-stdio [--executor mock|subprocess|container] [--llm-provider deterministic_local|openai|anthropic]
+  mcp-stdio [--executor mock|subprocess|container|microvm] [--llm-provider deterministic_local|openai|anthropic]
                                          以标准 MCP Stdio JSON-RPC 模式启动（可直接挂载至 Agent）
   core | runtime | gateway | sandbox | telemetry | worker
                                          模式 B：生产微服务拆分入口（同一二进制按职责独立部署）

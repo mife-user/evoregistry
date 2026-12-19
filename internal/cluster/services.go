@@ -677,6 +677,7 @@ type RuntimeServiceConfig struct {
 	ContainerEngine     string
 	ContainerNetwork    string
 	ProxyHost           string
+	MicroVM             runtime.MicroVMConfig
 	EgressProxyAddr     string
 	InternalToken       string
 	AllowInsecureNoAuth bool
@@ -702,7 +703,7 @@ func NewRuntimeService(cfg RuntimeServiceConfig) (*RuntimeService, error) {
 	if mode == "" {
 		mode = "mock"
 	}
-	if mode == "subprocess" || mode == "container" {
+	if mode == "subprocess" || mode == "container" || mode == "microvm" || mode == "firecracker" || mode == "wasmtime" {
 		addr := strings.TrimSpace(cfg.EgressProxyAddr)
 		if addr == "" {
 			addr = "127.0.0.1:0"
@@ -729,6 +730,13 @@ func NewRuntimeService(cfg RuntimeServiceConfig) (*RuntimeService, error) {
 				ProxyHost:   cfg.ProxyHost,
 				Egress:      hook,
 			})
+		case "microvm", "firecracker", "wasmtime":
+			vmCfg := cfg.MicroVM
+			if mode == "firecracker" || mode == "wasmtime" {
+				vmCfg.Backend = mode
+			}
+			vmCfg.Egress = hook
+			exec = runtime.NewMicroVMExecutor(vmCfg)
 		default:
 			if proxy != nil {
 				_ = proxy.Close(context.Background())
@@ -848,7 +856,8 @@ func (s *GatewayService) Close(_ context.Context) error {
 // SandboxServiceConfig 配置独立 Sandbox 微服务。
 type SandboxServiceConfig struct {
 	ComponentServiceConfig
-	DriverName string // mock | subprocess | container
+	DriverName string // mock | subprocess | container | microvm | firecracker | wasmtime
+	MicroVM    runtime.MicroVMConfig
 	CustomExec runtime.ToolExecutor
 }
 
@@ -874,7 +883,7 @@ func NewSandboxService(cfg SandboxServiceConfig) (*SandboxService, error) {
 	var egressProxy *egress.TransparentProxy
 	var egressHook runtime.EgressHook
 	drvLower := strings.ToLower(strings.TrimSpace(cfg.DriverName))
-	if drvLower == "subprocess" || drvLower == "local_subprocess" || drvLower == "container" {
+	if drvLower == "subprocess" || drvLower == "local_subprocess" || drvLower == "container" || drvLower == "microvm" || drvLower == "firecracker" || drvLower == "wasmtime" {
 		egressProxy = egress.NewTransparentProxy(vcr)
 		if err := egressProxy.Start("127.0.0.1:0"); err != nil {
 			if rbus != nil {
@@ -897,6 +906,13 @@ func NewSandboxService(cfg SandboxServiceConfig) (*SandboxService, error) {
 			sbDriver = sandbox.NewLocalDriverWithName(runtime.NewSubprocessExecutor(runtime.SubprocessConfig{Egress: egressHook}).WithReplayVCR(true), "tier0-local-subprocess")
 		case "container":
 			sbDriver = sandbox.NewContainerDriver(runtime.NewContainerExecutor(runtime.ContainerConfig{Egress: egressHook}))
+		case "microvm", "firecracker", "wasmtime":
+			vmCfg := cfg.MicroVM
+			if drvLower == "firecracker" || drvLower == "wasmtime" {
+				vmCfg.Backend = drvLower
+			}
+			vmCfg.Egress = egressHook
+			sbDriver = sandbox.NewMicroVMDriver(runtime.NewMicroVMExecutor(vmCfg))
 		default:
 			if egressProxy != nil {
 				_ = egressProxy.Close(context.Background())

@@ -26,11 +26,21 @@ type Config struct {
 	EventBusWebhookURLs    []string
 	EventBusWebhookSecret  string
 	EnableConsole          bool
-	ExecutorMode       string // "mock" | "subprocess" | "container"
-	ContainerEngine    string // "auto" | "docker" | "podman"
-	ContainerNetwork   string
-	ContainerProxyHost string
-	EnableEgressProxy  bool
+	ExecutorMode        string // "mock" | "subprocess" | "container" | "microvm"
+	ContainerEngine     string // "auto" | "docker" | "podman"
+	ContainerNetwork    string
+	ContainerProxyHost  string
+	MicroVMBackend      string // "auto" | "firecracker" | "wasmtime"
+	FirecrackerKernel   string
+	FirecrackerRootfs   string
+	FirecrackerSnapshot string
+	FirecrackerMemFile  string
+	FirecrackerTap      string
+	MicroVMProxyHost    string
+	WasmtimeBinary      string
+	WasmPythonModule    string
+	WasmNodeModule      string
+	EnableEgressProxy   bool
 	EgressProxyAddr    string
 	LLMProvider         string // "deterministic_local" | "openai" | "openai_compatible" | "anthropic"
 	LLMModel            string
@@ -57,6 +67,7 @@ func DefaultDevConfig() Config {
 		EnableConsole:     true,
 		ExecutorMode:      "mock",
 		ContainerEngine:   "auto",
+		MicroVMBackend:    "auto",
 		EnableEgressProxy: false,
 		EgressProxyAddr:   "127.0.0.1:0",
 		LLMProvider:       "deterministic_local",

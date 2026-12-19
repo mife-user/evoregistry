@@ -148,6 +148,14 @@ func LoadConfigFile(path string) (Config, error) {
 				cfg.ExecutorMode = "subprocess"
 			case "container", "docker", "podman":
 				cfg.ExecutorMode = "container"
+			case "microvm":
+				cfg.ExecutorMode = "microvm"
+			case "firecracker":
+				cfg.ExecutorMode = "microvm"
+				cfg.MicroVMBackend = "firecracker"
+			case "wasmtime":
+				cfg.ExecutorMode = "microvm"
+				cfg.MicroVMBackend = "wasmtime"
 			case "mock":
 				cfg.ExecutorMode = "mock"
 			}
@@ -160,6 +168,36 @@ func LoadConfigFile(path string) (Config, error) {
 		}
 		if proxyHost, ok := asString(sb["container_proxy_host"]); ok {
 			cfg.ContainerProxyHost = proxyHost
+		}
+		if backend, ok := asString(sb["microvm_backend"]); ok && backend != "" {
+			cfg.MicroVMBackend = backend
+		}
+		if v, ok := asString(sb["firecracker_kernel"]); ok {
+			cfg.FirecrackerKernel = v
+		}
+		if v, ok := asString(sb["firecracker_rootfs"]); ok {
+			cfg.FirecrackerRootfs = v
+		}
+		if v, ok := asString(sb["firecracker_snapshot"]); ok {
+			cfg.FirecrackerSnapshot = v
+		}
+		if v, ok := asString(sb["firecracker_memfile"]); ok {
+			cfg.FirecrackerMemFile = v
+		}
+		if v, ok := asString(sb["firecracker_tap"]); ok {
+			cfg.FirecrackerTap = v
+		}
+		if v, ok := asString(sb["microvm_proxy_host"]); ok {
+			cfg.MicroVMProxyHost = v
+		}
+		if v, ok := asString(sb["wasmtime_binary"]); ok {
+			cfg.WasmtimeBinary = v
+		}
+		if v, ok := asString(sb["wasm_python_module"]); ok {
+			cfg.WasmPythonModule = v
+		}
+		if v, ok := asString(sb["wasm_node_module"]); ok {
+			cfg.WasmNodeModule = v
 		}
 	}
 	if dw, ok := asMap(root["darwin"]); ok {

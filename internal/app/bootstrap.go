@@ -50,6 +50,7 @@ type Application struct {
 	Runner         *runtime.LocalRunner
 	Subprocess     *runtime.SubprocessExecutor
 	Container      *runtime.ContainerExecutor
+	MicroVM        *runtime.MicroVMExecutor
 	Executor       runtime.ToolExecutor
 	SkillEngine    *runtime.SkillOrchestrator
 	VCR         *egress.VCRStore
@@ -203,7 +204,7 @@ func NewAllInOneWithDeps(cfg config.Config, customStore store.Store, customBus e
 
 	vcr := egress.NewPersistentVCRStore(st)
 	var egressHook runtime.EgressHook
-	if cfg.EnableEgressProxy || execMode == "subprocess" || execMode == "container" {
+	if cfg.EnableEgressProxy || execMode == "subprocess" || execMode == "container" || execMode == "microvm" {
 		egressAddr := strings.TrimSpace(cfg.EgressProxyAddr)
 		if egressAddr == "" {
 			egressAddr = "127.0.0.1:0"
@@ -225,6 +226,19 @@ func NewAllInOneWithDeps(cfg config.Config, customStore store.Store, customBus e
 		ProxyHost:   cfg.ContainerProxyHost,
 		Egress:      egressHook,
 	})
+	microVMExec := runtime.NewMicroVMExecutor(runtime.MicroVMConfig{
+		Backend:          cfg.MicroVMBackend,
+		KernelImagePath:  cfg.FirecrackerKernel,
+		RootfsPath:       cfg.FirecrackerRootfs,
+		SnapshotPath:     cfg.FirecrackerSnapshot,
+		MemFilePath:      cfg.FirecrackerMemFile,
+		TapDevice:        cfg.FirecrackerTap,
+		ProxyHost:        cfg.MicroVMProxyHost,
+		WasmtimeBinary:   cfg.WasmtimeBinary,
+		WasmPythonModule: cfg.WasmPythonModule,
+		WasmNodeModule:   cfg.WasmNodeModule,
+		Egress:           egressHook,
+	})
 
 	var prodExec runtime.ToolExecutor = mockRunner
 	var sbDriver sandbox.SandboxDriver = sandbox.NewLocalDriverWithName(mockRunner, "tier0-local-mock")
@@ -243,9 +257,19 @@ func NewAllInOneWithDeps(cfg config.Config, customStore store.Store, customBus e
 		}
 		prodExec = ctrExec
 		sbDriver = sandbox.NewContainerDriver(ctrExec)
+	case "microvm":
+		backend := strings.ToLower(strings.TrimSpace(cfg.MicroVMBackend))
+		switch backend {
+		case "", "auto", "firecracker", "wasmtime":
+		default:
+			cleanupDeps()
+			return nil, fmt.Errorf("unsupported microvm_backend %q (expected auto, firecracker, or wasmtime)", cfg.MicroVMBackend)
+		}
+		prodExec = microVMExec
+		sbDriver = sandbox.NewMicroVMDriver(microVMExec)
 	default:
 		cleanupDeps()
-		return nil, fmt.Errorf("unsupported executor_mode %q (expected mock, subprocess, or container)", cfg.ExecutorMode)
+		return nil, fmt.Errorf("unsupported executor_mode %q (expected mock, subprocess, container, or microvm)", cfg.ExecutorMode)
 	}
 
 	gw := gateway.NewSecurityGateway(st, led)
@@ -420,6 +444,7 @@ func NewAllInOneWithDeps(cfg config.Config, customStore store.Store, customBus e
 		Runner:         mockRunner,
 		Subprocess:     subExec,
 		Container:      ctrExec,
+		MicroVM:        microVMExec,
 		Executor:       prodExec,
 		SkillEngine:    skillEngine,
 		VCR:            vcr,

@@ -248,3 +248,56 @@ pipelines:
 		}
 	}
 }
+
+func TestLoadConfigFileMicroVMSettings(t *testing.T) {
+	dir := t.TempDir()
+	fcPath := filepath.Join(dir, "fc.yaml")
+	fcYAML := `
+sandbox:
+  driver: firecracker
+  firecracker_kernel: /var/lib/evoreg/vmlinux
+  firecracker_rootfs: /var/lib/evoreg/rootfs.ext4
+  firecracker_snapshot: /var/lib/evoreg/vm.snap
+  firecracker_memfile: /var/lib/evoreg/vm.mem
+  firecracker_tap: tap0
+  microvm_proxy_host: 172.16.0.1
+`
+	if err := os.WriteFile(fcPath, []byte(fcYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadConfigFile(fcPath)
+	if err != nil {
+		t.Fatalf("LoadConfigFile(fc.yaml) failed: %v", err)
+	}
+	if cfg.ExecutorMode != "microvm" || cfg.MicroVMBackend != "firecracker" ||
+		cfg.FirecrackerKernel != "/var/lib/evoreg/vmlinux" ||
+		cfg.FirecrackerRootfs != "/var/lib/evoreg/rootfs.ext4" ||
+		cfg.FirecrackerSnapshot != "/var/lib/evoreg/vm.snap" ||
+		cfg.FirecrackerMemFile != "/var/lib/evoreg/vm.mem" ||
+		cfg.FirecrackerTap != "tap0" ||
+		cfg.MicroVMProxyHost != "172.16.0.1" {
+		t.Fatalf("unexpected microvm firecracker config: %+v", cfg)
+	}
+
+	wtPath := filepath.Join(dir, "wt.yaml")
+	wtYAML := `
+sandbox:
+  driver: wasmtime
+  wasmtime_binary: /usr/local/bin/wasmtime
+  wasm_python_module: /opt/wasi/python3.wasm
+  wasm_node_module: /opt/wasi/node.wasm
+`
+	if err := os.WriteFile(wtPath, []byte(wtYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	wtCfg, err := LoadConfigFile(wtPath)
+	if err != nil {
+		t.Fatalf("LoadConfigFile(wt.yaml) failed: %v", err)
+	}
+	if wtCfg.ExecutorMode != "microvm" || wtCfg.MicroVMBackend != "wasmtime" ||
+		wtCfg.WasmtimeBinary != "/usr/local/bin/wasmtime" ||
+		wtCfg.WasmPythonModule != "/opt/wasi/python3.wasm" ||
+		wtCfg.WasmNodeModule != "/opt/wasi/node.wasm" {
+		t.Fatalf("unexpected microvm wasmtime config: %+v", wtCfg)
+	}
+}

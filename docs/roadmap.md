@@ -50,7 +50,7 @@ flowchart LR
 | **Phase 1** | `v0.1.0-mvp` | MVP 核心工程硬化（真实子进程执行、透明 Egress 代理、真实 LLM HTTP 适配、压测基线） | **100% (12/12)** | `✅ 已完成` | 单二进制 `--dev` 接入真实 Python 工具与 LLM 跑通完整自愈，路由 `P99 < 1ms` |
 | **Phase 2** | `v0.2.0` | 关系型持久化（SQLite/PG）、Tier 1 容器沙盒、完整 Skill DAG 并行编排、MCP SSE 推送 | **100% (6/6)** | `✅ 已完成` | 支持重启强持久、Docker 容器隔离回放与多节点 DAG 调度 |
 | **Phase 3** | `v0.3.0` | NATS/Webhook 分布式事件总线、六服务独立拆分布署、分布式演化互斥锁与预算治理 | **100% (5/5)** | `✅ 已完成` | 多副本高可用集群压测通过，防并发造物风暴与成本封顶生效 |
-| **Phase 4** | `v1.0.0` | Tier 2 Firecracker/Wasmtime 微虚拟机、BYO 企业 Webhook 双向验签、多租户 RBAC 与 Helm GA | **0% (0/5)** | `⏳ 待启动` | 满足 `99.99%` 路由 SLA、`MTTR-Rollback < 500ms` 与安全红蓝渗透审计 |
+| **Phase 4** | `v1.0.0` | Tier 2 Firecracker/Wasmtime 微虚拟机、BYO 企业 Webhook 双向验签、多租户 RBAC 与 Helm GA | **0% (0/5)** | `🚧 进行中` | 满足 `99.99%` 路由 SLA、`MTTR-Rollback < 500ms` 与安全红蓝渗透审计 |
 
 ---
 
@@ -112,9 +112,9 @@ flowchart LR
 
 ---
 
-### Phase 4：企业级零信任生态与 GA 正式版 (`v1.0.0`) — `⏳ 待启动 (0/5)`
+### Phase 4：企业级零信任生态与 GA 正式版 (`v1.0.0`) — `🚧 进行中 (0/5)`
 
-- [ ] **P4-01** `⏳ 待启动`：实现 Linux 生产级 Tier 2 `MicroVMDriver`（Firecracker MicroVM / Wasmtime 沙盒），达成冷启动 `< 500ms` 与多租户强内核隔离
+- [-] **P4-01** `🚧 进行中`：实现 Linux 生产级 Tier 2 `MicroVMDriver`（Firecracker MicroVM / Wasmtime 沙盒），达成冷启动 `< 500ms` 与多租户强内核隔离
 - [ ] **P4-02** `⏳ 待启动`：完善模式 C `registry-policy.yaml` 企业 BYO Webhook 双向异步回调、HMAC 签名验签与企微/Slack/PagerDuty 官方插件
 - [ ] **P4-03** `⏳ 待启动`：构建多租户 Namespace 隔离、基于 RBAC 的人工发布/安全清单变更审批流与不可篡改审计日志导出
 - [ ] **P4-04** `⏳ 待启动`：原生接入 OpenTelemetry Metrics / Traces 导出，提供 Grafana 看板与 Prometheus 告警规则模板

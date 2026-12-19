@@ -284,8 +284,8 @@ flowchart TB
 
 ### Wave 2：MySQL 级存储持久性、PG Wire 状态机与审计链硬化
 
-- [ ] **H2-01** `⏳ 待启动`：重构 `pgwire` `authenticate()` 与 `scramClient` 为严格 SASL 状态机（拦截跳过 `SASLContinue` 与明文降级）；按 RFC 5802 校验 `m=`/salt/nonce 并降低默认迭代上限/复用 HMAC（解决 `P0-01`, `P2-07`）
-- [ ] **H2-02** `⏳ 待启动`：加固 `pgwire` TLS（禁用隐式明文降级、修复 `verify-ca` 复用预加载 `RootCAs` 与 SNI）、严格校验 `SearchPath` 与 C-String `\x00`、在 `'Z'` 追踪事务状态并在 `ResetSession` 自动回滚脏事务、保存 `BackendKeyData` 支持 `CancelRequest`、限制 `resultRows`/`numCols`（解决 `P0-02`, `P1-02`, `P2-07`）
+- [-] **H2-01** `🚧 进行中`：重构 `pgwire` `authenticate()` 与 `scramClient` 为严格 SASL 状态机（拦截跳过 `SASLContinue` 与明文降级）；按 RFC 5802 校验 `m=`/salt/nonce 并降低默认迭代上限/复用 HMAC（解决 `P0-01`, `P2-07`）
+- [-] **H2-02** `🚧 进行中`：加固 `pgwire` TLS（禁用隐式明文降级、修复 `verify-ca` 复用预加载 `RootCAs` 与 SNI）、严格校验 `SearchPath` 与 C-String `\x00`、在 `'Z'` 追踪事务状态并在 `ResetSession` 自动回滚脏事务、保存 `BackendKeyData` 支持 `CancelRequest`、限制 `resultRows`/`numCols`（解决 `P0-02`, `P1-02`, `P2-07`）
 - [ ] **H2-03** `⏳ 待启动`：`EmbeddedStore` 增加跨平台 POSIX 父目录 `fsync`、写入/`Sync` 失败 `Truncate` 回滚偏移量并防 `seq` 复用、移除 `recover()` 的 `io.ReadAll(r)` 与无界 `ReadBytes`、引入进程排他文件锁与唯一临时文件名（解决 `P0-03`）
 - [ ] **H2-04** `⏳ 待启动`：`MemoryWALStore` 补充 `f.Sync()`、单事务 CRC32 原子帧与短写 `Truncate` 回滚；补齐全量读写深拷贝并替换 4MB `Scanner` 为有界流式读；保护 `dead_letter` 单调性（解决 `P0-04`, `P1-03`）
 - [ ] **H2-05** `⏳ 待启动`：改造 Outbox 租约接口引入 `ownerToken` 与 DB 服务端时钟 `NOW()`；`ledger.Service` 改为事务插入 Outbox 行时原子预占，消除 `SQLStore` 先 Claim 后 Insert 失效与跨副本误释租约（解决 `P0-05`）

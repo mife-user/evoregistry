@@ -26,9 +26,13 @@ import (
 const DriverName = "evoregistry-pg"
 
 const (
-	pgProtoV3     uint32 = 196608 // (3 << 16) | 0
-	pgSSLRequest  uint32 = 80877103
-	maxFrameBytes int    = 64 << 20 // 64 MiB 单帧上限防 OOM
+	pgProtoV3       uint32 = 196608 // (3 << 16) | 0
+	pgSSLRequest    uint32 = 80877103
+	pgCancelRequest uint32 = 80877102
+	maxFrameBytes   int    = 64 << 20 // 64 MiB 单帧上限防 OOM
+	maxColumns      int    = 1664     // PostgreSQL 最大列数硬限
+	maxResultRows   int    = 100000
+	maxResultBytes  int64  = 64 << 20
 )
 
 func init() {
@@ -105,14 +109,18 @@ type columnMeta struct {
 
 // Conn 实现 PostgreSQL v3 线协议单连接。
 type Conn struct {
-	mu     sync.Mutex
-	cfg    Config
-	nc     net.Conn
-	r      *bufio.Reader
-	w      *bufio.Writer
-	closed bool
-	bad    bool
-	inTx   bool
+	mu            sync.Mutex
+	cfg           Config
+	dialFn        func(ctx context.Context, network, addr string) (net.Conn, error)
+	nc            net.Conn
+	r             *bufio.Reader
+	w             *bufio.Writer
+	backendPID    uint32
+	backendSecret uint32
+	txStatus      byte
+	closed        bool
+	bad           bool
+	inTx          bool
 }
 
 func dialAndHandshake(ctx context.Context, cfg Config, dialFn func(ctx context.Context, network, addr string) (net.Conn, error)) (*Conn, error) {
@@ -129,10 +137,12 @@ func dialAndHandshake(ctx context.Context, cfg Config, dialFn func(ctx context.C
 	}
 
 	c := &Conn{
-		cfg: cfg,
-		nc:  nc,
-		r:   bufio.NewReaderSize(nc, 16*1024),
-		w:   bufio.NewWriterSize(nc, 16*1024),
+		cfg:      cfg,
+		dialFn:   dialFn,
+		nc:       nc,
+		r:        bufio.NewReaderSize(nc, 16*1024),
+		w:        bufio.NewWriterSize(nc, 16*1024),
+		txStatus: 'I',
 	}
 
 	cleanup := func() {
@@ -205,9 +215,6 @@ func (c *Conn) negotiateTLS() (net.Conn, error) {
 		return nil, fmt.Errorf("read postgres SSLRequest response: %w", err)
 	}
 	if resp[0] == 'N' {
-		if c.cfg.SSLMode == "prefer" {
-			return c.nc, nil
-		}
 		return nil, fmt.Errorf("postgres server does not support TLS (sslmode=%s)", c.cfg.SSLMode)
 	}
 	if resp[0] != 'S' {
@@ -217,31 +224,39 @@ func (c *Conn) negotiateTLS() (net.Conn, error) {
 	tlsCfg := &tls.Config{
 		MinVersion: tls.VersionTLS12,
 	}
-	switch c.cfg.SSLMode {
-	case "prefer", "require":
-		tlsCfg.InsecureSkipVerify = true
-	case "verify-ca":
-		tlsCfg.InsecureSkipVerify = true
-		tlsCfg.VerifyPeerCertificate = func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
-			return verifyCertChainOnly(rawCerts, c.cfg.SSLRootCert)
-		}
-	case "verify-full":
+	if net.ParseIP(c.cfg.Host) == nil {
 		tlsCfg.ServerName = c.cfg.Host
-		if c.cfg.SSLRootCert != "" {
-			pool, err := loadRootCAPool(c.cfg.SSLRootCert)
-			if err != nil {
-				return nil, err
-			}
-			tlsCfg.RootCAs = pool
-		}
 	}
-
-	if c.cfg.SSLRootCert != "" && c.cfg.SSLMode == "verify-ca" {
+	var preloadedRoots *x509.CertPool
+	if c.cfg.SSLRootCert != "" {
 		pool, err := loadRootCAPool(c.cfg.SSLRootCert)
 		if err != nil {
 			return nil, err
 		}
-		tlsCfg.RootCAs = pool
+		preloadedRoots = pool
+	}
+	switch c.cfg.SSLMode {
+	case "require":
+		tlsCfg.InsecureSkipVerify = true
+		if preloadedRoots != nil {
+			roots := preloadedRoots
+			tlsCfg.VerifyPeerCertificate = func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
+				return verifyCertChainOnly(rawCerts, roots)
+			}
+		}
+	case "verify-ca":
+		tlsCfg.InsecureSkipVerify = true
+		roots := preloadedRoots
+		tlsCfg.VerifyPeerCertificate = func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
+			return verifyCertChainOnly(rawCerts, roots)
+		}
+	case "verify-full":
+		tlsCfg.ServerName = c.cfg.Host
+		if preloadedRoots != nil {
+			tlsCfg.RootCAs = preloadedRoots
+		}
+	default:
+		return nil, fmt.Errorf("unsupported postgres sslmode %q", c.cfg.SSLMode)
 	}
 
 	tconn := tls.Client(c.nc, tlsCfg)
@@ -263,7 +278,7 @@ func loadRootCAPool(path string) (*x509.CertPool, error) {
 	return pool, nil
 }
 
-func verifyCertChainOnly(rawCerts [][]byte, rootCertPath string) error {
+func verifyCertChainOnly(rawCerts [][]byte, roots *x509.CertPool) error {
 	if len(rawCerts) == 0 {
 		return errors.New("postgres tls: server presented no certificates")
 	}
@@ -279,14 +294,6 @@ func verifyCertChainOnly(rawCerts [][]byte, rootCertPath string) error {
 	for _, ic := range certs[1:] {
 		intermediates.AddCert(ic)
 	}
-	var roots *x509.CertPool
-	if rootCertPath != "" {
-		pool, err := loadRootCAPool(rootCertPath)
-		if err != nil {
-			return err
-		}
-		roots = pool
-	}
 	_, err := certs[0].Verify(x509.VerifyOptions{
 		Roots:         roots,
 		Intermediates: intermediates,
@@ -297,21 +304,28 @@ func verifyCertChainOnly(rawCerts [][]byte, rootCertPath string) error {
 func (c *Conn) sendStartup() error {
 	var body bytes.Buffer
 	_ = binary.Write(&body, binary.BigEndian, pgProtoV3)
-	writeCString(&body, "user")
-	writeCString(&body, c.cfg.User)
-	writeCString(&body, "database")
-	writeCString(&body, c.cfg.Database)
-	writeCString(&body, "client_encoding")
-	writeCString(&body, "UTF8")
-	writeCString(&body, "TimeZone")
-	writeCString(&body, "UTC")
+	kv := []struct{ k, v string }{
+		{"user", c.cfg.User},
+		{"database", c.cfg.Database},
+		{"client_encoding", "UTF8"},
+		{"TimeZone", "UTC"},
+	}
 	if c.cfg.ApplicationName != "" {
-		writeCString(&body, "application_name")
-		writeCString(&body, c.cfg.ApplicationName)
+		kv = append(kv, struct{ k, v string }{"application_name", c.cfg.ApplicationName})
 	}
 	if c.cfg.SearchPath != "" {
-		writeCString(&body, "options")
-		writeCString(&body, "-c search_path="+c.cfg.SearchPath)
+		if err := validateSearchPath(c.cfg.SearchPath); err != nil {
+			return err
+		}
+		kv = append(kv, struct{ k, v string }{"options", "-c search_path=" + c.cfg.SearchPath})
+	}
+	for _, pair := range kv {
+		if err := writeCString(&body, pair.k); err != nil {
+			return err
+		}
+		if err := writeCString(&body, pair.v); err != nil {
+			return err
+		}
 	}
 	body.WriteByte(0)
 
@@ -326,9 +340,19 @@ func (c *Conn) sendStartup() error {
 	return c.w.Flush()
 }
 
+type authState int
+
+const (
+	authInitial authState = iota
+	authSentPassword
+	authSASLInitialSent
+	authSASLFinalSent
+	authCompleted
+)
+
 func (c *Conn) authenticate() error {
 	var scram *scramClient
-	var scramVerified bool
+	state := authInitial
 	for {
 		msgType, payload, err := c.readFrame()
 		if err != nil {
@@ -342,14 +366,25 @@ func (c *Conn) authenticate() error {
 			authType := binary.BigEndian.Uint32(payload[0:4])
 			switch authType {
 			case 0: // AuthenticationOk
-				if scram != nil && !scramVerified {
+				if state == authSASLInitialSent || state == authSASLFinalSent {
 					return errors.New("postgres: scram server skipped AuthenticationSASLFinal")
 				}
+				if state != authInitial && state != authSentPassword && state != authCompleted {
+					return fmt.Errorf("postgres: server sent premature AuthenticationOk in state %d", state)
+				}
+				state = authCompleted
 			case 3: // AuthenticationCleartextPassword
+				if state != authInitial {
+					return fmt.Errorf("postgres: rejected cleartext password downgrade in state %d", state)
+				}
 				if err := c.sendPasswordMessage(c.cfg.Password); err != nil {
 					return err
 				}
+				state = authSentPassword
 			case 5: // AuthenticationMD5Password
+				if state != authInitial {
+					return fmt.Errorf("postgres: rejected md5 password downgrade in state %d", state)
+				}
 				if len(payload) < 8 {
 					return errors.New("postgres: truncated md5 salt")
 				}
@@ -359,7 +394,11 @@ func (c *Conn) authenticate() error {
 				if err := c.sendPasswordMessage("md5" + outer); err != nil {
 					return err
 				}
+				state = authSentPassword
 			case 10: // AuthenticationSASL
+				if state != authInitial {
+					return fmt.Errorf("postgres: unexpected AuthenticationSASL in state %d", state)
+				}
 				mechs := parseCStrings(payload[4:])
 				hasSCRAM := false
 				for _, m := range mechs {
@@ -378,8 +417,9 @@ func (c *Conn) authenticate() error {
 				if err := c.sendSASLInitial("SCRAM-SHA-256", []byte(scram.clientFirstMessage())); err != nil {
 					return err
 				}
+				state = authSASLInitialSent
 			case 11: // AuthenticationSASLContinue
-				if scram == nil {
+				if state != authSASLInitialSent || scram == nil {
 					return errors.New("postgres: unexpected SASLContinue")
 				}
 				clientFinal, err := scram.processServerFirst(string(payload[4:]))
@@ -389,22 +429,32 @@ func (c *Conn) authenticate() error {
 				if err := c.sendSASLResponse([]byte(clientFinal)); err != nil {
 					return err
 				}
+				state = authSASLFinalSent
 			case 12: // AuthenticationSASLFinal
-				if scram == nil {
+				if state != authSASLFinalSent || scram == nil {
 					return errors.New("postgres: unexpected SASLFinal")
 				}
 				if err := scram.verifyServerFinal(string(payload[4:])); err != nil {
 					return err
 				}
-				scramVerified = true
+				state = authCompleted
 			default:
 				return fmt.Errorf("postgres: unsupported auth type %d", authType)
 			}
-		case 'S', 'K', 'N':
-			// ParameterStatus / BackendKeyData / NoticeResponse
+		case 'K': // BackendKeyData
+			if len(payload) == 8 {
+				c.backendPID = binary.BigEndian.Uint32(payload[0:4])
+				c.backendSecret = binary.BigEndian.Uint32(payload[4:8])
+			}
+		case 'S', 'N':
+			// ParameterStatus / NoticeResponse
 		case 'Z': // ReadyForQuery
-			if scram != nil && !scramVerified {
-				return errors.New("postgres: scram server skipped AuthenticationSASLFinal")
+			if state != authCompleted {
+				return errors.New("postgres: server sent ReadyForQuery before authentication completed")
+			}
+			if len(payload) == 1 {
+				c.txStatus = payload[0]
+				c.inTx = c.txStatus == 'T' || c.txStatus == 'E'
 			}
 			return nil
 		case 'E':
@@ -422,13 +472,17 @@ func md5Hex(b []byte) string {
 
 func (c *Conn) sendPasswordMessage(pw string) error {
 	var body bytes.Buffer
-	writeCString(&body, pw)
+	if err := writeCString(&body, pw); err != nil {
+		return err
+	}
 	return c.writeAndFlush('p', body.Bytes())
 }
 
 func (c *Conn) sendSASLInitial(mech string, data []byte) error {
 	var body bytes.Buffer
-	writeCString(&body, mech)
+	if err := writeCString(&body, mech); err != nil {
+		return err
+	}
 	_ = binary.Write(&body, binary.BigEndian, int32(len(data)))
 	body.Write(data)
 	return c.writeAndFlush('p', body.Bytes())
@@ -481,9 +535,13 @@ func (c *Conn) readFrame() (byte, []byte, error) {
 	return msgType, payload, nil
 }
 
-func writeCString(b *bytes.Buffer, s string) {
+func writeCString(b *bytes.Buffer, s string) error {
+	if strings.ContainsRune(s, 0) {
+		return errors.New("postgres: cstring value must not contain NUL byte")
+	}
 	b.WriteString(s)
 	b.WriteByte(0)
+	return nil
 }
 
 func parseCStrings(b []byte) []string {
@@ -560,15 +618,62 @@ func (c *Conn) IsValid() bool {
 	return !c.closed && !c.bad
 }
 
-// ResetSession 实现 driver.SessionResetter。
+// ResetSession 实现 driver.SessionResetter：若连接残留脏事务（'T'/'E'）则自动执行 ROLLBACK，失败则标坏连接。
 func (c *Conn) ResetSession(ctx context.Context) error {
 	c.mu.Lock()
 	bad := c.closed || c.bad
+	dirtyTx := c.inTx || c.txStatus == 'T' || c.txStatus == 'E'
 	c.mu.Unlock()
 	if bad {
 		return driver.ErrBadConn
 	}
+	if dirtyTx {
+		rbCtx := ctx
+		if rbCtx == nil {
+			rbCtx = context.Background()
+		}
+		var cancel context.CancelFunc
+		rbCtx, cancel = context.WithTimeout(rbCtx, 5*time.Second)
+		defer cancel()
+		if _, err := c.ExecContext(rbCtx, "ROLLBACK", nil); err != nil {
+			c.mu.Lock()
+			c.bad = true
+			c.mu.Unlock()
+			return driver.ErrBadConn
+		}
+		c.mu.Lock()
+		stillDirty := c.bad || c.closed || c.txStatus != 'I'
+		if stillDirty {
+			c.bad = true
+		} else {
+			c.inTx = false
+		}
+		c.mu.Unlock()
+		if stillDirty {
+			return driver.ErrBadConn
+		}
+	}
 	return nil
+}
+
+func (c *Conn) sendCancelRequest() {
+	if c.dialFn == nil || c.backendPID == 0 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	nc, err := c.dialFn(ctx, "tcp", c.cfg.Address())
+	if err != nil {
+		return
+	}
+	defer nc.Close()
+	_ = nc.SetDeadline(time.Now().Add(2 * time.Second))
+	var pkt [16]byte
+	binary.BigEndian.PutUint32(pkt[0:4], 16)
+	binary.BigEndian.PutUint32(pkt[4:8], pgCancelRequest)
+	binary.BigEndian.PutUint32(pkt[8:12], c.backendPID)
+	binary.BigEndian.PutUint32(pkt[12:16], c.backendSecret)
+	_, _ = nc.Write(pkt[:])
 }
 
 // Ping 实现 driver.Pinger。
@@ -710,8 +815,11 @@ func (c *Conn) runQuery(ctx context.Context, query string, args []driver.NamedVa
 
 	if len(args) == 0 && !wantRows {
 		if err := c.sendSimpleQuery(query); err != nil {
-			c.bad = true
-			return nil, nil, 0, driver.ErrBadConn
+			if errors.Is(err, driver.ErrBadConn) {
+				c.bad = true
+				return nil, nil, 0, driver.ErrBadConn
+			}
+			return nil, nil, 0, err
 		}
 	} else {
 		if err := c.sendExtendedQuery(query, args); err != nil {
@@ -725,6 +833,7 @@ func (c *Conn) runQuery(ctx context.Context, query string, args []driver.NamedVa
 
 	var cols []columnMeta
 	var resultRows [][]driver.Value
+	var resultBytes int64
 	var affected int64
 	var queryErr error
 
@@ -733,6 +842,7 @@ func (c *Conn) runQuery(ctx context.Context, query string, args []driver.NamedVa
 		if err != nil {
 			c.bad = true
 			if ctx.Err() != nil {
+				go c.sendCancelRequest()
 				return nil, nil, 0, ctx.Err()
 			}
 			return nil, nil, 0, driver.ErrBadConn
@@ -749,6 +859,11 @@ func (c *Conn) runQuery(ctx context.Context, query string, args []driver.NamedVa
 				return nil, nil, 0, driver.ErrBadConn
 			}
 		case 'D': // DataRow
+			if len(resultRows) >= maxResultRows || resultBytes+int64(len(payload)) > maxResultBytes {
+				c.bad = true
+				return nil, nil, 0, fmt.Errorf("postgres: result set exceeded safety limit (rows=%d bytes=%d)", len(resultRows), resultBytes)
+			}
+			resultBytes += int64(len(payload))
 			row, err := parseDataRow(payload, cols)
 			if err != nil {
 				c.bad = true
@@ -764,6 +879,10 @@ func (c *Conn) runQuery(ctx context.Context, query string, args []driver.NamedVa
 				queryErr = parsePGError(payload)
 			}
 		case 'Z': // ReadyForQuery
+			if len(payload) == 1 {
+				c.txStatus = payload[0]
+				c.inTx = c.txStatus == 'T' || c.txStatus == 'E'
+			}
 			if queryErr != nil {
 				return nil, nil, 0, queryErr
 			}
@@ -777,8 +896,13 @@ func (c *Conn) runQuery(ctx context.Context, query string, args []driver.NamedVa
 
 func (c *Conn) sendSimpleQuery(query string) error {
 	var body bytes.Buffer
-	writeCString(&body, query)
-	return c.writeAndFlush('Q', body.Bytes())
+	if err := writeCString(&body, query); err != nil {
+		return err
+	}
+	if err := c.writeAndFlush('Q', body.Bytes()); err != nil {
+		return driver.ErrBadConn
+	}
+	return nil
 }
 
 func (c *Conn) sendExtendedQuery(query string, args []driver.NamedValue) error {
@@ -800,7 +924,9 @@ func (c *Conn) sendExtendedQuery(query string, args []driver.NamedValue) error {
 	// Parse ('P')
 	var parseBuf bytes.Buffer
 	parseBuf.WriteByte(0) // unnamed statement
-	writeCString(&parseBuf, query)
+	if err := writeCString(&parseBuf, query); err != nil {
+		return err
+	}
 	_ = binary.Write(&parseBuf, binary.BigEndian, int16(0)) // 0 parameter OIDs (let backend infer)
 	if err := c.writeMessage('P', parseBuf.Bytes()); err != nil {
 		return driver.ErrBadConn
@@ -874,6 +1000,13 @@ func parseRowDescription(payload []byte) ([]columnMeta, error) {
 		return nil, errors.New("truncated RowDescription")
 	}
 	numCols := int(binary.BigEndian.Uint16(payload[0:2]))
+	if numCols > maxColumns {
+		return nil, fmt.Errorf("RowDescription column count %d exceeds limit %d", numCols, maxColumns)
+	}
+	// 每列至少包含 1 字节 NUL 结尾名称 + 18 字节元数据
+	if len(payload)-2 < numCols*19 {
+		return nil, errors.New("truncated RowDescription payload")
+	}
 	pos := 2
 	cols := make([]columnMeta, 0, numCols)
 	for i := 0; i < numCols; i++ {
@@ -883,7 +1016,7 @@ func parseRowDescription(payload []byte) ([]columnMeta, error) {
 		}
 		name := string(payload[pos : pos+end])
 		pos += end + 1
-		if pos+18 > len(payload) {
+		if len(payload)-pos < 18 {
 			return nil, errors.New("truncated column metadata in RowDescription")
 		}
 		oid := binary.BigEndian.Uint32(payload[pos+6 : pos+10])
@@ -904,7 +1037,7 @@ func parseDataRow(payload []byte, cols []columnMeta) ([]driver.Value, error) {
 	pos := 2
 	row := make([]driver.Value, numCols)
 	for i := 0; i < numCols; i++ {
-		if pos+4 > len(payload) {
+		if len(payload)-pos < 4 {
 			return nil, errors.New("truncated DataRow field length")
 		}
 		fieldLen := int(int32(binary.BigEndian.Uint32(payload[pos : pos+4])))
@@ -913,7 +1046,7 @@ func parseDataRow(payload []byte, cols []columnMeta) ([]driver.Value, error) {
 			row[i] = nil
 			continue
 		}
-		if pos+fieldLen > len(payload) {
+		if fieldLen > len(payload)-pos {
 			return nil, errors.New("truncated DataRow field payload")
 		}
 		raw := string(payload[pos : pos+fieldLen])

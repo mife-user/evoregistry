@@ -11,10 +11,24 @@ import (
 	"strings"
 )
 
-const maxSCRAMIterations = 1000000
+const (
+	maxSCRAMIterations    = 200000
+	minSCRAMSaltBytes     = 8
+	minSCRAMServerNonce   = 8
+)
+
+type scramState int
+
+const (
+	scramStateInit scramState = iota
+	scramStateExpectServerFirst
+	scramStateExpectServerFinal
+	scramStateDone
+)
 
 // scramClient 实现 RFC 5802 / RFC 7677 SCRAM-SHA-256 客户端状态机。
 type scramClient struct {
+	state           scramState
 	password        string
 	clientNonce     string
 	clientFirstBare string
@@ -29,6 +43,7 @@ func newSCRAMClient(password string) (*scramClient, error) {
 	}
 	nonce := base64.RawStdEncoding.EncodeToString(raw[:])
 	return &scramClient{
+		state:           scramStateInit,
 		password:        password,
 		clientNonce:     nonce,
 		clientFirstBare: "n=,r=" + nonce,
@@ -36,44 +51,86 @@ func newSCRAMClient(password string) (*scramClient, error) {
 }
 
 func (s *scramClient) clientFirstMessage() string {
+	if s.state == scramStateInit {
+		s.state = scramStateExpectServerFirst
+	}
 	return "n,," + s.clientFirstBare
 }
 
+func isValidSCRAMNonce(nonce string) bool {
+	if nonce == "" {
+		return false
+	}
+	for i := 0; i < len(nonce); i++ {
+		ch := nonce[i]
+		if ch < 0x21 || ch > 0x7e || ch == ',' {
+			return false
+		}
+	}
+	return true
+}
+
 func (s *scramClient) processServerFirst(serverFirst string) (string, error) {
-	var serverNonce string
-	var saltB64 string
-	var iter int
+	if s.state != scramStateExpectServerFirst {
+		return "", fmt.Errorf("scram: unexpected server-first message in state %d", s.state)
+	}
+	if serverFirst == "" {
+		return "", errors.New("scram: empty server-first message")
+	}
+
+	var serverNonce, saltB64, iterStr string
+	var seenR, seenS, seenI bool
 
 	for _, part := range strings.Split(serverFirst, ",") {
 		if len(part) < 2 || part[1] != '=' {
-			continue
+			return "", errors.New("scram: malformed attribute in server-first message")
 		}
-		switch part[0] {
+		key := part[0]
+		val := part[2:]
+		switch key {
+		case 'm':
+			return "", errors.New("scram: unsupported mandatory extension (m=) in server-first message")
 		case 'r':
-			serverNonce = part[2:]
-		case 's':
-			saltB64 = part[2:]
-		case 'i':
-			n, err := strconv.Atoi(part[2:])
-			if err != nil {
-				return "", errors.New("scram: invalid iteration count")
+			if seenR {
+				return "", errors.New("scram: duplicate nonce (r=) attribute")
 			}
-			iter = n
+			seenR = true
+			serverNonce = val
+		case 's':
+			if seenS {
+				return "", errors.New("scram: duplicate salt (s=) attribute")
+			}
+			seenS = true
+			saltB64 = val
+		case 'i':
+			if seenI {
+				return "", errors.New("scram: duplicate iteration count (i=) attribute")
+			}
+			seenI = true
+			iterStr = val
+		default:
+			if key < 'a' || key > 'z' {
+				return "", fmt.Errorf("scram: invalid attribute key %q", key)
+			}
 		}
 	}
 
-	if serverNonce == "" || !strings.HasPrefix(serverNonce, s.clientNonce) || len(serverNonce) <= len(s.clientNonce) {
+	if !seenR || !isValidSCRAMNonce(serverNonce) || !strings.HasPrefix(serverNonce, s.clientNonce) || len(serverNonce)-len(s.clientNonce) < minSCRAMServerNonce {
 		return "", errors.New("scram: invalid server nonce")
 	}
-	if iter < 1 || iter > maxSCRAMIterations {
-		return "", fmt.Errorf("scram: iteration count %d out of range", iter)
+	if !seenI {
+		return "", errors.New("scram: missing iteration count")
 	}
-	if saltB64 == "" {
+	iter, err := strconv.Atoi(iterStr)
+	if err != nil || strconv.Itoa(iter) != iterStr || iter < 1 || iter > maxSCRAMIterations {
+		return "", fmt.Errorf("scram: iteration count %q out of range (1..%d)", iterStr, maxSCRAMIterations)
+	}
+	if !seenS || saltB64 == "" {
 		return "", errors.New("scram: empty server salt")
 	}
 	salt, err := base64.StdEncoding.DecodeString(saltB64)
-	if err != nil {
-		return "", errors.New("scram: invalid server salt")
+	if err != nil || len(salt) < minSCRAMSaltBytes {
+		return "", errors.New("scram: invalid or too-short server salt")
 	}
 
 	s.saltedPassword = pbkdf2SHA256([]byte(s.password), salt, iter, sha256.Size)
@@ -90,20 +147,45 @@ func (s *scramClient) processServerFirst(serverFirst string) (string, error) {
 		proof[i] = clientKey[i] ^ clientSig[i]
 	}
 
+	s.state = scramStateExpectServerFinal
 	return clientFinalNoProof + ",p=" + base64.StdEncoding.EncodeToString(proof), nil
 }
 
 func (s *scramClient) verifyServerFinal(serverFinal string) error {
+	if s.state != scramStateExpectServerFinal {
+		return fmt.Errorf("scram: unexpected server-final message in state %d", s.state)
+	}
+	if len(s.saltedPassword) != sha256.Size || s.authMessage == "" {
+		return errors.New("scram: missing handshake state for server-final verification")
+	}
+	if serverFinal == "" {
+		return errors.New("scram: empty server-final message")
+	}
+
 	var serverSigB64 string
+	var seenV bool
 	for _, part := range strings.Split(serverFinal, ",") {
-		if strings.HasPrefix(part, "e=") {
-			return fmt.Errorf("scram: server rejected authentication: %s", part[2:])
+		if len(part) < 2 || part[1] != '=' {
+			return errors.New("scram: malformed attribute in server-final message")
 		}
-		if strings.HasPrefix(part, "v=") {
+		switch part[0] {
+		case 'm':
+			return errors.New("scram: unsupported mandatory extension (m=) in server-final message")
+		case 'e':
+			return fmt.Errorf("scram: server rejected authentication: %s", part[2:])
+		case 'v':
+			if seenV {
+				return errors.New("scram: duplicate server signature (v=) attribute")
+			}
+			seenV = true
 			serverSigB64 = part[2:]
+		default:
+			if part[0] < 'a' || part[0] > 'z' {
+				return fmt.Errorf("scram: invalid attribute key %q", part[0])
+			}
 		}
 	}
-	if serverSigB64 == "" {
+	if !seenV || serverSigB64 == "" {
 		return errors.New("scram: missing server signature")
 	}
 	gotSig, err := base64.StdEncoding.DecodeString(serverSigB64)
@@ -115,6 +197,10 @@ func (s *scramClient) verifyServerFinal(serverFinal string) error {
 	if !hmac.Equal(gotSig, expectedSig) {
 		return errors.New("scram: server signature mismatch")
 	}
+	clear(s.saltedPassword)
+	s.saltedPassword = nil
+	s.password = ""
+	s.state = scramStateDone
 	return nil
 }
 
@@ -125,24 +211,28 @@ func hmacSHA256(key, data []byte) []byte {
 }
 
 func pbkdf2SHA256(password, salt []byte, iter, keyLen int) []byte {
-	prf := func(data []byte) []byte {
-		return hmacSHA256(password, data)
-	}
+	mac := hmac.New(sha256.New, password)
 	numBlocks := (keyLen + sha256.Size - 1) / sha256.Size
-	var dk []byte
+	dk := make([]byte, 0, numBlocks*sha256.Size)
+	var blockBuf [4]byte
+	u := make([]byte, sha256.Size)
+	t := make([]byte, sha256.Size)
 	for block := 1; block <= numBlocks; block++ {
-		buf := make([]byte, len(salt)+4)
-		copy(buf, salt)
-		buf[len(salt)] = byte(block >> 24)
-		buf[len(salt)+1] = byte(block >> 16)
-		buf[len(salt)+2] = byte(block >> 8)
-		buf[len(salt)+3] = byte(block)
+		blockBuf[0] = byte(block >> 24)
+		blockBuf[1] = byte(block >> 16)
+		blockBuf[2] = byte(block >> 8)
+		blockBuf[3] = byte(block)
 
-		u := prf(buf)
-		t := make([]byte, len(u))
+		mac.Reset()
+		mac.Write(salt)
+		mac.Write(blockBuf[:])
+		u = mac.Sum(u[:0])
 		copy(t, u)
+
 		for i := 2; i <= iter; i++ {
-			u = prf(u)
+			mac.Reset()
+			mac.Write(u)
+			u = mac.Sum(u[:0])
 			for j := range t {
 				t[j] ^= u[j]
 			}

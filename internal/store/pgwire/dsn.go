@@ -11,9 +11,10 @@ import (
 )
 
 const (
-	defaultPort           = "5432"
-	defaultConnectTimeout = 10 * time.Second
-	defaultAppName        = "evoregistry"
+	defaultPort              = "5432"
+	defaultConnectTimeout    = 10 * time.Second
+	maxConnectTimeoutSeconds = 86400
+	defaultAppName           = "evoregistry"
 )
 
 // Config 描述解析后的 PostgreSQL 连接配置。
@@ -23,7 +24,7 @@ type Config struct {
 	User            string
 	Password        string
 	Database        string
-	SSLMode         string // disable | prefer | require | verify-ca | verify-full
+	SSLMode         string // disable | require | verify-ca | verify-full (默认 verify-full)
 	SSLRootCert     string
 	ConnectTimeout  time.Duration
 	ApplicationName string
@@ -47,7 +48,7 @@ func ParseDSN(dsn string) (Config, error) {
 		Host:            "127.0.0.1",
 		Port:            defaultPort,
 		Database:        "postgres",
-		SSLMode:         "prefer",
+		SSLMode:         "verify-full",
 		ConnectTimeout:  defaultConnectTimeout,
 		ApplicationName: defaultAppName,
 	}
@@ -81,11 +82,29 @@ func ParseDSN(dsn string) (Config, error) {
 
 	cfg.SSLMode = strings.ToLower(strings.TrimSpace(cfg.SSLMode))
 	switch cfg.SSLMode {
-	case "", "prefer":
-		cfg.SSLMode = "prefer"
-	case "disable", "require", "verify-ca", "verify-full":
+	case "", "verify-full":
+		cfg.SSLMode = "verify-full"
+	case "prefer":
+		return Config{}, errors.New("postgres sslmode=prefer is disabled to prevent SSL stripping downgrade; use verify-full, verify-ca, require, or explicit disable")
+	case "disable", "require", "verify-ca":
 	default:
 		return Config{}, fmt.Errorf("unsupported postgres sslmode %q", cfg.SSLMode)
+	}
+	for _, field := range []struct{ name, val string }{
+		{"host", cfg.Host},
+		{"user", cfg.User},
+		{"database", cfg.Database},
+		{"application_name", cfg.ApplicationName},
+		{"search_path", cfg.SearchPath},
+	} {
+		if strings.ContainsRune(field.val, 0) {
+			return Config{}, fmt.Errorf("postgres %s must not contain NUL byte", field.name)
+		}
+	}
+	if cfg.SearchPath != "" {
+		if err := validateSearchPath(cfg.SearchPath); err != nil {
+			return Config{}, err
+		}
 	}
 	if cfg.ConnectTimeout <= 0 {
 		cfg.ConnectTimeout = defaultConnectTimeout
@@ -195,6 +214,9 @@ func splitLibpqPairs(raw string) ([]kvPair, error) {
 			if !closed {
 				return nil, fmt.Errorf("unterminated quoted value for key %q", key)
 			}
+			if i < n && raw[i] != ' ' && raw[i] != '\t' && raw[i] != '\r' && raw[i] != '\n' {
+				return nil, fmt.Errorf("invalid libpq dsn: expected whitespace after quoted value for key %q", key)
+			}
 			val = b.String()
 		} else {
 			start := i
@@ -226,16 +248,51 @@ func applyOption(cfg *Config, key, val string) error {
 		cfg.SSLRootCert = val
 	case "connect_timeout":
 		sec, err := strconv.Atoi(val)
-		if err != nil || sec < 0 {
-			return fmt.Errorf("invalid connect_timeout %q", val)
+		if err != nil || sec < 0 || sec > maxConnectTimeoutSeconds {
+			return fmt.Errorf("invalid connect_timeout %q (expected 0..%d seconds)", val, maxConnectTimeoutSeconds)
 		}
 		if sec > 0 {
 			cfg.ConnectTimeout = time.Duration(sec) * time.Second
+		}
+	case "channel_binding":
+		cb := strings.ToLower(strings.TrimSpace(val))
+		switch cb {
+		case "", "disable", "prefer":
+		default:
+			return fmt.Errorf("unsupported postgres channel_binding %q", val)
 		}
 	case "application_name":
 		cfg.ApplicationName = val
 	case "search_path":
 		cfg.SearchPath = val
+	}
+	return nil
+}
+
+func validateSearchPath(sp string) error {
+	parts := strings.Split(sp, ",")
+	if len(parts) == 0 {
+		return errors.New("invalid postgres search_path")
+	}
+	for _, raw := range parts {
+		ident := strings.TrimSpace(raw)
+		if ident == "" {
+			return fmt.Errorf("invalid postgres search_path %q: empty identifier", sp)
+		}
+		if ident == "$user" {
+			continue
+		}
+		for i := 0; i < len(ident); i++ {
+			ch := ident[i]
+			isAlpha := (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_'
+			isDigit := ch >= '0' && ch <= '9'
+			if i == 0 && !isAlpha {
+				return fmt.Errorf("invalid postgres search_path identifier %q", ident)
+			}
+			if !isAlpha && !isDigit {
+				return fmt.Errorf("invalid postgres search_path identifier %q", ident)
+			}
+		}
 	}
 	return nil
 }

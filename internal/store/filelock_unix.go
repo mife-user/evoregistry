@@ -23,16 +23,16 @@ type fileLock struct {
 }
 
 // syncDir 对父目录执行 POSIX fsync，确保 rename/create 元数据持久化到磁盘。
-// 仅忽略个别文件系统不支持目录 fsync 的 EINVAL/EROFS。
+// 仅忽略个别文件系统不支持目录 fsync 的 EINVAL/ENOTSUP/EOPNOTSUPP。
 func syncDir(dir string) error {
-	df, err := os.Open(dir)
+	df, err := os.OpenFile(dir, os.O_RDONLY|syscall.O_DIRECTORY, 0)
 	if err != nil {
 		return err
 	}
 	syncErr := df.Sync()
 	closeErr := df.Close()
 	if syncErr != nil {
-		if errors.Is(syncErr, syscall.EINVAL) || errors.Is(syncErr, syscall.EROFS) {
+		if errors.Is(syncErr, syscall.EINVAL) || errors.Is(syncErr, syscall.ENOTSUP) || errors.Is(syncErr, syscall.EOPNOTSUPP) {
 			return closeErr
 		}
 		return syncErr
@@ -40,9 +40,21 @@ func syncDir(dir string) error {
 	return closeErr
 }
 
+func normalizeLockPath(path string) (string, error) {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	dir := filepath.Dir(abs)
+	if resolved, rErr := filepath.EvalSymlinks(dir); rErr == nil {
+		return filepath.Join(resolved, filepath.Base(abs)), nil
+	}
+	return abs, nil
+}
+
 // acquireFileLock 获取跨进程及同进程排他文件锁（非阻塞 Fail-Closed）。
 func acquireFileLock(path string) (*fileLock, error) {
-	abs, err := filepath.Abs(path)
+	abs, err := normalizeLockPath(path)
 	if err != nil {
 		return nil, err
 	}
@@ -60,10 +72,18 @@ func acquireFileLock(path string) (*fileLock, error) {
 		lockedPathsMu.Unlock()
 	}
 
-	f, err := os.OpenFile(abs, os.O_CREATE|os.O_RDWR, 0o600)
+	f, err := os.OpenFile(abs, os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0o600)
 	if err != nil {
 		cleanupMap()
 		return nil, err
+	}
+	if fi, sErr := f.Stat(); sErr != nil || !fi.Mode().IsRegular() {
+		_ = f.Close()
+		cleanupMap()
+		if sErr != nil {
+			return nil, sErr
+		}
+		return nil, fmt.Errorf("store lock path is not a regular file: %s", abs)
 	}
 	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		_ = f.Close()

@@ -420,6 +420,50 @@ func TestEmbeddedStoreLockNonMonotonicSeqAndDeadLetterMonotonicity(t *testing.T)
 		t.Fatalf("expected newer requeued pending to transition from dead_letter, got %+v", ob)
 	}
 	_ = stDL.Close()
+
+	// 4. DisableFsync=false 路径与 RequeueDeadLetter 等值/未来时间戳保底
+	fsyncDir := t.TempDir()
+	stF, err := NewEmbeddedStore(EmbeddedConfig{DataDir: fsyncDir, DisableFsync: false})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stF.Close()
+	evtF := cloudevents.NewEvent(cloudevents.EventArtifactDraftCreated, "test", "sha256:fs1", nil)
+	if err := stF.PutArtifact(ArtifactRecord{
+		Artifact: v1.ToolArtifact{ContentHash: "sha256:fs1", Name: "tool:fs1", CreatedAt: time.Now().UTC()},
+		State:    model.ArtifactPendingAudit,
+	}, &evtF); err != nil {
+		t.Fatal(err)
+	}
+	futureTime := time.Now().UTC().Add(time.Hour)
+	if _, err := stF.RecordOutboxFailure(evtF.ID, "boom", futureTime, 1); err != nil {
+		t.Fatal(err)
+	}
+	requeued, err := stF.RequeueDeadLetter(evtF.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := stF.Compact(); err != nil {
+		t.Fatal(err)
+	}
+	_ = stF.Close()
+	stF2, err := NewEmbeddedStore(EmbeddedConfig{DataDir: fsyncDir, DisableFsync: false})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stF2.Close()
+	if ob, ok := stF2.GetOutbox(evtF.ID); !ok || ob.Status != OutboxStatusPending || ob.UpdatedAt.Before(requeued.UpdatedAt) {
+		t.Fatalf("expected requeued pending preserved across fsync restart, got ok=%v ob=%+v", ok, ob)
+	}
+
+	// 5. tainted 标记必须阻断后续写入与 Compact
+	stF2.tainted = true
+	if err := stF2.PutRoute(v1.AliasRoute{AliasURI: "tool:tainted@stable", ToolName: "t", PrimaryHash: "h", Mode: "direct"}); err == nil {
+		t.Fatal("expected write rejected when store is tainted")
+	}
+	if err := stF2.Compact(); err == nil {
+		t.Fatal("expected Compact rejected when store is tainted")
+	}
 }
 
 func mustJSON(v any) json.RawMessage {

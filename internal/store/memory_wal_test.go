@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bufio"
 	"os"
 	"path/filepath"
 	"strings"
@@ -412,5 +413,28 @@ func TestMemoryWALH204LargeFrameCorruptionAndDeepCopy(t *testing.T) {
 	}
 	if _, err := NewMemoryWALStoreWithOptions(midWAL, true); err == nil {
 		t.Fatal("expected error when middle WAL batch frame CRC is corrupted")
+	}
+
+	// 4. decodeWALLineEntries 禁止损坏新格式帧跌落旧格式分支，并拒绝 null payload
+	for _, bad := range []string{
+		`{"crc32":0,"payload":null}`,
+		`{"crc32":0,"payload":{}}`,
+		`{"payload":[{"kind":"route","data":{}}]}`,
+		`{"crc32":123,"kind":"route","data":{"alias_uri":"evil"}}`,
+	} {
+		if _, err := decodeWALLineEntries([]byte(bad)); err == nil {
+			t.Fatalf("expected decodeWALLineEntries to reject %s", bad)
+		}
+	}
+
+	// 5. readLineBounded 边界测试（恰好 maxBytes 与超限 +1）
+	rExact := bufio.NewReader(strings.NewReader("1234\n"))
+	line, isEOF, err := readLineBounded(rExact, 5)
+	if err != nil || isEOF || string(line) != "1234\n" {
+		t.Fatalf("unexpected exact readLineBounded: line=%q isEOF=%v err=%v", string(line), isEOF, err)
+	}
+	rOver := bufio.NewReader(strings.NewReader("12345\n"))
+	if _, _, err := readLineBounded(rOver, 5); err == nil {
+		t.Fatal("expected readLineBounded to reject line exceeding maxBytes")
 	}
 }

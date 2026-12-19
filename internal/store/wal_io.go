@@ -16,13 +16,14 @@ const (
 var errWALLineTooLong = errors.New("wal frame exceeds maximum allowed size")
 
 // readLineBounded 流式读取以 '\n' 结尾的一行，严格限制最大字节数避免无界 OOM。
-// 返回值为 (lineBytes, isEOF, err)；当返回 io.EOF 且仍有数据时 isEOF=true 且 err=nil（最后一次返回 nil, true, io.EOF）。
+// 返回值为 (lineBytes, isEOF, err)；遇到 EOF 时返回 (剩余字节, true, nil)。
+// 注意：返回 errWALLineTooLong 后 bufio.Reader 的流位置不确定，调用方应立即关闭文件。
 func readLineBounded(r *bufio.Reader, maxBytes int) ([]byte, bool, error) {
 	var out []byte
 	for {
 		frag, err := r.ReadSlice('\n')
 		if len(frag) > 0 {
-			if len(out)+len(frag) > maxBytes {
+			if len(frag) > maxBytes-len(out) {
 				return nil, false, fmt.Errorf("%w (%d bytes)", errWALLineTooLong, maxBytes)
 			}
 			out = append(out, frag...)

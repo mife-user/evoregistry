@@ -72,6 +72,7 @@ type EmbeddedStore struct {
 	deltaPath    string
 	lock         *fileLock
 	closed       bool
+	tainted      bool
 	seq          uint64
 	opsSinceComp int
 	artifacts    map[string]ArtifactRecord
@@ -174,7 +175,7 @@ func (s *EmbeddedStore) recover() error {
 		if uErr := json.Unmarshal(rawSnap, &env); uErr != nil {
 			return fmt.Errorf("corrupt embedded snapshot envelope: %w", uErr)
 		}
-		if len(env.Payload) == 0 || crc32.ChecksumIEEE(env.Payload) != env.CRC32 {
+		if len(env.Payload) == 0 || bytes.Equal(bytes.TrimSpace(env.Payload), []byte("null")) || crc32.ChecksumIEEE(env.Payload) != env.CRC32 {
 			return fmt.Errorf("embedded snapshot crc32 checksum mismatch")
 		}
 		var payload embeddedSnapshotPayload
@@ -218,6 +219,14 @@ func (s *EmbeddedStore) recover() error {
 		for _, a := range list {
 			if a.ID != "" {
 				s.seenAtt[a.ID] = true
+			}
+		}
+	}
+
+	if entries, rErr := os.ReadDir(s.cfg.DataDir); rErr == nil {
+		for _, de := range entries {
+			if strings.HasPrefix(de.Name(), "snapshot.") && strings.HasSuffix(de.Name(), ".tmp") {
+				_ = os.Remove(filepath.Join(s.cfg.DataDir, de.Name()))
 			}
 		}
 	}
@@ -275,6 +284,10 @@ func (s *EmbeddedStore) recover() error {
 				_ = f.Close()
 				return fmt.Errorf("corrupt embedded delta frame at line %d: %w", lineNo, parseErr)
 			}
+			if frame.Seq == 0 {
+				_ = f.Close()
+				return fmt.Errorf("invalid embedded delta frame seq=0 at line %d", lineNo)
+			}
 			if frame.Seq > checkpointSeq {
 				if frame.Seq <= s.seq {
 					_ = f.Close()
@@ -285,6 +298,9 @@ func (s *EmbeddedStore) recover() error {
 					s.applyEntryLocked(e)
 				}
 				s.opsSinceComp++
+			} else if s.seq > checkpointSeq {
+				_ = f.Close()
+				return fmt.Errorf("out-of-order embedded delta seq at line %d: got %d <= checkpoint %d after seq %d", lineNo, frame.Seq, checkpointSeq, s.seq)
 			}
 		}
 		offset += int64(len(rawLine))
@@ -311,7 +327,7 @@ func (s *EmbeddedStore) recover() error {
 
 	// 若断电导致 delta.wal 末行无换行符，先关闭只读句柄后再安全补齐换行并落盘，避免下一次追加粘连
 	if deltaSize > 0 && !endsWithNewline {
-		wf, openErr := os.OpenFile(s.deltaPath, os.O_APPEND|os.O_WRONLY, 0o644)
+		wf, openErr := os.OpenFile(s.deltaPath, os.O_APPEND|os.O_WRONLY, 0o600)
 		if openErr != nil {
 			return fmt.Errorf("repair embedded delta newline: %w", openErr)
 		}
@@ -336,7 +352,7 @@ func (s *EmbeddedStore) recover() error {
 			}
 		}
 	} else if needTruncate && !s.cfg.DisableFsync {
-		wf, openErr := os.OpenFile(s.deltaPath, os.O_RDWR, 0o644)
+		wf, openErr := os.OpenFile(s.deltaPath, os.O_RDWR, 0o600)
 		if openErr != nil {
 			return openErr
 		}
@@ -360,7 +376,7 @@ func decodeDeltaFrame(line []byte) (embeddedDeltaPayload, error) {
 	if err := json.Unmarshal(line, &frame); err != nil {
 		return embeddedDeltaPayload{}, err
 	}
-	if len(frame.Payload) == 0 {
+	if len(frame.Payload) == 0 || bytes.Equal(bytes.TrimSpace(frame.Payload), []byte("null")) {
 		return embeddedDeltaPayload{}, errors.New("empty delta frame payload")
 	}
 	if crc32.ChecksumIEEE(frame.Payload) != frame.CRC32 {
@@ -483,6 +499,9 @@ func (s *EmbeddedStore) commitDeltaLocked(records ...walRecord) error {
 	if s.closed {
 		return errors.New("embedded store is closed")
 	}
+	if s.tainted {
+		return errors.New("embedded store is tainted after durability failure; restart required for recovery")
+	}
 	if len(records) == 0 {
 		return nil
 	}
@@ -494,9 +513,7 @@ func (s *EmbeddedStore) commitDeltaLocked(records ...walRecord) error {
 		}
 		entries = append(entries, walEntry{Kind: r.kind, Data: raw})
 	}
-	// 先单调推进 seq，防止写入或 Sync 失败后下次复用同 seq 导致“幻影提交”
-	s.seq++
-	nextSeq := s.seq
+	nextSeq := s.seq + 1
 	payload := embeddedDeltaPayload{
 		Seq:   nextSeq,
 		Batch: entries,
@@ -518,43 +535,60 @@ func (s *EmbeddedStore) commitDeltaLocked(records ...walRecord) error {
 		return fmt.Errorf("%w (%d > %d bytes)", errWALLineTooLong, len(line), maxWALFrameBytes)
 	}
 
-	_, statErr := os.Stat(s.deltaPath)
-	created := errors.Is(statErr, os.ErrNotExist)
-
-	f, err := os.OpenFile(s.deltaPath, os.O_CREATE|os.O_APPEND|os.O_RDWR, 0o644)
+	// 原子 O_CREATE|O_EXCL 判定是否首次创建，消除 Stat + OpenFile TOCTOU
+	created := false
+	f, err := os.OpenFile(s.deltaPath, os.O_CREATE|os.O_EXCL|os.O_APPEND|os.O_RDWR, 0o600)
+	if err == nil {
+		created = true
+	} else if errors.Is(err, os.ErrExist) {
+		f, err = os.OpenFile(s.deltaPath, os.O_APPEND|os.O_RDWR, 0o600)
+	}
 	if err != nil {
 		return err
 	}
-	var origSize int64
-	if info, iErr := f.Stat(); iErr == nil {
-		origSize = info.Size()
-	} else {
+	info, iErr := f.Stat()
+	if iErr != nil {
 		_ = f.Close()
 		return iErr
 	}
-	rollback := func() {
-		_ = f.Truncate(origSize)
-		if !s.cfg.DisableFsync {
-			_ = f.Sync()
-		}
+	if !info.Mode().IsRegular() {
 		_ = f.Close()
+		return fmt.Errorf("embedded delta path is not a regular file: %s", s.deltaPath)
+	}
+	origSize := info.Size()
+
+	// 仅在序列化、尺寸校验、OpenFile 与 Stat 全部成功且即将 Write 前推进 s.seq，
+	// 确保写失败后绝不复用 seq，且非 I/O 错误不浪费 seq。
+	s.seq = nextSeq
+	rollback := func(cause error) error {
+		tErr := f.Truncate(origSize)
+		var syncErr error
+		if tErr == nil && !s.cfg.DisableFsync {
+			syncErr = f.Sync()
+		}
+		cErr := f.Close()
+		if tErr != nil || syncErr != nil {
+			s.tainted = true
+		}
+		return errors.Join(cause, tErr, syncErr, cErr)
 	}
 	if _, wErr := f.Write(line); wErr != nil {
-		rollback()
-		return wErr
+		return rollback(wErr)
 	}
 	if !s.cfg.DisableFsync {
 		if syncErr := f.Sync(); syncErr != nil {
-			rollback()
-			return syncErr
+			return rollback(syncErr)
 		}
 	}
 	if cErr := f.Close(); cErr != nil {
-		return cErr
+		// 帧已 Write+Sync 落盘，但 Close 失败；置 tainted 拒绝后续写入与 Compact 抹除
+		s.tainted = true
+		return fmt.Errorf("embedded delta close after sync (store tainted): %w", cErr)
 	}
 	if created && !s.cfg.DisableFsync {
 		if dirErr := syncDir(s.cfg.DataDir); dirErr != nil {
-			return dirErr
+			s.tainted = true
+			return fmt.Errorf("embedded delta dir sync after commit (store tainted): %w", dirErr)
 		}
 	}
 	s.opsSinceComp++
@@ -571,6 +605,9 @@ func (s *EmbeddedStore) Compact() error {
 func (s *EmbeddedStore) compactLocked() error {
 	if s.closed {
 		return errors.New("embedded store is closed")
+	}
+	if s.tainted {
+		return errors.New("embedded store is tainted after durability failure; restart required for recovery")
 	}
 	payload := embeddedSnapshotPayload{
 		CheckpointSeq: s.seq,
@@ -595,6 +632,9 @@ func (s *EmbeddedStore) compactLocked() error {
 	envBytes, err := json.Marshal(env)
 	if err != nil {
 		return err
+	}
+	if len(envBytes) > maxSnapshotFileBytes {
+		return fmt.Errorf("embedded snapshot exceeds size limit (%d > %d bytes); refusing to compact", len(envBytes), maxSnapshotFileBytes)
 	}
 
 	tmpFile, err := os.CreateTemp(s.cfg.DataDir, "snapshot.*.tmp")
@@ -629,7 +669,7 @@ func (s *EmbeddedStore) compactLocked() error {
 		}
 	}
 
-	df, err := os.OpenFile(s.deltaPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o644)
+	df, err := os.OpenFile(s.deltaPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
 	if err != nil {
 		return err
 	}
@@ -1082,6 +1122,9 @@ func (s *EmbeddedStore) MarkOutboxDispatched(eventID string) error {
 		return fmt.Errorf("outbox event %s is %s; requeue before marking dispatched", eventID, rec.Status)
 	}
 	now := time.Now().UTC()
+	if !now.After(rec.UpdatedAt) {
+		now = rec.UpdatedAt.Add(time.Nanosecond)
+	}
 	cp := cloneOutboxRecord(rec)
 	cp.Status = OutboxStatusDispatched
 	cp.LastError = ""
@@ -1107,6 +1150,9 @@ func (s *EmbeddedStore) RecordOutboxFailure(eventID, lastErr string, nextAttempt
 		return cloneOutboxRecord(rec), nil
 	}
 	now := time.Now().UTC()
+	if !now.After(rec.UpdatedAt) {
+		now = rec.UpdatedAt.Add(time.Nanosecond)
+	}
 	cp := cloneOutboxRecord(rec)
 	cp.RetryCount++
 	cp.LastError = lastErr
@@ -1138,6 +1184,9 @@ func (s *EmbeddedStore) RequeueDeadLetter(eventID string) (OutboxRecord, error) 
 		return OutboxRecord{}, fmt.Errorf("outbox event %s is %s, not %s", eventID, rec.Status, OutboxStatusDeadLetter)
 	}
 	now := time.Now().UTC()
+	if !now.After(rec.UpdatedAt) {
+		now = rec.UpdatedAt.Add(time.Nanosecond)
+	}
 	cp := cloneOutboxRecord(rec)
 	cp.Status = OutboxStatusPending
 	cp.RetryCount = 0

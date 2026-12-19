@@ -36,6 +36,7 @@ type MemoryWALStore struct {
 	mu           sync.RWMutex
 	walPath      string
 	disableFsync bool
+	tainted      bool
 	artifacts    map[string]ArtifactRecord
 	attestations map[string][]v1.Attestation
 	routes       map[string]v1.AliasRoute
@@ -91,6 +92,9 @@ func (s *MemoryWALStore) appendWAL(kind string, payload any) error {
 
 // appendWALBatch 将同一事务内的多条 WAL 记录打包为单帧 CRC32 校验事务帧原子落盘，失败时 Truncate 回滚偏移量。
 func (s *MemoryWALStore) appendWALBatch(records ...walRecord) error {
+	if s.tainted {
+		return errors.New("wal store is tainted after durability failure; restart required for recovery")
+	}
 	if s.walPath == "" || len(records) == 0 {
 		return nil
 	}
@@ -119,10 +123,13 @@ func (s *MemoryWALStore) appendWALBatch(records ...walRecord) error {
 		return fmt.Errorf("%w (%d > %d bytes)", errWALLineTooLong, len(line), maxWALFrameBytes)
 	}
 
-	_, statErr := os.Stat(s.walPath)
-	created := errors.Is(statErr, os.ErrNotExist)
-
-	f, err := os.OpenFile(s.walPath, os.O_CREATE|os.O_APPEND|os.O_RDWR, 0o644)
+	created := false
+	f, err := os.OpenFile(s.walPath, os.O_CREATE|os.O_EXCL|os.O_APPEND|os.O_RDWR, 0o600)
+	if err == nil {
+		created = true
+	} else if errors.Is(err, os.ErrExist) {
+		f, err = os.OpenFile(s.walPath, os.O_APPEND|os.O_RDWR, 0o600)
+	}
 	if err != nil {
 		return err
 	}
@@ -131,41 +138,67 @@ func (s *MemoryWALStore) appendWALBatch(records ...walRecord) error {
 		_ = f.Close()
 		return iErr
 	}
-	origSize := info.Size()
-	rollback := func() {
-		_ = f.Truncate(origSize)
-		if !s.disableFsync {
-			_ = f.Sync()
-		}
+	if !info.Mode().IsRegular() {
 		_ = f.Close()
+		return fmt.Errorf("wal path is not a regular file: %s", s.walPath)
+	}
+	origSize := info.Size()
+	rollback := func(cause error) error {
+		tErr := f.Truncate(origSize)
+		var syncErr error
+		if tErr == nil && !s.disableFsync {
+			syncErr = f.Sync()
+		}
+		cErr := f.Close()
+		if tErr != nil || syncErr != nil {
+			s.tainted = true
+		}
+		return errors.Join(cause, tErr, syncErr, cErr)
 	}
 	if _, writeErr := f.Write(line); writeErr != nil {
-		rollback()
-		return writeErr
+		return rollback(writeErr)
 	}
 	if !s.disableFsync {
 		if syncErr := f.Sync(); syncErr != nil {
-			rollback()
-			return syncErr
+			return rollback(syncErr)
 		}
 	}
 	if closeErr := f.Close(); closeErr != nil {
-		return closeErr
+		s.tainted = true
+		return fmt.Errorf("wal close after sync (store tainted): %w", closeErr)
 	}
 	if created && !s.disableFsync {
 		if dirErr := syncDir(filepath.Dir(s.walPath)); dirErr != nil {
-			return dirErr
+			s.tainted = true
+			return fmt.Errorf("wal dir sync after commit (store tainted): %w", dirErr)
 		}
 	}
 	return nil
 }
 
 func decodeWALLineEntries(line []byte) ([]walEntry, error) {
-	// 优先解析带 CRC32 校验的新格式事务帧
-	var frame walBatchFrame
-	if err := json.Unmarshal(line, &frame); err == nil && len(frame.Payload) > 0 {
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(line, &top); err != nil {
+		return nil, err
+	}
+	_, hasCRC := top["crc32"]
+	rawPayload, hasPayload := top["payload"]
+	if hasCRC || hasPayload {
+		// 严格走新格式事务帧校验，禁止损坏后静默跌落至旧格式分支
+		if !hasCRC || !hasPayload || len(rawPayload) == 0 || bytes.Equal(bytes.TrimSpace(rawPayload), []byte("null")) {
+			return nil, errors.New("malformed wal batch frame: missing crc32 or payload")
+		}
+		var frame walBatchFrame
+		dec := json.NewDecoder(bytes.NewReader(line))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&frame); err != nil {
+			return nil, err
+		}
 		if crc32.ChecksumIEEE(frame.Payload) != frame.CRC32 {
 			return nil, errors.New("wal batch frame crc32 checksum mismatch")
+		}
+		if len(frame.Payload) == 0 || bytes.TrimSpace(frame.Payload)[0] != '[' {
+			return nil, errors.New("wal batch frame payload must be a JSON array")
 		}
 		var entries []walEntry
 		if err := json.Unmarshal(frame.Payload, &entries); err != nil {
@@ -264,7 +297,7 @@ func (s *MemoryWALStore) replayWAL() error {
 
 	// 若上次进程异常断电导致末尾残留无换行符的半截行，补齐换行分隔并 fsync。
 	if walSize > 0 && !endsWithNewline {
-		wf, openErr := os.OpenFile(s.walPath, os.O_APPEND|os.O_WRONLY, 0o644)
+		wf, openErr := os.OpenFile(s.walPath, os.O_APPEND|os.O_WRONLY, 0o600)
 		if openErr != nil {
 			return fmt.Errorf("repair wal trailing newline open: %w", openErr)
 		}
@@ -283,8 +316,13 @@ func (s *MemoryWALStore) replayWAL() error {
 		if closeErr != nil {
 			return fmt.Errorf("repair wal trailing newline close: %w", closeErr)
 		}
+		if !s.disableFsync {
+			if dirErr := syncDir(filepath.Dir(s.walPath)); dirErr != nil {
+				return dirErr
+			}
+		}
 	} else if needTruncate && !s.disableFsync {
-		wf, openErr := os.OpenFile(s.walPath, os.O_RDWR, 0o644)
+		wf, openErr := os.OpenFile(s.walPath, os.O_RDWR, 0o600)
 		if openErr != nil {
 			return openErr
 		}
@@ -296,6 +334,9 @@ func (s *MemoryWALStore) replayWAL() error {
 		if closeErr != nil {
 			return closeErr
 		}
+		if dirErr := syncDir(filepath.Dir(s.walPath)); dirErr != nil {
+			return dirErr
+		}
 	}
 	return nil
 }
@@ -304,12 +345,12 @@ func (s *MemoryWALStore) applyWALEntryLocked(e walEntry, seenAttestations map[st
 	switch e.Kind {
 	case "artifact":
 		var rec ArtifactRecord
-		if json.Unmarshal(e.Data, &rec) == nil {
+		if json.Unmarshal(e.Data, &rec) == nil && rec.Artifact.ContentHash != "" {
 			s.artifacts[rec.Artifact.ContentHash] = cloneArtifactRecord(rec)
 		}
 	case "attestation":
 		var att v1.Attestation
-		if json.Unmarshal(e.Data, &att) == nil {
+		if json.Unmarshal(e.Data, &att) == nil && att.ContentHash != "" {
 			if att.ID != "" {
 				if seenAttestations[att.ID] {
 					return
@@ -320,17 +361,17 @@ func (s *MemoryWALStore) applyWALEntryLocked(e walEntry, seenAttestations map[st
 		}
 	case "route":
 		var r v1.AliasRoute
-		if json.Unmarshal(e.Data, &r) == nil {
+		if json.Unmarshal(e.Data, &r) == nil && r.AliasURI != "" {
 			s.routes[r.AliasURI] = r
 		}
 	case "snapshot":
 		var snap v1.ForensicSnapshot
-		if json.Unmarshal(e.Data, &snap) == nil {
+		if json.Unmarshal(e.Data, &snap) == nil && snap.IncidentID != "" {
 			s.snapshots[snap.IncidentID] = cloneSnapshot(snap)
 		}
 	case "run":
 		var run v1.EvolutionRun
-		if json.Unmarshal(e.Data, &run) == nil {
+		if json.Unmarshal(e.Data, &run) == nil && run.RunID != "" {
 			s.runs[run.RunID] = cloneEvolutionRun(run)
 		}
 	case "skill":
@@ -825,16 +866,20 @@ func (s *MemoryWALStore) RequeueDeadLetter(eventID string) (OutboxRecord, error)
 		return OutboxRecord{}, fmt.Errorf("outbox event %s is %s, not %s", eventID, rec.Status, OutboxStatusDeadLetter)
 	}
 	now := time.Now().UTC()
-	rec.Status = OutboxStatusPending
-	rec.RetryCount = 0
-	rec.LastError = ""
-	rec.NextAttemptAt = nil
-	rec.UpdatedAt = now
-	if err := s.appendWAL("outbox", rec); err != nil {
+	if !now.After(rec.UpdatedAt) {
+		now = rec.UpdatedAt.Add(time.Nanosecond)
+	}
+	cp := cloneOutboxRecord(rec)
+	cp.Status = OutboxStatusPending
+	cp.RetryCount = 0
+	cp.LastError = ""
+	cp.NextAttemptAt = nil
+	cp.UpdatedAt = now
+	if err := s.appendWAL("outbox", cp); err != nil {
 		return OutboxRecord{}, err
 	}
-	s.outbox[eventID] = rec
-	return cloneOutboxRecord(rec), nil
+	s.outbox[eventID] = cp
+	return cloneOutboxRecord(cp), nil
 }
 
 func (s *MemoryWALStore) PutVCRCassette(c v1.VCRCassette) error {

@@ -65,6 +65,16 @@ func (s *Span) SetAttribute(key string, val any) {
 	s.data.Attributes[key] = val
 }
 
+// SetStatus 并发安全地设置 Span 状态（ok / error）。
+func (s *Span) SetStatus(status string) {
+	if s == nil || status == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.data.Status = status
+}
+
 // RecordError 标记 Span 状态为 error 并记录错误摘要。
 func (s *Span) RecordError(err error) {
 	if s == nil || err == nil {
@@ -208,6 +218,21 @@ func (t *Tracer) DrainSpans() []SpanData {
 	return out
 }
 
+func (t *Tracer) requeueSpans(spans []SpanData) {
+	if t == nil || len(spans) == 0 {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	combined := make([]SpanData, 0, len(spans)+len(t.spans))
+	combined = append(combined, spans...)
+	combined = append(combined, t.spans...)
+	if len(combined) > maxBufferedSpans {
+		combined = combined[len(combined)-maxBufferedSpans:]
+	}
+	t.spans = combined
+}
+
 // ParseTraceparent 严格解析 W3C TraceContext traceparent 头（00-<32hex>-<16hex>-<2hex>）。
 func ParseTraceparent(header string) (traceID, parentSpanID string, sampled bool, ok bool) {
 	parts := strings.Split(strings.ToLower(strings.TrimSpace(header)), "-")
@@ -285,6 +310,10 @@ func BuildOTLPTracesPayload(serviceName, serviceVersion string, spans []SpanData
 		if s.Status == "error" {
 			statusCode = 2 // STATUS_CODE_ERROR
 		}
+		statusObj := map[string]any{"code": statusCode}
+		if s.Error != "" {
+			statusObj["message"] = s.Error
+		}
 		item := map[string]any{
 			"traceId":           s.TraceID,
 			"spanId":            s.SpanID,
@@ -293,10 +322,7 @@ func BuildOTLPTracesPayload(serviceName, serviceVersion string, spans []SpanData
 			"startTimeUnixNano": strconv.FormatInt(s.StartTime.UnixNano(), 10),
 			"endTimeUnixNano":   strconv.FormatInt(s.EndTime.UnixNano(), 10),
 			"attributes":        attrs,
-			"status": map[string]any{
-				"code":    statusCode,
-				"message": s.Error,
-			},
+			"status":            statusObj,
 		}
 		if s.ParentSpanID != "" {
 			item["parentSpanId"] = s.ParentSpanID
@@ -415,6 +441,9 @@ func (e *OTLPExporter) Stop(ctx context.Context) error {
 	if e == nil {
 		return nil
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	e.mu.Lock()
 	if !e.running {
 		e.mu.Unlock()
@@ -450,8 +479,10 @@ func (e *OTLPExporter) Flush(ctx context.Context) error {
 		if spans := e.tracer.DrainSpans(); len(spans) > 0 {
 			body, err := BuildOTLPTracesPayload(e.cfg.ServiceName, e.cfg.ServiceVersion, spans)
 			if err != nil {
+				e.tracer.requeueSpans(spans)
 				errs = append(errs, err)
 			} else if err := e.postJSON(ctx, ep, body); err != nil {
+				e.tracer.requeueSpans(spans)
 				errs = append(errs, err)
 			}
 		}

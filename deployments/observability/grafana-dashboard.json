@@ -96,7 +96,7 @@
       "gridPos": { "h": 7, "w": 12, "x": 6, "y": 8 },
       "targets": [
         {
-          "expr": "sum by (state) (evoregistry_darwin_runs_total)",
+          "expr": "sum by (state) (evoregistry_darwin_runs)",
           "legendFormat": "{{state}}"
         }
       ]

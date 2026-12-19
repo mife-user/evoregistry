@@ -714,7 +714,45 @@ func (s *CoreService) Handler() http.Handler {
 		writeJSON(w, http.StatusOK, map[string]any{"status": "subscribed", "url": req.URL})
 	})
 
-	mux.HandleFunc("GET /metrics", s.Metrics.PrometheusHandler(nil))
+	mux.HandleFunc("GET /metrics", s.Metrics.PrometheusHandler(func() {
+		var quarantined float64
+		for _, rt := range s.Router.ListRoutes() {
+			if rt.Mode == "quarantined_open" {
+				quarantined++
+			}
+		}
+		s.Metrics.SetGauge("evoregistry_routes_quarantined", "Number of routes currently in quarantined_open state.", nil, quarantined)
+
+		var pendingApprovals float64
+		for _, ap := range s.Store.ListApprovals() {
+			if ap.Status == "pending" {
+				pendingApprovals++
+			}
+		}
+		s.Metrics.SetGauge("evoregistry_approvals_pending", "Number of pending human approval requests.", nil, pendingApprovals)
+
+		var pendingOutbox float64
+		for _, ev := range s.Store.ListOutbox() {
+			if ev.Status == "pending" || ev.Status == "" {
+				pendingOutbox++
+			}
+		}
+		s.Metrics.SetGauge("evoregistry_outbox_pending", "Number of pending transactional outbox events.", nil, pendingOutbox)
+
+		runCounts := map[string]float64{
+			"open":        0,
+			"fixing":      0,
+			"verifying":   0,
+			"resolved":    0,
+			"quarantined": 0,
+		}
+		for _, run := range s.Store.ListEvolutionRuns() {
+			runCounts[run.State]++
+		}
+		for state, cnt := range runCounts {
+			s.Metrics.SetGauge("evoregistry_darwin_runs", "Current count of Darwin evolution runs by state.", map[string]string{"state": state}, cnt)
+		}
+	}))
 
 	return observability.HTTPMiddleware(s.Metrics, s.Tracer, mux)
 }

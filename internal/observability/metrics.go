@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"sort"
 	"strconv"
@@ -93,9 +94,9 @@ func (r *MetricsRegistry) SetGauge(name, help string, labels map[string]string, 
 	s.updated = time.Now().UTC()
 }
 
-// ObserveHistogram 记录一次 Histogram 样本观测值（默认使用 SLO 秒级分桶）。
+// ObserveHistogram 记录一次 Histogram 样本观测值（默认使用 SLO 秒级分桶，忽略负值/NaN/Inf）。
 func (r *MetricsRegistry) ObserveHistogram(name, help string, labels map[string]string, value float64) {
-	if r == nil || strings.TrimSpace(name) == "" {
+	if r == nil || strings.TrimSpace(name) == "" || math.IsNaN(value) || math.IsInf(value, 0) || value < 0 {
 		return
 	}
 	r.mu.Lock()
@@ -127,8 +128,13 @@ func (r *MetricsRegistry) getOrCreateSeriesLocked(name, help string, kind metric
 			series: make(map[string]*metricSeries),
 		}
 		r.families[name] = fam
-	} else if fam.help == "" && help != "" {
-		fam.help = help
+	} else {
+		if fam.kind != kind {
+			return nil // 拒绝同名不同类型指标注册，保证 # TYPE 语义一致
+		}
+		if fam.help == "" && help != "" {
+			fam.help = help
+		}
 	}
 	key := canonicalLabelKey(labels)
 	if s, exists := fam.series[key]; exists {
@@ -327,13 +333,16 @@ func canonicalLabelKey(labels map[string]string) string {
 	}
 	sort.Strings(keys)
 	var b strings.Builder
-	for i, k := range keys {
-		if i > 0 {
-			b.WriteByte('\xff')
-		}
+	for _, k := range keys {
+		v := labels[k]
+		b.WriteString(strconv.Itoa(len(k)))
+		b.WriteByte(':')
 		b.WriteString(k)
 		b.WriteByte('=')
-		b.WriteString(labels[k])
+		b.WriteString(strconv.Itoa(len(v)))
+		b.WriteByte(':')
+		b.WriteString(v)
+		b.WriteByte(';')
 	}
 	return b.String()
 }

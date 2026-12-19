@@ -178,4 +178,55 @@ func TestHTTPMiddlewareFlusherAndConcurrency(t *testing.T) {
 	if !strings.Contains(buf.String(), `route="/v1/tools/:hash"`) || !strings.Contains(buf.String(), `} 8`) {
 		t.Fatalf("expected normalized route counter=8, got:\n%s", buf.String())
 	}
+
+	// 回归测试：未知 404 路径归并为 "unmatched"；/metrics 短路不污染 traces
+	if got := normalizeHTTPRoute("/random/attacker/path-12345"); got != "unmatched" {
+		t.Fatalf("expected unknown path normalized to unmatched, got %q", got)
+	}
+	if got := normalizeHTTPRoute("/v1/outbox/ev-99/replay"); got != "/v1/outbox/:id/replay" {
+		t.Fatalf("expected outbox replay normalized, got %q", got)
+	}
+	spanCountBefore := len(tracer.RecentSpans(200))
+	metricsReq := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+	metricsRec := httptest.NewRecorder()
+	handler.ServeHTTP(metricsRec, metricsReq)
+	if got := len(tracer.RecentSpans(200)); got != spanCountBefore {
+		t.Fatalf("expected /metrics scrape skipped by tracer, before=%d after=%d", spanCountBefore, got)
+	}
+
+	// 回归测试：同名不同类型指标拒绝；Histogram 忽略负值；Flush 失败回填 Span
+	reg.SetGauge("evoregistry_http_requests_total", "wrong kind", nil, 99) // 必须忽略
+	var pbuf bytes.Buffer
+	_ = reg.WritePrometheus(&pbuf)
+	if strings.Contains(pbuf.String(), " 99\n") {
+		t.Fatal("expected mismatched metric kind rejected")
+	}
+	reg.ObserveHistogram("evoregistry_neg_test", "test", nil, -5)
+	var hbuf bytes.Buffer
+	_ = reg.WritePrometheus(&hbuf)
+	if strings.Contains(hbuf.String(), "evoregistry_neg_test") {
+		t.Fatal("expected negative histogram sample ignored")
+	}
+
+	failTracer := NewTracer()
+	_, sp := failTracer.StartSpan(context.Background(), "retry-me", nil)
+	sp.SetStatus("error")
+	sp.End()
+	failExp := NewOTLPExporter(OTLPExporterConfig{
+		TracesEndpoint: "http://otel.example/v1/traces",
+		HTTPClient: &http.Client{
+			Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+				return nil, errors.New("collector down")
+			}),
+		},
+	}, nil, failTracer)
+	if err := failExp.Flush(context.Background()); err == nil {
+		t.Fatal("expected Flush error when collector unreachable")
+	}
+	if got := len(failTracer.RecentSpans(10)); got != 1 {
+		t.Fatalf("expected failed spans requeued, got %d", got)
+	}
+	if err := failExp.Stop(nil); err != nil {
+		t.Fatalf("expected Stop(nil) safe, got %v", err)
+	}
 }

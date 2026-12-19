@@ -1010,7 +1010,16 @@ func (a *Application) Handler() http.Handler {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 			return
 		}
+		rbStart := time.Now()
 		rt, err := a.Router.InstantRollback(r.Context(), req.AliasURI, req.Reason)
+		if a.Metrics != nil {
+			a.Metrics.ObserveHistogram(
+				"evoregistry_route_rollback_duration_seconds",
+				"Instant route rollback latency distribution in seconds.",
+				nil,
+				time.Since(rbStart).Seconds(),
+			)
+		}
 		if err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 			return
@@ -1644,12 +1653,18 @@ func (a *Application) refreshRuntimeGauges() {
 	}
 	a.Metrics.SetGauge("evoregistry_outbox_pending", "Number of pending transactional outbox events.", nil, pendingOutbox)
 
-	runCounts := make(map[string]float64)
+	runCounts := map[string]float64{
+		"open":        0,
+		"fixing":      0,
+		"verifying":   0,
+		"resolved":    0,
+		"quarantined": 0,
+	}
 	for _, run := range a.Store.ListEvolutionRuns() {
 		runCounts[run.State]++
 	}
 	for state, cnt := range runCounts {
-		a.Metrics.SetGauge("evoregistry_darwin_runs_total", "Current count of Darwin evolution runs by state.", map[string]string{"state": state}, cnt)
+		a.Metrics.SetGauge("evoregistry_darwin_runs", "Current count of Darwin evolution runs by state.", map[string]string{"state": state}, cnt)
 	}
 }
 

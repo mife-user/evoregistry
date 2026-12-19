@@ -6,6 +6,7 @@ import (
 	"encoding/csv"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -39,12 +40,13 @@ type AuditEntry struct {
 
 // AuditFilter 定义审计日志查询与导出过滤条件。
 type AuditFilter struct {
-	Namespace string
-	ActorID   string
-	Action    string
-	Since     time.Time
-	Until     time.Time
-	Limit     int
+	Namespace         string
+	AllowedNamespaces []string // 若非空，仅匹配允许列表内（或 "*"）的命名空间，防止跨租户导出泄漏
+	ActorID           string
+	Action            string
+	Since             time.Time
+	Until             time.Time
+	Limit             int
 }
 
 // ExportReceipt 汇总一次审计日志导出的完整性摘要凭据。
@@ -84,7 +86,11 @@ func NewAuditLog(logPath string, maxInMem int) (*AuditLog, error) {
 		if err := os.MkdirAll(filepath.Dir(al.logPath), 0o700); err != nil {
 			return nil, fmt.Errorf("create audit log dir: %w", err)
 		}
-		if raw, err := os.ReadFile(al.logPath); err == nil && len(raw) > 0 {
+		raw, err := os.ReadFile(al.logPath)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("read audit log file: %w", err)
+		}
+		if err == nil && len(raw) > 0 {
 			sc := bufio.NewScanner(strings.NewReader(string(raw)))
 			sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
 			for sc.Scan() {
@@ -99,6 +105,12 @@ func NewAuditLog(logPath string, maxInMem int) (*AuditLog, error) {
 				al.entries = append(al.entries, e)
 				al.lastSeq = e.Seq
 				al.headHash = e.EntryHash
+			}
+			if err := sc.Err(); err != nil {
+				return nil, fmt.Errorf("scan audit log file: %w", err)
+			}
+			if len(al.entries) > 0 && al.entries[0].Seq != 1 {
+				return nil, fmt.Errorf("audit log truncated: first entry seq is %d (expected 1)", al.entries[0].Seq)
 			}
 			if ok, brokenAt, err := al.verifyLocked(); !ok {
 				return nil, fmt.Errorf("audit log chain integrity check failed at seq %d: %w", brokenAt, err)
@@ -131,8 +143,14 @@ func (a *AuditLog) Close() error {
 	return nil
 }
 
-// Record 追加一条不可篡改的哈希链审计日志。
+// Record 追加一条不可篡改的哈希链审计日志（若持久化失败则不推进内存状态）。
 func (a *AuditLog) Record(entry AuditEntry) AuditEntry {
+	rec, _ := a.RecordErr(entry)
+	return rec
+}
+
+// RecordErr 追加一条不可篡改的哈希链审计日志，并在序列化或落盘失败时返回错误且保持内存链一致。
+func (a *AuditLog) RecordErr(entry AuditEntry) (AuditEntry, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 
@@ -144,23 +162,30 @@ func (a *AuditLog) Record(entry AuditEntry) AuditEntry {
 	if strings.TrimSpace(entry.Namespace) == "" {
 		entry.Namespace = DefaultNamespace
 	}
-	a.lastSeq++
-	entry.Seq = a.lastSeq
-	entry.PrevHash = a.headHash
-	entry.EntryHash = computeAuditHash(entry)
-	a.headHash = entry.EntryHash
-
+	// 先执行 JSON 往返规范化再计算哈希，确保内存中摘要与落盘重载后完全一致
 	cp := cloneAuditEntry(entry)
+	nextSeq := a.lastSeq + 1
+	cp.Seq = nextSeq
+	cp.PrevHash = a.headHash
+	cp.EntryHash = computeAuditHash(cp)
+
+	if a.file != nil {
+		b, err := json.Marshal(cp)
+		if err != nil {
+			return AuditEntry{}, fmt.Errorf("marshal audit entry: %w", err)
+		}
+		if _, err := a.file.Write(append(b, '\n')); err != nil {
+			return AuditEntry{}, fmt.Errorf("write audit entry: %w", err)
+		}
+	}
+
+	a.lastSeq = nextSeq
+	a.headHash = cp.EntryHash
 	a.entries = append(a.entries, cp)
 	if len(a.entries) > a.maxInMem {
 		a.entries = a.entries[len(a.entries)-a.maxInMem:]
 	}
-	if a.file != nil {
-		if b, err := json.Marshal(cp); err == nil {
-			_, _ = a.file.Write(append(b, '\n'))
-		}
-	}
-	return cloneAuditEntry(cp)
+	return cloneAuditEntry(cp), nil
 }
 
 // VerifyChain 逐条校验内存哈希链连续性与摘要完整性。
@@ -213,6 +238,9 @@ func (a *AuditLog) queryLocked(filter AuditFilter) []AuditEntry {
 	out := make([]AuditEntry, 0, len(a.entries))
 	for _, e := range a.entries {
 		if ns != "" && e.Namespace != ns {
+			continue
+		}
+		if len(filter.AllowedNamespaces) > 0 && !namespaceAllowed(e.Namespace, filter.AllowedNamespaces) {
 			continue
 		}
 		if actor != "" && e.ActorID != actor {
@@ -331,12 +359,25 @@ func (a *AuditLog) ExportCSV(w io.Writer, filter AuditFilter) (ExportReceipt, er
 	return receipt, nil
 }
 
+func namespaceAllowed(target string, allowed []string) bool {
+	for _, ns := range allowed {
+		if ns == WildcardNS || strings.EqualFold(strings.TrimSpace(ns), target) {
+			return true
+		}
+	}
+	return false
+}
+
 func sanitizeCSVCell(s string) string {
 	if s == "" {
 		return ""
 	}
-	switch s[0] {
-	case '=', '+', '-', '@', '\t', '\r':
+	trimmed := strings.TrimLeft(s, " ")
+	if trimmed == "" {
+		return s
+	}
+	switch trimmed[0] {
+	case '=', '+', '-', '@', '\t', '\r', '\n':
 		return "'" + s
 	default:
 		return s

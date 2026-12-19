@@ -144,6 +144,22 @@ func ExtractNamespace(resourceName string) string {
 	return ns
 }
 
+// ExtractNamespaceStrict 用于写路径：若资源名称包含 '/' 则严格校验命名空间前缀且禁止多级斜杠。
+func ExtractNamespaceStrict(resourceName string) (string, error) {
+	resourceName = strings.TrimSpace(resourceName)
+	idx := strings.IndexByte(resourceName, '/')
+	if idx < 0 {
+		return DefaultNamespace, nil
+	}
+	if idx == 0 {
+		return "", fmt.Errorf("invalid resource name %q: empty namespace prefix", resourceName)
+	}
+	if strings.ContainsRune(resourceName[idx+1:], '/') {
+		return "", fmt.Errorf("invalid resource name %q: nested namespaces are forbidden", resourceName)
+	}
+	return NormalizeNamespace(resourceName[:idx])
+}
+
 // Principal 表示已配置的多租户 RBAC 身份主体。
 type Principal struct {
 	ID         string   `json:"id"`
@@ -232,6 +248,7 @@ func NewAuthorizer(mode, legacyAdminToken string, configured []Principal) (*Auth
 
 func (a *Authorizer) addPrincipal(p Principal) {
 	sum := sha256.Sum256([]byte(p.Token))
+	p.Token = "" // 仅保留哈希摘要，避免明文 Token 常驻内存
 	hp := hashedPrincipal{principal: p, tokenHash: sum}
 	a.byHash[sum] = hp
 	a.principals = append(a.principals, hp)

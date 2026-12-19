@@ -140,4 +140,48 @@ func TestMultiTenantRBACApprovalAndAuditExport(t *testing.T) {
 	if verifyRes.Code != http.StatusOK || !strings.Contains(verifyRes.Body.String(), `"verified":true`) {
 		t.Fatalf("unexpected audit verify response: %d %s", verifyRes.Code, verifyRes.Body.String())
 	}
+
+	// 6. 回归测试：X-EvoRegistry-Namespace 与 art.Name 前缀不一致必须拒绝
+	mismatchReq := httptest.NewRequest(http.MethodPost, "/v1/tools", bytes.NewReader([]byte(`{"name":"tenant-a/tool:evil","actor_role":"human"}`)))
+	mismatchReq.Header.Set("Content-Type", "application/json")
+	mismatchReq.Header.Set("Authorization", "Bearer tok-dev-b")
+	mismatchReq.Header.Set("X-EvoRegistry-Namespace", "tenant-b")
+	mismatchRec := httptest.NewRecorder()
+	h.ServeHTTP(mismatchRec, mismatchReq)
+	if mismatchRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for namespace header/body mismatch, got %d %s", mismatchRec.Code, mismatchRec.Body.String())
+	}
+
+	// 7. 回归测试：GET /v1/tools/{hash} 跨租户读取拒绝；GET /v1/approvals 无 default 权限用户仍可按租户可见
+	crossGet := doJSON(http.MethodGet, "/v1/tools/"+v1Rec.Artifact.ContentHash, "tok-dev-b", nil)
+	if crossGet.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for cross-tenant GET /v1/tools/{hash}, got %d", crossGet.Code)
+	}
+	listAp := doJSON(http.MethodGet, "/v1/approvals", "tok-sec-a", nil)
+	if listAp.Code != http.StatusOK || !strings.Contains(listAp.Body.String(), secApID) {
+		t.Fatalf("expected sec-a to list tenant-a approvals without default ns, got %d %s", listAp.Code, listAp.Body.String())
+	}
+
+	// 8. 回归测试：POST /v1/approvals/{id}/reject 强制 SoD 与租户隔离
+	_ = application.Store.PutApproval(v1.ApprovalRequest{
+		ID:         "apr-sec-reject-test",
+		ToolName:   "tenant-a/tool:risk_calc",
+		TargetHash: v1Rec.Artifact.ContentHash,
+		Action:     "approve_security_manifest",
+		Status:     "pending",
+	})
+	relReject := doJSON(http.MethodPost, "/v1/approvals/apr-sec-reject-test/reject", "tok-rel-a", map[string]any{"comment": "nope"})
+	if relReject.Code != http.StatusForbidden {
+		t.Fatalf("expected release_manager denied for rejecting security manifest approval, got %d", relReject.Code)
+	}
+	secReject := doJSON(http.MethodPost, "/v1/approvals/apr-sec-reject-test/reject", "tok-sec-a", map[string]any{"comment": "rejected by sec"})
+	if secReject.Code != http.StatusOK {
+		t.Fatalf("expected security_admin allowed to reject security manifest approval, got %d %s", secReject.Code, secReject.Body.String())
+	}
+
+	// 9. 回归测试：无 ?namespace= 的 GET /v1/audit/export 严格按主体 Namespaces 裁剪（不泄漏其他租户）
+	unscopedExp := doJSON(http.MethodGet, "/v1/audit/export?format=ndjson", "tok-sec-a", nil)
+	if unscopedExp.Code != http.StatusOK || strings.Contains(unscopedExp.Body.String(), `"namespace":"tenant-b"`) {
+		t.Fatalf("audit export leaked cross-tenant records: %d %s", unscopedExp.Code, unscopedExp.Body.String())
+	}
 }

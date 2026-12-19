@@ -370,3 +370,44 @@ pipelines:
 		t.Fatalf("unexpected parsed extended policy rule: %+v", r)
 	}
 }
+
+func TestLoadConfigFileRBACAndAudit(t *testing.T) {
+	dir := t.TempDir()
+	goodPath := filepath.Join(dir, "rbac.yaml")
+	goodYAML := `
+auth:
+  principals:
+    - id: sec-team
+      token: tok-sec
+      roles: ["security_admin"]
+      namespaces: ["tenant-a", "tenant-b"]
+audit:
+  log_path: ./data/audit.jsonl
+`
+	if err := os.WriteFile(goodPath, []byte(goodYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadConfigFile(goodPath)
+	if err != nil {
+		t.Fatalf("LoadConfigFile RBAC failed: %v", err)
+	}
+	if len(cfg.RBACPrincipals) != 1 || cfg.RBACPrincipals[0].ID != "sec-team" || cfg.AuditLogPath != "./data/audit.jsonl" {
+		t.Fatalf("unexpected RBAC/audit config: %+v", cfg)
+	}
+
+	badRolePath := filepath.Join(dir, "bad-role.yaml")
+	if err := os.WriteFile(badRolePath, []byte("auth:\n  principals:\n    - id: x\n      token: t\n      roles: [\"root_god\"]\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadConfigFile(badRolePath); err == nil {
+		t.Fatal("expected invalid RBAC role rejected")
+	}
+
+	badNSPath := filepath.Join(dir, "bad-ns.yaml")
+	if err := os.WriteFile(badNSPath, []byte("auth:\n  principals:\n    - id: x\n      token: t\n      roles: [\"viewer\"]\n      namespaces: [\"../escape\"]\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadConfigFile(badNSPath); err == nil {
+		t.Fatal("expected invalid RBAC namespace rejected")
+	}
+}

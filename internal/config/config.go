@@ -1,6 +1,7 @@
 package config
 
 import (
+	"github.com/evoregistry/evoregistry/internal/authz"
 	"github.com/evoregistry/evoregistry/internal/darwin"
 	"github.com/evoregistry/evoregistry/internal/ledger"
 	"github.com/evoregistry/evoregistry/internal/policy"
@@ -49,7 +50,9 @@ type Config struct {
 	DarwinRedisAddrs    []string
 	DarwinRedisPassword string
 	DarwinBudget        darwin.BudgetConfig
-	AdminToken            string // 可选控制面写接口 Bearer 鉴权令牌（非 --dev 模式推荐配置）
+	AdminToken            string            // 可选控制面写接口 Bearer 鉴权令牌（非 --dev 模式推荐配置）
+	RBACPrincipals        []authz.Principal // 可选多租户 RBAC 身份主体列表（与 AdminToken 兼容共存）
+	AuditLogPath          string            // 可选防篡改哈希链审计日志 JSONL 文件路径
 	PolicyRules           []policy.Rule
 	PolicyLiveDelivery    bool   // 是否启用模式 C BYO Webhook 真实 HTTP 出向投递（默认 false）
 	PolicyWebhookSecret   string // 策略引擎双向 Webhook HMAC-SHA256 签名密钥

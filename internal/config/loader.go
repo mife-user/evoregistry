@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/evoregistry/evoregistry/internal/authz"
 	"github.com/evoregistry/evoregistry/internal/policy"
 	v1 "github.com/evoregistry/evoregistry/pkg/api/v1"
 )
@@ -50,9 +51,57 @@ func LoadConfigFile(path string) (Config, error) {
 			cfg.AdminToken = tok
 		}
 	}
-	if authMap, ok := asMap(root["auth"]); ok && cfg.AdminToken == "" {
-		if tok, ok := asString(authMap["admin_token"]); ok && tok != "" {
-			cfg.AdminToken = tok
+	if authMap, ok := asMap(root["auth"]); ok {
+		if cfg.AdminToken == "" {
+			if tok, ok := asString(authMap["admin_token"]); ok && tok != "" {
+				cfg.AdminToken = tok
+			}
+		}
+		if rawPrincipals, exists := authMap["principals"]; exists {
+			items, ok := rawPrincipals.([]any)
+			if !ok {
+				return Config{}, fmt.Errorf("config %q auth.principals must be a sequence", path)
+			}
+			for i, item := range items {
+				pm, ok := asMap(item)
+				if !ok {
+					return Config{}, fmt.Errorf("config %q auth.principals[%d] must be a mapping", path, i)
+				}
+				id, _ := asString(pm["id"])
+				tok, _ := asString(pm["token"])
+				rawRoles := asStringSlice(pm["roles"])
+				roles := make([]authz.Role, 0, len(rawRoles))
+				for _, rs := range rawRoles {
+					r := authz.Role(strings.ToLower(strings.TrimSpace(rs)))
+					if err := authz.ValidateRole(r); err != nil {
+						return Config{}, fmt.Errorf("config %q auth.principals[%d]: %w", path, i, err)
+					}
+					roles = append(roles, r)
+				}
+				rawNS := asStringSlice(pm["namespaces"])
+				for _, ns := range rawNS {
+					if strings.TrimSpace(ns) == authz.WildcardNS {
+						continue
+					}
+					if _, err := authz.NormalizeNamespace(ns); err != nil {
+						return Config{}, fmt.Errorf("config %q auth.principals[%d]: %w", path, i, err)
+					}
+				}
+				if strings.TrimSpace(id) == "" || strings.TrimSpace(tok) == "" || len(roles) == 0 {
+					return Config{}, fmt.Errorf("config %q auth.principals[%d] requires id, token, and roles", path, i)
+				}
+				cfg.RBACPrincipals = append(cfg.RBACPrincipals, authz.Principal{
+					ID:         strings.TrimSpace(id),
+					Token:      strings.TrimSpace(tok),
+					Roles:      roles,
+					Namespaces: rawNS,
+				})
+			}
+		}
+	}
+	if auditMap, ok := asMap(root["audit"]); ok {
+		if lp, ok := asString(auditMap["log_path"]); ok {
+			cfg.AuditLogPath = lp
 		}
 	}
 	if st, ok := asMap(root["storage"]); ok {

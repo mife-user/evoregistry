@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/evoregistry/evoregistry/internal/alias"
+	"github.com/evoregistry/evoregistry/internal/authz"
 	"github.com/evoregistry/evoregistry/internal/config"
 	"github.com/evoregistry/evoregistry/internal/darwin"
 	"github.com/evoregistry/evoregistry/internal/egress"
@@ -62,6 +63,8 @@ type Application struct {
 	ActiveProvider darwin.LLMProvider
 	Darwin         *darwin.Worker
 	Policy         *policy.Engine
+	Authz          *authz.Authorizer
+	Audit          *authz.AuditLog
 	MCP            *mcp.Server
 	mirrorMu       *sync.RWMutex
 	mirrorClosed   *bool
@@ -479,6 +482,19 @@ func NewAllInOneWithDeps(cfg config.Config, customStore store.Store, customBus e
 	pol.RegisterSubscriptions(bus)
 	mcpSrv.RegisterSubscriptions(bus)
 
+	authzEngine, err := authz.NewAuthorizer(cfg.Mode, cfg.AdminToken, cfg.RBACPrincipals)
+	if err != nil {
+		appCancel()
+		cleanupDeps()
+		return nil, fmt.Errorf("init RBAC authorizer: %w", err)
+	}
+	auditLog, err := authz.NewAuditLog(cfg.AuditLogPath, 10000)
+	if err != nil {
+		appCancel()
+		cleanupDeps()
+		return nil, fmt.Errorf("init audit log: %w", err)
+	}
+
 	relay := ledger.NewOutboxRelay(st, bus, cfg.Outbox)
 
 	app := &Application{
@@ -503,6 +519,8 @@ func NewAllInOneWithDeps(cfg config.Config, customStore store.Store, customBus e
 		ActiveProvider: activeProvider,
 		Darwin:         dw,
 		Policy:         pol,
+		Authz:          authzEngine,
+		Audit:          auditLog,
 		MCP:            mcpSrv,
 		mirrorMu:       mirrorMu,
 		mirrorClosed:   &mirrorClosed,
@@ -524,6 +542,11 @@ func (a *Application) Close(ctx context.Context) error {
 	var errs []error
 	if a.OutboxRelay != nil {
 		if err := a.OutboxRelay.Stop(ctx); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if a.Audit != nil {
+		if err := a.Audit.Close(); err != nil {
 			errs = append(errs, err)
 		}
 	}
@@ -670,17 +693,70 @@ func (a *Application) Handler() http.Handler {
 	})
 
 	mux.HandleFunc("GET /v1/tools", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, http.StatusOK, map[string]any{"artifacts": a.Ledger.ListArtifacts()})
+		all := a.Ledger.ListArtifacts()
+		filterNS := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("namespace")))
+		if a.Authz != nil && a.Authz.Enabled() {
+			p, err := a.Authz.Authenticate(r)
+			if err != nil {
+				status := http.StatusUnauthorized
+				if errors.Is(err, authz.ErrInvalidToken) {
+					status = http.StatusForbidden
+				}
+				writeJSON(w, status, map[string]any{"error": err.Error()})
+				return
+			}
+			if !authz.HasPermission(p, authz.PermArtifactRead) {
+				a.recordAudit(p, authz.DefaultNamespace, "artifact.list", "tools", "denied", nil)
+				writeJSON(w, http.StatusForbidden, map[string]any{"error": authz.ErrForbidden.Error()})
+				return
+			}
+			filtered := make([]store.ArtifactRecord, 0, len(all))
+			for _, rec := range all {
+				ns := authz.ExtractNamespace(rec.Artifact.Name)
+				if filterNS != "" && ns != filterNS {
+					continue
+				}
+				if authz.HasNamespaceAccess(p, ns) {
+					filtered = append(filtered, rec)
+				}
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"artifacts": filtered})
+			return
+		}
+		if filterNS != "" {
+			filtered := make([]store.ArtifactRecord, 0, len(all))
+			for _, rec := range all {
+				if authz.ExtractNamespace(rec.Artifact.Name) == filterNS {
+					filtered = append(filtered, rec)
+				}
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"artifacts": filtered})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"artifacts": all})
 	})
 
 	mux.HandleFunc("POST /v1/tools", func(w http.ResponseWriter, r *http.Request) {
-		if !a.authorizeAdmin(w, r) {
-			return
-		}
 		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 		var art v1.ToolArtifact
 		if err := json.NewDecoder(r.Body).Decode(&art); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		ns := authz.ExtractNamespace(art.Name)
+		if hdrNS := strings.TrimSpace(r.Header.Get("X-EvoRegistry-Namespace")); hdrNS != "" {
+			normNS, err := authz.NormalizeNamespace(hdrNS)
+			if err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+				return
+			}
+			ns = normNS
+			if !strings.Contains(art.Name, "/") && strings.TrimSpace(art.Name) != "" {
+				art.Name = ns + "/" + art.Name
+			}
+		}
+		p, ok := a.authorizeRBAC(w, r, authz.PermArtifactWrite, ns, "artifact.submit", art.Name)
+		if !ok {
 			return
 		}
 		switch art.ActorRole {
@@ -692,10 +768,45 @@ func (a *Application) Handler() http.Handler {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": fmt.Sprintf("unsupported actor_role %q", art.ActorRole)})
 			return
 		}
+		secManifestChanged := false
+		if strings.TrimSpace(art.ParentHash) != "" {
+			if parentRec, found := a.Store.GetArtifact(art.ParentHash); found {
+				secManifestChanged = authz.HasSecurityManifestChange(parentRec.Artifact.SecurityManifest, art.SecurityManifest)
+			}
+		}
 		rec, err := a.Ledger.SubmitArtifact(r.Context(), art, "")
 		if err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 			return
+		}
+		a.recordAudit(p, ns, "artifact.submit", rec.Artifact.ContentHash, "allowed", map[string]any{
+			"tool_name":                rec.Artifact.Name,
+			"security_manifest_change": secManifestChanged,
+		})
+		if secManifestChanged {
+			apID := "apr-sec-" + strings.TrimPrefix(rec.Artifact.ContentHash, "sha256:")
+			if len(apID) > 24 {
+				apID = apID[:24]
+			}
+			var aliasURI string
+			if rt, found := a.Router.FindAliasByTool(rec.Artifact.Name); found {
+				aliasURI = rt.AliasURI
+			}
+			_ = a.Store.PutApproval(v1.ApprovalRequest{
+				ID:          apID,
+				ToolName:    rec.Artifact.Name,
+				AliasURI:    aliasURI,
+				TargetHash:  rec.Artifact.ContentHash,
+				Action:      "approve_security_manifest",
+				Status:      "pending",
+				RequestedBy: p.ID,
+				Reason:      fmt.Sprintf("security_manifest changed relative to parent %s; security_admin approval required", art.ParentHash),
+				CreatedAt:   time.Now().UTC(),
+			})
+			a.recordAudit(p, ns, "approval.requested", apID, "allowed", map[string]any{
+				"action":      "approve_security_manifest",
+				"target_hash": rec.Artifact.ContentHash,
+			})
 		}
 		writeJSON(w, http.StatusCreated, rec)
 	})
@@ -848,7 +959,7 @@ func (a *Application) Handler() http.Handler {
 
 	mux.HandleFunc("POST /v1/policy/callback", a.Policy.ServeCallbackHTTP)
 	mux.HandleFunc("GET /v1/policy/callbacks", func(w http.ResponseWriter, r *http.Request) {
-		if !a.authorizeAdmin(w, r) {
+		if _, ok := a.authorizeRBAC(w, r, authz.PermPolicyRead, authz.DefaultNamespace, "policy.callbacks.read", "policy"); !ok {
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
@@ -856,6 +967,113 @@ func (a *Application) Handler() http.Handler {
 			"logs":      a.Policy.Logs(),
 			"stats":     a.Policy.Stats(),
 		})
+	})
+
+	mux.HandleFunc("GET /v1/audit/logs", func(w http.ResponseWriter, r *http.Request) {
+		filterNS := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("namespace")))
+		targetNS := filterNS
+		if targetNS == "" {
+			targetNS = authz.DefaultNamespace
+		}
+		p, ok := a.authorizeRBAC(w, r, authz.PermAuditRead, targetNS, "audit.read", "audit_logs")
+		if !ok {
+			return
+		}
+		items := a.Audit.Query(authz.AuditFilter{
+			Namespace: filterNS,
+			ActorID:   r.URL.Query().Get("actor"),
+			Action:    r.URL.Query().Get("action"),
+		})
+		if a.Authz != nil && a.Authz.Enabled() {
+			scoped := make([]authz.AuditEntry, 0, len(items))
+			for _, e := range items {
+				if authz.HasNamespaceAccess(p, e.Namespace) {
+					scoped = append(scoped, e)
+				}
+			}
+			items = scoped
+		}
+		verified, brokenAt, _ := a.Audit.VerifyChain()
+		writeJSON(w, http.StatusOK, map[string]any{
+			"entries":        items,
+			"chain_verified": verified,
+			"broken_at_seq":  brokenAt,
+		})
+	})
+
+	mux.HandleFunc("GET /v1/audit/verify", func(w http.ResponseWriter, r *http.Request) {
+		if a.Authz != nil && a.Authz.Enabled() {
+			p, err := a.Authz.Authenticate(r)
+			if err != nil {
+				status := http.StatusUnauthorized
+				if errors.Is(err, authz.ErrInvalidToken) {
+					status = http.StatusForbidden
+				}
+				writeJSON(w, status, map[string]any{"error": err.Error()})
+				return
+			}
+			if !authz.HasPermission(p, authz.PermAuditRead) {
+				a.recordAudit(p, authz.DefaultNamespace, "audit.verify", "audit_logs", "denied", nil)
+				writeJSON(w, http.StatusForbidden, map[string]any{"error": authz.ErrForbidden.Error()})
+				return
+			}
+		}
+		verified, brokenAt, err := a.Audit.VerifyChain()
+		resp := map[string]any{
+			"verified":      verified,
+			"broken_at_seq": brokenAt,
+		}
+		if err != nil {
+			resp["error"] = err.Error()
+		}
+		writeJSON(w, http.StatusOK, resp)
+	})
+
+	mux.HandleFunc("GET /v1/audit/export", func(w http.ResponseWriter, r *http.Request) {
+		filterNS := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("namespace")))
+		targetNS := filterNS
+		if targetNS == "" {
+			targetNS = authz.DefaultNamespace
+		}
+		p, ok := a.authorizeRBAC(w, r, authz.PermAuditExport, targetNS, "audit.export", "audit_logs")
+		if !ok {
+			return
+		}
+		format := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("format")))
+		if format == "" {
+			format = "ndjson"
+		}
+		filter := authz.AuditFilter{Namespace: filterNS}
+		var buf strings.Builder
+		var receipt authz.ExportReceipt
+		var expErr error
+		switch format {
+		case "ndjson", "jsonl":
+			receipt, expErr = a.Audit.ExportNDJSON(&buf, filter)
+			w.Header().Set("Content-Type", "application/x-ndjson")
+			w.Header().Set("Content-Disposition", `attachment; filename="evoregistry-audit.ndjson"`)
+		case "csv":
+			receipt, expErr = a.Audit.ExportCSV(&buf, filter)
+			w.Header().Set("Content-Type", "text/csv; charset=utf-8")
+			w.Header().Set("Content-Disposition", `attachment; filename="evoregistry-audit.csv"`)
+		default:
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": fmt.Sprintf("unsupported export format %q (expected ndjson or csv)", format)})
+			return
+		}
+		if expErr != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": expErr.Error()})
+			return
+		}
+		a.recordAudit(p, targetNS, "audit.export", "audit_logs", "allowed", map[string]any{
+			"format":        receipt.Format,
+			"count":         receipt.Count,
+			"export_sha256": receipt.ExportSHA256,
+		})
+		w.Header().Set("X-Audit-Chain-Head", receipt.ChainHeadHash)
+		w.Header().Set("X-Audit-Export-SHA256", receipt.ExportSHA256)
+		w.Header().Set("X-Audit-Verified", fmt.Sprintf("%t", receipt.Verified))
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, buf.String())
 	})
 
 	mux.HandleFunc("GET /v1/darwin/budget", func(w http.ResponseWriter, r *http.Request) {
@@ -947,25 +1165,31 @@ func (a *Application) Handler() http.Handler {
 	})
 
 	mux.HandleFunc("GET /v1/approvals", func(w http.ResponseWriter, r *http.Request) {
-		if !a.authorizeAdmin(w, r) {
+		if a.Authz != nil && a.Authz.Enabled() {
+			p, ok := a.authorizeRBAC(w, r, authz.PermApprovalRead, authz.DefaultNamespace, "approval.list", "approvals")
+			if !ok {
+				return
+			}
+			all := a.Store.ListApprovals()
+			filtered := make([]v1.ApprovalRequest, 0, len(all))
+			for _, ap := range all {
+				if authz.HasNamespaceAccess(p, authz.ExtractNamespace(ap.ToolName)) {
+					filtered = append(filtered, ap)
+				}
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"approvals": filtered})
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"approvals": a.Store.ListApprovals()})
 	})
 
 	mux.HandleFunc("POST /v1/approvals/{id}/approve", func(w http.ResponseWriter, r *http.Request) {
-		if !a.authorizeAdmin(w, r) {
-			return
-		}
 		var req struct {
 			ReviewedBy string `json:"reviewed_by"`
 			Comment    string `json:"comment"`
 		}
 		if !decodeStrictJSON(w, r, 1<<20, &req, true) {
 			return
-		}
-		if strings.TrimSpace(req.ReviewedBy) == "" {
-			req.ReviewedBy = "human:admin"
 		}
 
 		a.approvalMu.Lock()
@@ -974,6 +1198,18 @@ func (a *Application) Handler() http.Handler {
 		if !ok {
 			writeJSON(w, http.StatusNotFound, map[string]any{"error": "approval not found"})
 			return
+		}
+		requiredPerm := authz.PermApprovalRelease
+		if ap.Action == "approve_security_manifest" {
+			requiredPerm = authz.PermApprovalSecurityManifest
+		}
+		apNS := authz.ExtractNamespace(ap.ToolName)
+		p, allowed := a.authorizeRBAC(w, r, requiredPerm, apNS, "approval.approve", ap.ID)
+		if !allowed {
+			return
+		}
+		if strings.TrimSpace(req.ReviewedBy) == "" {
+			req.ReviewedBy = p.ID
 		}
 		if ap.Status != "pending" {
 			writeJSON(w, http.StatusConflict, map[string]any{"error": fmt.Sprintf("approval %s is already %s", ap.ID, ap.Status)})
@@ -1001,6 +1237,8 @@ func (a *Application) Handler() http.Handler {
 			if routeErr == nil {
 				updatedRoute = &rt
 			}
+		case "approve_security_manifest":
+			// 安全清单变更人工审批通过后记录存证，不强制切换路由
 		default: // promote_write_tool
 			if ap.AliasURI != "" {
 				primaryHealthy := true
@@ -1022,6 +1260,12 @@ func (a *Application) Handler() http.Handler {
 			return
 		}
 
+		a.recordAudit(p, apNS, "approval.approved", ap.ID, "allowed", map[string]any{
+			"action":      ap.Action,
+			"target_hash": ap.TargetHash,
+			"alias_uri":   ap.AliasURI,
+			"comment":     ap.Comment,
+		})
 		if a.Bus != nil {
 			_ = a.Bus.Publish(r.Context(), cloudevents.NewEvent(
 				cloudevents.EventApprovalResolved,
@@ -1298,6 +1542,23 @@ func decodeStrictJSON(w http.ResponseWriter, r *http.Request, maxBytes int64, ds
 }
 
 func (a *Application) authorizeAdmin(w http.ResponseWriter, r *http.Request) bool {
+	if a.Authz != nil {
+		p, err := a.Authz.Authenticate(r)
+		if err != nil {
+			status := http.StatusUnauthorized
+			if errors.Is(err, authz.ErrInvalidToken) {
+				status = http.StatusForbidden
+			}
+			writeJSON(w, status, map[string]any{"error": err.Error()})
+			return false
+		}
+		if !authz.HasPermission(p, authz.PermRouteManage) {
+			a.recordAudit(p, authz.DefaultNamespace, "admin.auth", r.URL.Path, "denied", nil)
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": authz.ErrForbidden.Error()})
+			return false
+		}
+		return true
+	}
 	expected := strings.TrimSpace(a.Config.AdminToken)
 	if expected == "" {
 		mode := strings.ToLower(strings.TrimSpace(a.Config.Mode))
@@ -1319,6 +1580,43 @@ func (a *Application) authorizeAdmin(w http.ResponseWriter, r *http.Request) boo
 		return false
 	}
 	return true
+}
+
+func (a *Application) authorizeRBAC(w http.ResponseWriter, r *http.Request, perm authz.Permission, namespace, action, resource string) (authz.Principal, bool) {
+	if a.Authz == nil {
+		return authz.Principal{ID: "dev-local", Roles: []authz.Role{authz.RoleSuperAdmin}, Namespaces: []string{authz.WildcardNS}}, true
+	}
+	p, err := a.Authz.Authenticate(r)
+	if err != nil {
+		status := http.StatusUnauthorized
+		if errors.Is(err, authz.ErrInvalidToken) {
+			status = http.StatusForbidden
+		}
+		a.recordAudit(authz.Principal{ID: "anonymous"}, namespace, action, resource, "denied", map[string]any{"reason": err.Error()})
+		writeJSON(w, status, map[string]any{"error": err.Error()})
+		return authz.Principal{}, false
+	}
+	if err := a.Authz.Authorize(p, perm, namespace); err != nil {
+		a.recordAudit(p, namespace, action, resource, "denied", map[string]any{"required_permission": perm, "reason": err.Error()})
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": err.Error()})
+		return authz.Principal{}, false
+	}
+	return p, true
+}
+
+func (a *Application) recordAudit(p authz.Principal, namespace, action, resource, outcome string, details map[string]any) {
+	if a.Audit == nil {
+		return
+	}
+	a.Audit.Record(authz.AuditEntry{
+		Namespace:  namespace,
+		ActorID:    p.ID,
+		ActorRoles: p.Roles,
+		Action:     action,
+		Resource:   resource,
+		Outcome:    outcome,
+		Details:    details,
+	})
 }
 
 func normalizeSkillHashMaterial(sk v1.SkillSpec) map[string]any {

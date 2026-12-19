@@ -75,6 +75,7 @@ type Server struct {
 	schemaCache *schema.Cache
 
 	mu                sync.RWMutex
+	namespaceFilter   func(ctx context.Context, toolName string) bool
 	closedFlag        bool
 	sessions          map[string]*mcpSession
 	streams           map[string]*sseSubscriber
@@ -274,10 +275,15 @@ func (s *Server) HandleRequest(ctx context.Context, req RPCRequest) RPCResponse 
 			var inputSchema map[string]any
 			desc := "Managed by EvoRegistry"
 			if rec, ok := s.store.GetArtifact(rt.PrimaryHash); ok {
+				if !s.allowToolAccess(ctx, rec.Artifact.Name) {
+					continue
+				}
 				inputSchema = rec.Artifact.Contract.InputSchema
 				if rec.Artifact.Description != "" {
 					desc = rec.Artifact.Description
 				}
+			} else if !s.allowToolAccess(ctx, rt.AliasURI) {
+				continue
 			}
 			tools = append(tools, map[string]any{
 				"name":        rt.AliasURI,
@@ -320,6 +326,23 @@ func (s *Server) HandleRequest(ctx context.Context, req RPCRequest) RPCResponse 
 	return resp
 }
 
+// SetNamespaceFilter 注册多租户命名空间过滤回调，在 tools/list 与 tools/call 中按调用主体强制隔离。
+func (s *Server) SetNamespaceFilter(fn func(ctx context.Context, toolName string) bool) {
+	s.mu.Lock()
+	s.namespaceFilter = fn
+	s.mu.Unlock()
+}
+
+func (s *Server) allowToolAccess(ctx context.Context, toolName string) bool {
+	s.mu.RLock()
+	fn := s.namespaceFilter
+	s.mu.RUnlock()
+	if fn == nil {
+		return true
+	}
+	return fn(ctx, toolName)
+}
+
 func (s *Server) callTool(ctx context.Context, aliasURI string, args map[string]any) (any, bool, error) {
 	dec, err := s.router.Resolve(aliasURI)
 	if err != nil {
@@ -328,6 +351,9 @@ func (s *Server) callTool(ctx context.Context, aliasURI string, args map[string]
 	rec, ok := s.store.GetArtifact(dec.TargetHash)
 	if !ok {
 		return nil, true, fmt.Errorf("resolved hash %s not found in ledger", dec.TargetHash)
+	}
+	if !s.allowToolAccess(ctx, rec.Artifact.Name) {
+		return nil, true, fmt.Errorf("forbidden: principal has no access to tool %q", rec.Artifact.Name)
 	}
 	if len(rec.Artifact.Contract.InputSchema) > 0 {
 		validateArgs := args

@@ -25,6 +25,27 @@ func TestRBACRolesNamespacesAndFailClosed(t *testing.T) {
 	if _, err := prodEmpty.Authenticate(req); !errors.Is(err, ErrUnauthenticated) {
 		t.Fatalf("expected ErrUnauthenticated in non-dev mode without auth config, got %v", err)
 	}
+	if err := prodEmpty.ValidateStartup(); err == nil {
+		t.Fatal("expected ValidateStartup error in non-dev mode without auth config")
+	}
+	emptyMode, err := NewAuthorizer("", "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := emptyMode.ValidateStartup(); err == nil {
+		t.Fatal("expected empty mode NOT to default to dev and fail ValidateStartup")
+	}
+	if _, err := NewAuthorizer("production", "tok", []Principal{
+		{ID: "admin-token", Token: "other", Roles: []Role{RoleViewer}, Namespaces: []string{"default"}},
+	}); err == nil {
+		t.Fatal("expected duplicate principal id admin-token rejected")
+	}
+	if _, err := NewAuthorizer("production", "", []Principal{
+		{ID: "u1", Token: "same-tok", Roles: []Role{RoleViewer}, Namespaces: []string{"default"}},
+		{ID: "u2", Token: "same-tok", Roles: []Role{RoleViewer}, Namespaces: []string{"default"}},
+	}); err == nil {
+		t.Fatal("expected duplicate RBAC token rejected")
+	}
 
 	// 2. 五角色 + 多租户 Namespace 隔离
 	az, err := NewAuthorizer("production", "legacy-admin", []Principal{

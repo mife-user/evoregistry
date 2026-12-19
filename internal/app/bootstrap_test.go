@@ -412,7 +412,8 @@ func TestConsoleEmbeddedScriptAndAllRESTEndpoints(t *testing.T) {
 			TimeoutMS: 5000,
 		},
 		SecurityManifest: v1.SecurityManifest{
-			EgressAllowlist: []string{`^https://api\.sec\.gov/v1/.*`},
+			EgressAllowlist:   []string{`^https://api\.sec\.gov/v1/.*`},
+			ForbiddenSyscalls: []string{"os.system", "subprocess.Popen", "eval", "exec"},
 		},
 		Contract: v1.ContractSpec{
 			InputSchema:  map[string]any{"type": "object", "required": []string{"ticker"}},
@@ -523,7 +524,8 @@ func TestOutboxCrashRecoveryAndIdempotentHandlers(t *testing.T) {
 			TimeoutMS: 5000,
 		},
 		SecurityManifest: v1.SecurityManifest{
-			EgressAllowlist: []string{`^https://api\.sec\.gov/v1/.*`},
+			EgressAllowlist:   []string{`^https://api\.sec\.gov/v1/.*`},
+			ForbiddenSyscalls: []string{"os.system", "subprocess.Popen", "eval", "exec"},
 		},
 		Contract: v1.ContractSpec{
 			InputSchema:  map[string]any{"type": "object"},
@@ -1215,7 +1217,8 @@ func TestMultiReplicaHARouteSyncWithWebhookBus(t *testing.T) {
 			TimeoutMS: 3000,
 		},
 		SecurityManifest: v1.SecurityManifest{
-			EgressAllowlist: []string{`^https://api\.sec\.gov/v1/.*`},
+			EgressAllowlist:   []string{`^https://api\.sec\.gov/v1/.*`},
+			ForbiddenSyscalls: []string{"os.system", "subprocess.Popen", "eval", "exec"},
 		},
 		Contract: v1.ContractSpec{
 			InputSchema:  map[string]any{"type": "object"},
@@ -1304,7 +1307,8 @@ func TestPersistentVCRAndHumanApprovalUnquarantineWorkflow(t *testing.T) {
 			TimeoutMS: 3000,
 		},
 		SecurityManifest: v1.SecurityManifest{
-			EgressAllowlist: []string{`^https://api\.sec\.gov/v1/.*`},
+			EgressAllowlist:   []string{`^https://api\.sec\.gov/v1/.*`},
+			ForbiddenSyscalls: []string{"os.system", "subprocess.Popen", "eval", "exec"},
 		},
 		Contract: v1.ContractSpec{
 			InputSchema:  map[string]any{"type": "object"},

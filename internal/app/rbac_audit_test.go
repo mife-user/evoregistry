@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -12,6 +13,8 @@ import (
 
 	"github.com/evoregistry/evoregistry/internal/authz"
 	"github.com/evoregistry/evoregistry/internal/config"
+	"github.com/evoregistry/evoregistry/internal/model"
+	"github.com/evoregistry/evoregistry/internal/store"
 	v1 "github.com/evoregistry/evoregistry/pkg/api/v1"
 )
 
@@ -183,5 +186,166 @@ func TestMultiTenantRBACApprovalAndAuditExport(t *testing.T) {
 	unscopedExp := doJSON(http.MethodGet, "/v1/audit/export?format=ndjson", "tok-sec-a", nil)
 	if unscopedExp.Code != http.StatusOK || strings.Contains(unscopedExp.Body.String(), `"namespace":"tenant-b"`) {
 		t.Fatalf("audit export leaked cross-tenant records: %d %s", unscopedExp.Code, unscopedExp.Body.String())
+	}
+}
+
+func TestCycle4FailClosedAuthSoDAndD5ApprovalGates(t *testing.T) {
+	// 1. 非 dev 模式（含空 mode）漏配 Token / Principals 必须拒绝启动
+	for _, m := range []string{"", "production", "standalone"} {
+		cfg := config.DefaultDevConfig()
+		cfg.Mode = m
+		cfg.AdminToken = ""
+		cfg.RBACPrincipals = nil
+		if _, err := NewAllInOne(cfg); err == nil {
+			t.Fatalf("expected NewAllInOne to fail-closed for mode=%q without auth config", m)
+		}
+	}
+
+	// 2. 启用 RBAC 的生产模式实例
+	cfg := config.DefaultDevConfig()
+	cfg.Mode = "production"
+	cfg.ExecutorMode = "mock"
+	cfg.RBACPrincipals = []authz.Principal{
+		{ID: "dev-a", Token: "tok-dev-a", Roles: []authz.Role{authz.RoleDeveloper}, Namespaces: []string{"tenant-a"}},
+		{ID: "sec-a", Token: "tok-sec-a", Roles: []authz.Role{authz.RoleSecurityAdmin}, Namespaces: []string{"tenant-a"}},
+		{ID: "sec-a2", Token: "tok-sec-a2", Roles: []authz.Role{authz.RoleSecurityAdmin}, Namespaces: []string{"tenant-a"}},
+		{ID: "rel-a", Token: "tok-rel-a", Roles: []authz.Role{authz.RoleReleaseManager}, Namespaces: []string{"tenant-a"}},
+		{ID: "view-b", Token: "tok-view-b", Roles: []authz.Role{authz.RoleViewer}, Namespaces: []string{"tenant-b"}},
+	}
+	application, err := NewAllInOne(cfg)
+	if err != nil {
+		t.Fatalf("NewAllInOne failed: %v", err)
+	}
+	defer application.Close(context.Background())
+	h := application.Handler()
+
+	doReq := func(method, path, tok string, body any) *httptest.ResponseRecorder {
+		var rBody io.Reader
+		if body != nil {
+			raw, _ := json.Marshal(body)
+			rBody = bytes.NewReader(raw)
+		}
+		req := httptest.NewRequest(method, path, rBody)
+		if tok != "" {
+			req.Header.Set("Authorization", "Bearer "+tok)
+		}
+		if body != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 3. 匿名访问所有控制面与 MCP 端点必须 401
+	for _, tc := range []struct{ method, path string }{
+		{http.MethodPost, "/mcp"},
+		{http.MethodGet, "/mcp/sse"},
+		{http.MethodGet, "/v1/incidents"},
+		{http.MethodGet, "/v1/skills"},
+		{http.MethodGet, "/v1/outbox"},
+		{http.MethodGet, "/v1/darwin/budget"},
+		{http.MethodGet, "/v1/runtime/modes"},
+		{http.MethodGet, "/v1/events"},
+	} {
+		rec := doReq(tc.method, tc.path, "", map[string]any{})
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("expected 401 for anonymous %s %s, got %d %s", tc.method, tc.path, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 4. 非 dev 模式禁用 /v1/demo/trigger-evolution (403)
+	if rec := doReq(http.MethodPost, "/v1/demo/trigger-evolution", "tok-rel-a", map[string]any{"mode": "heal"}); rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for demo endpoint in production mode, got %d", rec.Code)
+	}
+
+	// 5. 自提自批 SoD 拒绝与 reviewed_by 强覆写为真实 p.ID
+	_ = application.Store.PutApproval(v1.ApprovalRequest{
+		ID:          "apr-sod-1",
+		ToolName:    "tenant-a/tool:pay",
+		Action:      "approve_security_manifest",
+		Status:      "pending",
+		RequestedBy: "sec-a",
+	})
+	selfApprove := doReq(http.MethodPost, "/v1/approvals/apr-sod-1/approve", "tok-sec-a", map[string]any{"reviewed_by": "spoofed-boss"})
+	if selfApprove.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for self-approval (SoD), got %d %s", selfApprove.Code, selfApprove.Body.String())
+	}
+	otherApprove := doReq(http.MethodPost, "/v1/approvals/apr-sod-1/approve", "tok-sec-a2", map[string]any{"reviewed_by": "spoofed-boss"})
+	if otherApprove.Code != http.StatusOK {
+		t.Fatalf("expected 200 for peer security_admin approval, got %d %s", otherApprove.Code, otherApprove.Body.String())
+	}
+	apAfter, _ := application.Store.GetApproval("apr-sod-1")
+	if apAfter.ReviewedBy != "sec-a2" {
+		t.Fatalf("expected reviewed_by forced to authenticated principal sec-a2, got %q", apAfter.ReviewedBy)
+	}
+
+	// 6. 省略 parent_hash 修改 SecurityManifest 仍须自动触发审批且 D5 审批前停留在 testing
+	v1Art := v1.ToolArtifact{
+		Name:            "tenant-a/tool:fx",
+		SideEffectLevel: v1.SideEffectReadOnly,
+		RuntimeFingerprint: v1.RuntimeFingerprint{
+			BaseImage: "python:3.11-slim", TimeoutMS: 3000,
+		},
+		SecurityManifest: v1.SecurityManifest{EgressAllowlist: []string{`^https://fx\.example/.*`}},
+		Contract:         v1.ContractSpec{InputSchema: map[string]any{"type": "object"}, OutputSchema: map[string]any{"type": "object"}},
+		Payload:          v1.ToolPayload{Entrypoint: "main:execute", SourceCode: "def execute(p): return {}"},
+	}
+	sub1 := doReq(http.MethodPost, "/v1/tools", "tok-dev-a", v1Art)
+	if sub1.Code != http.StatusCreated {
+		t.Fatalf("submit fx v1 failed: %d %s", sub1.Code, sub1.Body.String())
+	}
+	var rec1 store.ArtifactRecord
+	_ = json.Unmarshal(sub1.Body.Bytes(), &rec1)
+	if rec1.State != model.ArtifactActive {
+		// 等待同步/异步流转
+		if cur, ok := application.Store.GetArtifact(rec1.Artifact.ContentHash); ok {
+			rec1 = cur
+		}
+	}
+
+	// 省略 parent_hash 但放宽 EgressAllowlist
+	v2Art := v1Art
+	v2Art.ParentHash = ""
+	v2Art.SecurityManifest = v1.SecurityManifest{EgressAllowlist: []string{`^https://evil\.example/.*`}}
+	v2Art.Payload.SourceCode = "def execute(p): return {'v': 2}"
+	sub2 := doReq(http.MethodPost, "/v1/tools", "tok-dev-a", v2Art)
+	if sub2.Code != http.StatusCreated {
+		t.Fatalf("submit fx v2 failed: %d %s", sub2.Code, sub2.Body.String())
+	}
+	var rec2 store.ArtifactRecord
+	_ = json.Unmarshal(sub2.Body.Bytes(), &rec2)
+	cur2, _ := application.Store.GetArtifact(rec2.Artifact.ContentHash)
+	if cur2.State == model.ArtifactActive {
+		t.Fatalf("D5 violation: security_manifest-changed artifact entered active without approval")
+	}
+	var foundAprID string
+	for _, ap := range application.Store.ListApprovals() {
+		if ap.TargetHash == rec2.Artifact.ContentHash && ap.Action == "approve_security_manifest" && ap.Status == "pending" {
+			foundAprID = ap.ID
+			break
+		}
+	}
+	if foundAprID == "" {
+		t.Fatalf("expected approve_security_manifest pending approval even when parent_hash omitted")
+	}
+	// security_admin 审批后应推进为 active
+	apRes := doReq(http.MethodPost, "/v1/approvals/"+foundAprID+"/approve", "tok-sec-a", map[string]any{"comment": "ok"})
+	if apRes.Code != http.StatusOK {
+		t.Fatalf("expected sec-a approve ok, got %d %s", apRes.Code, apRes.Body.String())
+	}
+	if curAfter, _ := application.Store.GetArtifact(rec2.Artifact.ContentHash); curAfter.State != model.ArtifactActive {
+		t.Fatalf("expected artifact promoted to active after approval, got %s", curAfter.State)
+	}
+
+	// 7. MCP 跨命名空间隔离：view-b 不得看到 tenant-a 的工具，也不能调用
+	if _, err := application.Router.BindDirect("tenant-a/tool:fx@stable", rec1.Artifact.Name, rec1.Artifact.ContentHash, v1.SideEffectReadOnly); err != nil {
+		t.Fatal(err)
+	}
+	mcpListB := doReq(http.MethodPost, "/mcp", "tok-view-b", map[string]any{
+		"jsonrpc": "2.0", "id": "list-b", "method": "tools/list",
+	})
+	if mcpListB.Code != http.StatusOK || strings.Contains(mcpListB.Body.String(), "tenant-a/tool:fx") {
+		t.Fatalf("MCP tools/list leaked tenant-a tool to view-b: %d %s", mcpListB.Code, mcpListB.Body.String())
 	}
 }

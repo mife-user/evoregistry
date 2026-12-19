@@ -1,6 +1,7 @@
 package authz
 
 import (
+	"context"
 	"crypto/sha256"
 	"crypto/subtle"
 	"errors"
@@ -12,6 +13,22 @@ import (
 
 	v1 "github.com/evoregistry/evoregistry/pkg/api/v1"
 )
+
+type principalCtxKey struct{}
+
+// WithPrincipal 将已认证的 RBAC 主体绑定到请求上下文中。
+func WithPrincipal(ctx context.Context, p Principal) context.Context {
+	return context.WithValue(ctx, principalCtxKey{}, p)
+}
+
+// PrincipalFromContext 从上下文读取已认证的 RBAC 主体。
+func PrincipalFromContext(ctx context.Context) (Principal, bool) {
+	if ctx == nil {
+		return Principal{}, false
+	}
+	p, ok := ctx.Value(principalCtxKey{}).(Principal)
+	return p, ok
+}
 
 const (
 	DefaultNamespace = "default"
@@ -182,22 +199,26 @@ type Authorizer struct {
 }
 
 // NewAuthorizer 构建 RBAC 鉴权器；若提供 legacyAdminToken 则自动注册兼容的 super_admin 主体。
+// 仅当 mode 显式等于 "dev" 时允许免密开发模式，空字符串不再静默降级为 dev。
 func NewAuthorizer(mode, legacyAdminToken string, configured []Principal) (*Authorizer, error) {
 	m := strings.ToLower(strings.TrimSpace(mode))
-	devMode := m == "" || m == "dev"
+	devMode := m == "dev"
 
 	a := &Authorizer{
 		devMode: devMode,
 		byHash:  make(map[[32]byte]hashedPrincipal),
 	}
+	seenIDs := make(map[string]bool)
 
 	if tok := strings.TrimSpace(legacyAdminToken); tok != "" {
-		a.addPrincipal(Principal{
+		if err := a.addPrincipalChecked(Principal{
 			ID:         "admin-token",
 			Token:      tok,
 			Roles:      []Role{RoleSuperAdmin},
 			Namespaces: []string{WildcardNS},
-		})
+		}, seenIDs); err != nil {
+			return nil, err
+		}
 	}
 
 	for _, p := range configured {
@@ -236,23 +257,49 @@ func NewAuthorizer(mode, legacyAdminToken string, configured []Principal) (*Auth
 			}
 			normNS = append(normNS, clean)
 		}
-		a.addPrincipal(Principal{
+		if err := a.addPrincipalChecked(Principal{
 			ID:         p.ID,
 			Token:      p.Token,
 			Roles:      roles,
 			Namespaces: normNS,
-		})
+		}, seenIDs); err != nil {
+			return nil, err
+		}
 	}
 	return a, nil
 }
 
-func (a *Authorizer) addPrincipal(p Principal) {
+func (a *Authorizer) addPrincipalChecked(p Principal, seenIDs map[string]bool) error {
+	if seenIDs[p.ID] {
+		return fmt.Errorf("duplicate RBAC principal id %q", p.ID)
+	}
 	sum := sha256.Sum256([]byte(p.Token))
+	if _, exists := a.byHash[sum]; exists {
+		return fmt.Errorf("duplicate RBAC token configured for principal %q", p.ID)
+	}
+	seenIDs[p.ID] = true
 	p.Token = "" // 仅保留哈希摘要，避免明文 Token 常驻内存
 	hp := hashedPrincipal{principal: p, tokenHash: sum}
 	a.byHash[sum] = hp
 	a.principals = append(a.principals, hp)
 	a.enabled = true
+	return nil
+}
+
+// ValidateStartup 在非 dev 模式下强制检查至少存在一个有效 AdminToken 或 RBAC 主体（Fail-Closed）。
+func (a *Authorizer) ValidateStartup() error {
+	if a == nil {
+		return errors.New("authz authorizer is nil")
+	}
+	if !a.devMode && !a.enabled {
+		return errors.New("non-dev mode requires admin_token or auth.principals (fail-closed)")
+	}
+	return nil
+}
+
+// DevMode 返回当前是否为显式 dev 免密开发模式。
+func (a *Authorizer) DevMode() bool {
+	return a != nil && a.devMode
 }
 
 // Enabled 返回是否已显式启用 RBAC 主体或 AdminToken。

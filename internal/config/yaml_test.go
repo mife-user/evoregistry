@@ -481,4 +481,17 @@ observability:
 			t.Fatalf("ParseYAML(%s) failed: %v", rel, err)
 		}
 	}
+
+	// LoadConfigFile 缺失 mode 字段时默认 standalone（严禁静默降级 dev）
+	noModePath := filepath.Join(t.TempDir(), "no-mode.yaml")
+	if err := os.WriteFile(noModePath, []byte("server:\n  addr: \"127.0.0.1:9090\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	noModeCfg, err := LoadConfigFile(noModePath)
+	if err != nil {
+		t.Fatalf("LoadConfigFile no-mode failed: %v", err)
+	}
+	if noModeCfg.Mode != "standalone" {
+		t.Fatalf("expected missing mode to default to standalone, got %q", noModeCfg.Mode)
+	}
 }

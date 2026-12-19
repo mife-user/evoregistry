@@ -269,14 +269,34 @@ func (s *CoreService) Handler() http.Handler {
 		})
 	})
 
-	// 公开控制面与 MCP 端点
-	mux.HandleFunc("GET /v1/tools", func(w http.ResponseWriter, _ *http.Request) {
+	authPublic := func(w http.ResponseWriter, r *http.Request) bool {
+		if s.cfg.AllowInsecureNoAuth {
+			return true
+		}
+		tok := strings.TrimSpace(s.cfg.Config.AdminToken)
+		if tok == "" {
+			tok = s.cfg.InternalToken
+		}
+		return authorizeBearer(w, r, tok, false)
+	}
+
+	// 公开控制面与 MCP 端点（非 AllowInsecureNoAuth 模式强制鉴权）
+	mux.HandleFunc("GET /v1/tools", func(w http.ResponseWriter, r *http.Request) {
+		if !authPublic(w, r) {
+			return
+		}
 		writeJSON(w, http.StatusOK, map[string]any{"artifacts": s.Ledger.ListArtifacts()})
 	})
-	mux.HandleFunc("GET /v1/routes", func(w http.ResponseWriter, _ *http.Request) {
+	mux.HandleFunc("GET /v1/routes", func(w http.ResponseWriter, r *http.Request) {
+		if !authPublic(w, r) {
+			return
+		}
 		writeJSON(w, http.StatusOK, map[string]any{"routes": s.Router.ListRoutes()})
 	})
-	mux.HandleFunc("GET /v1/incidents", func(w http.ResponseWriter, _ *http.Request) {
+	mux.HandleFunc("GET /v1/incidents", func(w http.ResponseWriter, r *http.Request) {
+		if !authPublic(w, r) {
+			return
+		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"snapshots":      s.Store.ListSnapshots(),
 			"evolution_runs": s.Store.ListEvolutionRuns(),
@@ -295,11 +315,24 @@ func (s *CoreService) Handler() http.Handler {
 			"stats":     s.Policy.Stats(),
 		})
 	})
-	mux.HandleFunc("GET /v1/events", func(w http.ResponseWriter, _ *http.Request) {
+	mux.HandleFunc("GET /v1/events", func(w http.ResponseWriter, r *http.Request) {
+		if !authPublic(w, r) {
+			return
+		}
 		writeJSON(w, http.StatusOK, map[string]any{"events": s.Bus.RecentEvents(50)})
 	})
-	mux.Handle("/mcp", s.MCP)
-	mux.HandleFunc("GET /mcp/sse", s.MCP.ServeLegacySSE)
+	mux.Handle("/mcp", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !authPublic(w, r) {
+			return
+		}
+		s.MCP.ServeHTTP(w, r)
+	}))
+	mux.HandleFunc("GET /mcp/sse", func(w http.ResponseWriter, r *http.Request) {
+		if !authPublic(w, r) {
+			return
+		}
+		s.MCP.ServeLegacySSE(w, r)
+	})
 
 	if wb, ok := s.Bus.(*events.WebhookBus); ok {
 		mux.HandleFunc("POST /v1/events/ingest", func(w http.ResponseWriter, r *http.Request) {

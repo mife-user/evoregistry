@@ -191,6 +191,7 @@ func callMCPToolHTTP(t *testing.T, coreHandler http.Handler, id, aliasURI string
 	body, _ := json.Marshal(rpcReq)
 	req := httptest.NewRequest(http.MethodPost, "http://core.cluster/mcp", bytes.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer cluster-internal-secret")
 	rec := httptest.NewRecorder()
 	coreHandler.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
@@ -213,6 +214,8 @@ func TestSixServiceClusterSelfHealingAndAuth(t *testing.T) {
 		method string
 		path   string
 	}{
+		{coreH, http.MethodGet, "/v1/tools"},
+		{coreH, http.MethodPost, "/mcp"},
 		{coreH, http.MethodGet, "/v1/internal/store/artifacts"},
 		{c.runtime.Handler(), http.MethodPost, "/v1/execute"},
 		{c.telemetry.Handler(), http.MethodPost, "/v1/telemetry/record"},

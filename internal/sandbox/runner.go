@@ -215,6 +215,50 @@ func (r *Runner) HandleAuditPassed(ctx context.Context, evt cloudevents.Event) e
 		}
 	}
 
+	// D5 门禁：若存在待审批安全清单工单，或为 non_idempotent 写工具，则在人工审批通过前阻断进入 ArtifactActive
+	var pendingSecApproval bool
+	for _, ap := range r.store.ListApprovals() {
+		if ap.TargetHash == contentHash && ap.Action == "approve_security_manifest" && ap.Status == "pending" {
+			pendingSecApproval = true
+			break
+		}
+	}
+	if rec.Artifact.SideEffectLevel == v1.SideEffectNonIdempotent || pendingSecApproval {
+		att := &v1.Attestation{
+			ContentHash: contentHash,
+			Stage:       "sandbox_runner",
+			Verdict:     "pending_approval",
+			Summary:     fmt.Sprintf("forensic replay (%s) passed in %dms via %s; awaiting human approval before activation", incidentID, execRes.DurationMS, r.driver.Name()),
+			Details: map[string]any{
+				"driver":            r.driver.Name(),
+				"incident_id":       incidentID,
+				"duration_ms":       execRes.DurationMS,
+				"approval_required": true,
+			},
+			IssuedBy: "evoregistry-sandbox",
+		}
+		if _, err := r.ledger.TransitionWithAttestation(ctx, contentHash, model.ArtifactTesting, att, nil); err != nil {
+			if !errors.Is(err, store.ErrArtifactTransitionConflict) {
+				return err
+			}
+		}
+		if bus := r.getBus(); bus != nil && pendingApproval != nil {
+			_ = bus.Publish(ctx, cloudevents.NewEvent(
+				cloudevents.EventApprovalRequested,
+				"evoregistry://verify/sandbox",
+				contentHash,
+				map[string]any{
+					"approval_id": pendingApproval.ID,
+					"tool_name":   pendingApproval.ToolName,
+					"alias_uri":   pendingApproval.AliasURI,
+					"target_hash": pendingApproval.TargetHash,
+					"action":      pendingApproval.Action,
+				},
+			))
+		}
+		return nil
+	}
+
 	// 回放通过：签发 Attestation 推进至 active，并依据主版本当前健康度自动启动灰度或 Probation 观察晋升
 	att := &v1.Attestation{
 		ContentHash: contentHash,
@@ -246,24 +290,6 @@ func (r *Runner) HandleAuditPassed(ctx context.Context, evt cloudevents.Event) e
 			return nil
 		}
 		return err
-	}
-
-	if rec.Artifact.SideEffectLevel == v1.SideEffectNonIdempotent {
-		if bus := r.getBus(); bus != nil && pendingApproval != nil {
-			_ = bus.Publish(ctx, cloudevents.NewEvent(
-				cloudevents.EventApprovalRequested,
-				"evoregistry://verify/sandbox",
-				contentHash,
-				map[string]any{
-					"approval_id": pendingApproval.ID,
-					"tool_name":   pendingApproval.ToolName,
-					"alias_uri":   pendingApproval.AliasURI,
-					"target_hash": pendingApproval.TargetHash,
-					"action":      pendingApproval.Action,
-				},
-			))
-		}
-		return nil
 	}
 
 	if r.router != nil {

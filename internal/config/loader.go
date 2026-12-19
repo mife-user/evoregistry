@@ -31,8 +31,10 @@ func LoadConfigFile(path string) (Config, error) {
 	}
 
 	cfg := DefaultDevConfig()
-	if m, ok := asString(root["mode"]); ok && m != "" {
-		cfg.Mode = m
+	// Fail-Closed：从配置文件加载时默认 standalone，只有显式声明 mode: dev 才进入免密开发模式。
+	cfg.Mode = "standalone"
+	if m, ok := asString(root["mode"]); ok && strings.TrimSpace(m) != "" {
+		cfg.Mode = strings.TrimSpace(m)
 	}
 	if nid, ok := asString(root["node_id"]); ok && nid != "" {
 		cfg.NodeID = nid

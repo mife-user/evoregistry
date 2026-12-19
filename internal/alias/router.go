@@ -524,6 +524,10 @@ func (r *Router) UpdateRoutePolicy(ctx context.Context, aliasURI, mode string, c
 				r.mu.Unlock()
 				return v1.AliasRoute{}, fmt.Errorf("candidate artifact %s belongs to %q, expected %q", cand, artRec.Artifact.Name, rt.ToolName)
 			}
+			if artRec.State != model.ArtifactActive {
+				r.mu.Unlock()
+				return v1.AliasRoute{}, fmt.Errorf("candidate artifact %s is in state %s, expected active", cand, artRec.State)
+			}
 		}
 		rt.CandidateHash = cand
 	}

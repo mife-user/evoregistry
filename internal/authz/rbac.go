@@ -270,14 +270,14 @@ func NewAuthorizer(mode, legacyAdminToken string, configured []Principal) (*Auth
 }
 
 func (a *Authorizer) addPrincipalChecked(p Principal, seenIDs map[string]bool) error {
-	if seenIDs[p.ID] {
+	if seenIDs[strings.ToLower(p.ID)] {
 		return fmt.Errorf("duplicate RBAC principal id %q", p.ID)
 	}
 	sum := sha256.Sum256([]byte(p.Token))
 	if _, exists := a.byHash[sum]; exists {
 		return fmt.Errorf("duplicate RBAC token configured for principal %q", p.ID)
 	}
-	seenIDs[p.ID] = true
+	seenIDs[strings.ToLower(p.ID)] = true
 	p.Token = "" // 仅保留哈希摘要，避免明文 Token 常驻内存
 	hp := hashedPrincipal{principal: p, tokenHash: sum}
 	a.byHash[sum] = hp
@@ -335,6 +335,8 @@ func (a *Authorizer) Authenticate(r *http.Request) (Principal, error) {
 	if hp, ok := a.byHash[sum]; ok && subtle.ConstantTimeCompare(hp.tokenHash[:], sum[:]) == 1 {
 		cp := hp.principal
 		cp.Token = ""
+		cp.Roles = append([]Role(nil), hp.principal.Roles...)
+		cp.Namespaces = append([]string(nil), hp.principal.Namespaces...)
 		return cp, nil
 	}
 	return Principal{}, ErrInvalidToken

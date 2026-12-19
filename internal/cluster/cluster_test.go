@@ -71,6 +71,7 @@ func setupSixServiceCluster(t *testing.T) *clusterHarness {
 
 	cfg := config.DefaultDevConfig()
 	cfg.Outbox.PollInterval = 40 * time.Millisecond
+	cfg.AdminToken = internalTok
 
 	rtSvc, err := NewRuntimeService(RuntimeServiceConfig{
 		ExecutorMode:  "mock",

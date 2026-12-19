@@ -919,6 +919,12 @@ func (a *Application) Handler() http.Handler {
 		if !decodeStrictJSON(w, r, 64<<10, &req, false) {
 			return
 		}
+		if (req.DemoUpstreamV2 != nil || req.DemoForceUnsafe != nil) && !strings.EqualFold(strings.TrimSpace(a.Config.Mode), "dev") {
+			writeJSON(w, http.StatusForbidden, map[string]any{
+				"error": "demo runtime toggles are disabled outside dev mode",
+			})
+			return
+		}
 		if req.EgressProxy != nil && *req.EgressProxy != (a.EgressProxy != nil) {
 			writeJSON(w, http.StatusBadRequest, map[string]any{
 				"error": "egress_proxy cannot be toggled at runtime; configure enable_egress_proxy / executor_mode at startup",
@@ -1021,21 +1027,29 @@ func (a *Application) Handler() http.Handler {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": fmt.Sprintf("unsupported actor_role %q", art.ActorRole)})
 			return
 		}
+		art.ParentHash = strings.TrimSpace(art.ParentHash)
 		secManifestChanged := false
 		var comparedParentHash string
-		if strings.TrimSpace(art.ParentHash) != "" {
-			if parentRec, found := a.Store.GetArtifact(art.ParentHash); found {
-				parentNS := authz.ExtractNamespace(parentRec.Artifact.Name)
-				if a.Authz != nil && a.Authz.Enabled() && parentNS != ns {
-					a.recordAudit(p, ns, "artifact.submit", art.ParentHash, "denied", map[string]any{"reason": "cross-namespace parent_hash reference"})
-					writeJSON(w, http.StatusForbidden, map[string]any{"error": "cross-namespace parent_hash reference is forbidden"})
-					return
-				}
-				comparedParentHash = parentRec.Artifact.ContentHash
-				secManifestChanged = authz.HasSecurityManifestChange(parentRec.Artifact.SecurityManifest, art.SecurityManifest)
+		if art.ParentHash != "" {
+			parentRec, found := a.Store.GetArtifact(art.ParentHash)
+			if !found {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": fmt.Sprintf("parent_hash %q not found", art.ParentHash)})
+				return
 			}
+			parentNS := authz.ExtractNamespace(parentRec.Artifact.Name)
+			if a.Authz != nil && a.Authz.Enabled() && parentNS != ns {
+				a.recordAudit(p, ns, "artifact.submit", art.ParentHash, "denied", map[string]any{"reason": "cross-namespace parent_hash reference"})
+				writeJSON(w, http.StatusForbidden, map[string]any{"error": "cross-namespace parent_hash reference is forbidden"})
+				return
+			}
+			if parentRec.Artifact.Name != art.Name {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": fmt.Sprintf("parent_hash %q belongs to tool %q, expected %q", art.ParentHash, parentRec.Artifact.Name, art.Name)})
+				return
+			}
+			comparedParentHash = parentRec.Artifact.ContentHash
+			secManifestChanged = authz.HasSecurityManifestChange(parentRec.Artifact.SecurityManifest, art.SecurityManifest)
 		} else {
-			// 防绕过：省略 parent_hash 时自动对比当前路由主版本，或同名最新 active 制品的 SecurityManifest
+			// 防绕过：省略 parent_hash 时自动对比当前路由主版本，或同名最新 active/deprecated/quarantined 制品的 SecurityManifest
 			var baseRec *store.ArtifactRecord
 			if rt, found := a.Router.FindAliasByTool(art.Name); found && rt.PrimaryHash != "" {
 				if parentRec, exists := a.Store.GetArtifact(rt.PrimaryHash); exists {
@@ -1045,7 +1059,7 @@ func (a *Application) Handler() http.Handler {
 			}
 			if baseRec == nil {
 				for _, cand := range a.Store.ListArtifacts() {
-					if cand.Artifact.Name == art.Name && cand.State == model.ArtifactActive {
+					if cand.Artifact.Name == art.Name && (cand.State == model.ArtifactActive || cand.State == model.ArtifactDeprecated || cand.State == model.ArtifactQuarantined || cand.State == model.ArtifactTesting) {
 						if baseRec == nil || cand.Artifact.CreatedAt.After(baseRec.Artifact.CreatedAt) {
 							cp := cand
 							baseRec = &cp
@@ -1058,8 +1072,9 @@ func (a *Application) Handler() http.Handler {
 				secManifestChanged = authz.HasSecurityManifestChange(baseRec.Artifact.SecurityManifest, art.SecurityManifest)
 			}
 		}
-		// D5 时序护栏：同步事件总线下须在 SubmitArtifact 触发 Gateway->Sandbox 前先落盘 pending 审批工单
+		// D5 时序护栏：仅在目标制品与工单均不存在、且 content_hash 校验一致时提前建单；失败仅回滚本次新建工单
 		var preCreatedApprovalID string
+		var preCreatedNew bool
 		var preTargetHash string
 		if secManifestChanged {
 			se := art.SideEffectLevel
@@ -1070,36 +1085,48 @@ func (a *Application) Handler() http.Handler {
 			if sig, sErr := hash.ComputeSchemaFingerprint(cCopy.InputSchema, cCopy.OutputSchema); sErr == nil {
 				cCopy.SchemaFingerprint = sig
 				if computed, hErr := hash.ComputeToolHash(se, art.RuntimeFingerprint, art.SecurityManifest, cCopy, art.Payload); hErr == nil {
+					if art.ContentHash != "" && art.ContentHash != computed {
+						writeJSON(w, http.StatusBadRequest, map[string]any{"error": fmt.Sprintf("content_hash mismatch: provided %s != computed %s", art.ContentHash, computed)})
+						return
+					}
+					a.approvalMu.Lock()
+					_, artExists := a.Store.GetArtifact(computed)
 					preTargetHash = computed
 					apID := "apr-sec-" + strings.TrimPrefix(computed, "sha256:")
 					if len(apID) > 24 {
 						apID = apID[:24]
 					}
-					var aliasURI string
-					if rt, found := a.Router.FindAliasByTool(art.Name); found {
-						aliasURI = rt.AliasURI
+					_, apExists := a.Store.GetApproval(apID)
+					if !artExists && !apExists {
+						var aliasURI string
+						if rt, found := a.Router.FindAliasByTool(art.Name); found {
+							aliasURI = rt.AliasURI
+						}
+						if err := a.Store.PutApproval(v1.ApprovalRequest{
+							ID:          apID,
+							ToolName:    art.Name,
+							AliasURI:    aliasURI,
+							TargetHash:  computed,
+							Action:      "approve_security_manifest",
+							Status:      "pending",
+							RequestedBy: p.ID,
+							Reason:      fmt.Sprintf("security_manifest changed relative to parent %s; security_admin approval required", comparedParentHash),
+							CreatedAt:   time.Now().UTC(),
+						}); err != nil {
+							a.approvalMu.Unlock()
+							writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "failed to create security_manifest approval: " + err.Error()})
+							return
+						}
+						preCreatedApprovalID = apID
+						preCreatedNew = true
 					}
-					if err := a.Store.PutApproval(v1.ApprovalRequest{
-						ID:          apID,
-						ToolName:    art.Name,
-						AliasURI:    aliasURI,
-						TargetHash:  computed,
-						Action:      "approve_security_manifest",
-						Status:      "pending",
-						RequestedBy: p.ID,
-						Reason:      fmt.Sprintf("security_manifest changed relative to parent %s; security_admin approval required", comparedParentHash),
-						CreatedAt:   time.Now().UTC(),
-					}); err != nil {
-						writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "failed to create security_manifest approval: " + err.Error()})
-						return
-					}
-					preCreatedApprovalID = apID
+					a.approvalMu.Unlock()
 				}
 			}
 		}
 		rec, err := a.Ledger.SubmitArtifact(r.Context(), art, "")
 		if err != nil {
-			if preCreatedApprovalID != "" {
+			if preCreatedNew && preCreatedApprovalID != "" {
 				_ = a.Store.DeleteApproval(preCreatedApprovalID)
 			}
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
@@ -1114,26 +1141,31 @@ func (a *Application) Handler() http.Handler {
 			if len(apID) > 24 {
 				apID = apID[:24]
 			}
-			var aliasURI string
-			if rt, found := a.Router.FindAliasByTool(rec.Artifact.Name); found {
-				aliasURI = rt.AliasURI
+			a.approvalMu.Lock()
+			if _, exists := a.Store.GetApproval(apID); !exists {
+				var aliasURI string
+				if rt, found := a.Router.FindAliasByTool(rec.Artifact.Name); found {
+					aliasURI = rt.AliasURI
+				}
+				if err := a.Store.PutApproval(v1.ApprovalRequest{
+					ID:          apID,
+					ToolName:    rec.Artifact.Name,
+					AliasURI:    aliasURI,
+					TargetHash:  rec.Artifact.ContentHash,
+					Action:      "approve_security_manifest",
+					Status:      "pending",
+					RequestedBy: p.ID,
+					Reason:      fmt.Sprintf("security_manifest changed relative to parent %s; security_admin approval required", comparedParentHash),
+					CreatedAt:   time.Now().UTC(),
+				}); err != nil {
+					a.approvalMu.Unlock()
+					writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "failed to create security_manifest approval: " + err.Error()})
+					return
+				}
+				preCreatedApprovalID = apID
+				preTargetHash = rec.Artifact.ContentHash
 			}
-			if err := a.Store.PutApproval(v1.ApprovalRequest{
-				ID:          apID,
-				ToolName:    rec.Artifact.Name,
-				AliasURI:    aliasURI,
-				TargetHash:  rec.Artifact.ContentHash,
-				Action:      "approve_security_manifest",
-				Status:      "pending",
-				RequestedBy: p.ID,
-				Reason:      fmt.Sprintf("security_manifest changed relative to parent %s; security_admin approval required", comparedParentHash),
-				CreatedAt:   time.Now().UTC(),
-			}); err != nil {
-				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "failed to create security_manifest approval: " + err.Error()})
-				return
-			}
-			preCreatedApprovalID = apID
-			preTargetHash = rec.Artifact.ContentHash
+			a.approvalMu.Unlock()
 		}
 		if preCreatedApprovalID != "" {
 			a.recordAudit(p, ns, "approval.requested", preCreatedApprovalID, "allowed", map[string]any{
@@ -1145,6 +1177,11 @@ func (a *Application) Handler() http.Handler {
 	})
 
 	mux.HandleFunc("GET /v1/tools/{hash}", func(w http.ResponseWriter, r *http.Request) {
+		if a.Authz != nil && a.Authz.Enabled() {
+			if _, ok := a.authorizeRole(w, r, authz.PermArtifactRead); !ok {
+				return
+			}
+		}
 		h := r.PathValue("hash")
 		rec, ok := a.Ledger.GetArtifact(h)
 		if !ok {
@@ -1163,8 +1200,10 @@ func (a *Application) Handler() http.Handler {
 	})
 
 	mux.HandleFunc("POST /v1/tools/{hash}/deprecate", func(w http.ResponseWriter, r *http.Request) {
-		if !a.authorizeAdmin(w, r) {
-			return
+		if a.Authz != nil && a.Authz.Enabled() {
+			if _, ok := a.authorizeRole(w, r, authz.PermRouteManage); !ok {
+				return
+			}
 		}
 		if a.rejectIfReadOnly(w) {
 			return
@@ -1173,6 +1212,10 @@ func (a *Application) Handler() http.Handler {
 		rec, ok := a.Ledger.GetArtifact(h)
 		if !ok {
 			writeJSON(w, http.StatusNotFound, map[string]any{"error": "artifact not found"})
+			return
+		}
+		p, allowed := a.authorizeRBAC(w, r, authz.PermRouteManage, authz.ExtractNamespace(rec.Artifact.Name), "artifact.deprecate", h)
+		if !allowed {
 			return
 		}
 		if rec.State == model.ArtifactDeprecated {
@@ -1184,13 +1227,15 @@ func (a *Application) Handler() http.Handler {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 			return
 		}
-		a.recordAudit(a.callerPrincipal(r), authz.ExtractNamespace(rec.Artifact.Name), "artifact.deprecate", h, "allowed", nil)
+		a.recordAudit(p, authz.ExtractNamespace(rec.Artifact.Name), "artifact.deprecate", h, "allowed", nil)
 		writeJSON(w, http.StatusOK, updated)
 	})
 
 	mux.HandleFunc("DELETE /v1/tools/{hash}", func(w http.ResponseWriter, r *http.Request) {
-		if !a.authorizeAdmin(w, r) {
-			return
+		if a.Authz != nil && a.Authz.Enabled() {
+			if _, ok := a.authorizeRole(w, r, authz.PermRouteManage); !ok {
+				return
+			}
 		}
 		if a.rejectIfReadOnly(w) {
 			return
@@ -1199,6 +1244,10 @@ func (a *Application) Handler() http.Handler {
 		rec, ok := a.Ledger.GetArtifact(h)
 		if !ok {
 			writeJSON(w, http.StatusNotFound, map[string]any{"error": "artifact not found"})
+			return
+		}
+		p, allowed := a.authorizeRBAC(w, r, authz.PermRouteManage, authz.ExtractNamespace(rec.Artifact.Name), "artifact.delete", h)
+		if !allowed {
 			return
 		}
 		for _, rt := range a.Router.ListRoutes() {
@@ -1214,7 +1263,7 @@ func (a *Application) Handler() http.Handler {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 			return
 		}
-		a.recordAudit(a.callerPrincipal(r), authz.ExtractNamespace(rec.Artifact.Name), "artifact.delete", h, "allowed", map[string]any{
+		a.recordAudit(p, authz.ExtractNamespace(rec.Artifact.Name), "artifact.delete", h, "allowed", map[string]any{
 			"tool_name": rec.Artifact.Name,
 		})
 		writeJSON(w, http.StatusOK, map[string]any{"status": "deleted", "content_hash": h})
@@ -1277,9 +1326,20 @@ func (a *Application) Handler() http.Handler {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": fmt.Sprintf("primary_hash %s not found", primaryHash)})
 			return
 		}
+		if artRec.State != model.ArtifactActive {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": fmt.Sprintf("primary_hash %s is in state %s, expected active", primaryHash, artRec.State)})
+			return
+		}
 		toolName := strings.TrimSpace(req.ToolName)
 		if toolName == "" {
 			toolName = artRec.Artifact.Name
+		} else if toolName != artRec.Artifact.Name {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": fmt.Sprintf("tool_name %q does not match artifact name %q", toolName, artRec.Artifact.Name)})
+			return
+		}
+		routeNS := authz.ExtractNamespace(toolName)
+		if _, allowed := a.authorizeRBAC(w, r, authz.PermRouteManage, routeNS, "route.create", aliasURI); !allowed {
+			return
 		}
 		sideEffect := req.SideEffect
 		if sideEffect == "" {
@@ -1313,8 +1373,10 @@ func (a *Application) Handler() http.Handler {
 	})
 
 	mux.HandleFunc("PATCH /v1/routes", func(w http.ResponseWriter, r *http.Request) {
-		if !a.authorizeAdmin(w, r) {
-			return
+		if a.Authz != nil && a.Authz.Enabled() {
+			if _, ok := a.authorizeRole(w, r, authz.PermRouteManage); !ok {
+				return
+			}
 		}
 		if a.rejectIfReadOnly(w) {
 			return
@@ -1328,12 +1390,21 @@ func (a *Application) Handler() http.Handler {
 		if !decodeStrictJSON(w, r, 1<<20, &req, false) {
 			return
 		}
+		cur, exists := a.Store.GetRoute(strings.TrimSpace(req.AliasURI))
+		if !exists {
+			writeJSON(w, http.StatusNotFound, map[string]any{"error": "route not found"})
+			return
+		}
+		p, allowed := a.authorizeRBAC(w, r, authz.PermRouteManage, authz.ExtractNamespace(cur.ToolName), "route.update", cur.AliasURI)
+		if !allowed {
+			return
+		}
 		rt, err := a.Router.UpdateRoutePolicy(r.Context(), strings.TrimSpace(req.AliasURI), strings.TrimSpace(req.Mode), req.CanaryWeight, req.CandidateHash)
 		if err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 			return
 		}
-		a.recordAudit(a.callerPrincipal(r), authz.ExtractNamespace(rt.ToolName), "route.update", rt.AliasURI, "allowed", map[string]any{
+		a.recordAudit(p, authz.ExtractNamespace(rt.ToolName), "route.update", rt.AliasURI, "allowed", map[string]any{
 			"mode":          rt.Mode,
 			"canary_weight": rt.CanaryWeight,
 		})
@@ -1341,8 +1412,10 @@ func (a *Application) Handler() http.Handler {
 	})
 
 	mux.HandleFunc("DELETE /v1/routes", func(w http.ResponseWriter, r *http.Request) {
-		if !a.authorizeAdmin(w, r) {
-			return
+		if a.Authz != nil && a.Authz.Enabled() {
+			if _, ok := a.authorizeRole(w, r, authz.PermRouteManage); !ok {
+				return
+			}
 		}
 		if a.rejectIfReadOnly(w) {
 			return
@@ -1357,11 +1430,15 @@ func (a *Application) Handler() http.Handler {
 			writeJSON(w, http.StatusNotFound, map[string]any{"error": "route not found"})
 			return
 		}
+		p, allowed := a.authorizeRBAC(w, r, authz.PermRouteManage, authz.ExtractNamespace(cur.ToolName), "route.delete", aliasURI)
+		if !allowed {
+			return
+		}
 		if err := a.Router.DeleteRoute(r.Context(), aliasURI); err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 			return
 		}
-		a.recordAudit(a.callerPrincipal(r), authz.ExtractNamespace(cur.ToolName), "route.delete", aliasURI, "allowed", nil)
+		a.recordAudit(p, authz.ExtractNamespace(cur.ToolName), "route.delete", aliasURI, "allowed", nil)
 		writeJSON(w, http.StatusOK, map[string]any{"status": "deleted", "alias_uri": aliasURI})
 	})
 
@@ -1390,11 +1467,16 @@ func (a *Application) Handler() http.Handler {
 	})
 
 	mux.HandleFunc("POST /v1/skills", func(w http.ResponseWriter, r *http.Request) {
-		if !a.authorizeAdmin(w, r) {
-			return
-		}
 		if a.rejectIfReadOnly(w) {
 			return
+		}
+		var caller authz.Principal
+		if a.Authz != nil && a.Authz.Enabled() {
+			var ok bool
+			caller, ok = a.authorizeRole(w, r, authz.PermRouteManage)
+			if !ok {
+				return
+			}
 		}
 		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 		var sk v1.SkillSpec
@@ -1405,6 +1487,22 @@ func (a *Application) Handler() http.Handler {
 		if strings.TrimSpace(sk.Name) == "" || strings.TrimSpace(sk.Name) != sk.Name || strings.ContainsAny(sk.Name, "/\\?#") {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid skill name (cannot be empty or contain /, \\, ?, #)"})
 			return
+		}
+		if a.Authz != nil && a.Authz.Enabled() {
+			skNS := authz.ExtractNamespace(sk.Name)
+			p, ok := a.authorizeRBAC(w, r, authz.PermRouteManage, skNS, "skill.create", sk.Name)
+			if !ok {
+				return
+			}
+			caller = p
+			for _, n := range sk.Nodes {
+				refNS := authz.ExtractNamespace(n.ToolRef)
+				if !authz.HasNamespaceAccess(caller, refNS) {
+					a.recordAudit(caller, refNS, "skill.create", sk.Name, "denied", map[string]any{"node": n.ID, "tool_ref": n.ToolRef})
+					writeJSON(w, http.StatusForbidden, map[string]any{"error": fmt.Sprintf("%s: no access to tool namespace %q", authz.ErrForbidden.Error(), refNS)})
+					return
+				}
+			}
 		}
 		if _, err := runtime.ValidateSkillDAG(sk); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
@@ -1425,38 +1523,79 @@ func (a *Application) Handler() http.Handler {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 			return
 		}
+		if a.Authz != nil && a.Authz.Enabled() {
+			a.recordAudit(caller, authz.ExtractNamespace(sk.Name), "skill.create", sk.Name, "allowed", nil)
+		}
 		writeJSON(w, http.StatusCreated, sk)
 	})
 
 	mux.HandleFunc("DELETE /v1/skills/{name}", func(w http.ResponseWriter, r *http.Request) {
-		if !a.authorizeAdmin(w, r) {
-			return
-		}
 		if a.rejectIfReadOnly(w) {
 			return
+		}
+		var caller authz.Principal
+		if a.Authz != nil && a.Authz.Enabled() {
+			var ok bool
+			caller, ok = a.authorizeRole(w, r, authz.PermRouteManage)
+			if !ok {
+				return
+			}
 		}
 		name := r.PathValue("name")
 		if _, ok := a.Store.GetSkill(name); !ok {
 			writeJSON(w, http.StatusNotFound, map[string]any{"error": "skill not found"})
 			return
 		}
+		ns := authz.ExtractNamespace(name)
+		if a.Authz != nil && a.Authz.Enabled() {
+			p, ok := a.authorizeRBAC(w, r, authz.PermRouteManage, ns, "skill.delete", name)
+			if !ok {
+				return
+			}
+			caller = p
+		}
 		if err := a.Store.DeleteSkill(name); err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 			return
 		}
-		a.recordAudit(a.callerPrincipal(r), authz.DefaultNamespace, "skill.delete", name, "allowed", nil)
+		if a.Authz != nil && a.Authz.Enabled() {
+			a.recordAudit(caller, ns, "skill.delete", name, "allowed", nil)
+		} else {
+			a.recordAudit(a.callerPrincipal(r), ns, "skill.delete", name, "allowed", nil)
+		}
 		writeJSON(w, http.StatusOK, map[string]any{"status": "deleted", "name": name})
 	})
 
 	mux.HandleFunc("POST /v1/skills/{name}/execute", func(w http.ResponseWriter, r *http.Request) {
-		if !a.authorizeAdmin(w, r) {
-			return
+		var caller authz.Principal
+		if a.Authz != nil && a.Authz.Enabled() {
+			var ok bool
+			caller, ok = a.authorizeRole(w, r, authz.PermRouteManage)
+			if !ok {
+				return
+			}
 		}
 		name := r.PathValue("name")
 		sk, ok := a.Store.GetSkill(name)
 		if !ok {
 			writeJSON(w, http.StatusNotFound, map[string]any{"error": "skill not found"})
 			return
+		}
+		if a.Authz != nil && a.Authz.Enabled() {
+			skNS := authz.ExtractNamespace(sk.Name)
+			p, ok := a.authorizeRBAC(w, r, authz.PermRouteManage, skNS, "skill.execute", sk.Name)
+			if !ok {
+				return
+			}
+			caller = p
+			for _, n := range sk.Nodes {
+				refNS := authz.ExtractNamespace(n.ToolRef)
+				if !authz.HasNamespaceAccess(caller, refNS) {
+					a.recordAudit(caller, refNS, "skill.execute", sk.Name, "denied", map[string]any{"node": n.ID, "tool_ref": n.ToolRef})
+					writeJSON(w, http.StatusForbidden, map[string]any{"error": fmt.Sprintf("%s: no access to tool namespace %q", authz.ErrForbidden.Error(), refNS)})
+					return
+				}
+			}
 		}
 		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 		var input map[string]any
@@ -1584,11 +1723,17 @@ func (a *Application) Handler() http.Handler {
 					runs = append(runs, rn)
 				}
 			}
+			var polLogs []policy.DispatchLog
+			var polStats policy.EngineStats
+			if authz.HasPermission(p, authz.PermPolicyRead) && authz.HasNamespaceAccess(p, authz.DefaultNamespace) {
+				polLogs = a.Policy.Logs()
+				polStats = a.Policy.Stats()
+			}
 			writeJSON(w, http.StatusOK, map[string]any{
 				"snapshots":      snaps,
 				"evolution_runs": runs,
-				"policy_logs":    a.Policy.Logs(),
-				"policy_stats":   a.Policy.Stats(),
+				"policy_logs":    polLogs,
+				"policy_stats":   polStats,
 			})
 			return
 		}
@@ -1601,8 +1746,10 @@ func (a *Application) Handler() http.Handler {
 	})
 
 	mux.HandleFunc("DELETE /v1/incidents/runs/{id}", func(w http.ResponseWriter, r *http.Request) {
-		if !a.authorizeAdmin(w, r) {
-			return
+		if a.Authz != nil && a.Authz.Enabled() {
+			if _, ok := a.authorizeRole(w, r, authz.PermRouteManage); !ok {
+				return
+			}
 		}
 		if a.rejectIfReadOnly(w) {
 			return
@@ -1613,20 +1760,28 @@ func (a *Application) Handler() http.Handler {
 			writeJSON(w, http.StatusNotFound, map[string]any{"error": "evolution run not found"})
 			return
 		}
+		p, allowed := a.authorizeRBAC(w, r, authz.PermRouteManage, authz.ExtractNamespace(run.ToolName), "incident.run.delete", id)
+		if !allowed {
+			return
+		}
 		if err := a.Store.DeleteEvolutionRun(id); err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 			return
 		}
 		if strings.EqualFold(r.URL.Query().Get("delete_snapshot"), "true") && run.SnapshotID != "" {
-			_ = a.Store.DeleteSnapshot(run.SnapshotID)
+			if snap, sOK := a.Store.GetSnapshot(run.SnapshotID); sOK && (!a.Authz.Enabled() || authz.HasNamespaceAccess(p, authz.ExtractNamespace(snap.ToolName))) {
+				_ = a.Store.DeleteSnapshot(run.SnapshotID)
+			}
 		}
-		a.recordAudit(a.callerPrincipal(r), authz.ExtractNamespace(run.ToolName), "incident.run.delete", id, "allowed", nil)
+		a.recordAudit(p, authz.ExtractNamespace(run.ToolName), "incident.run.delete", id, "allowed", nil)
 		writeJSON(w, http.StatusOK, map[string]any{"status": "deleted", "run_id": id})
 	})
 
 	mux.HandleFunc("DELETE /v1/incidents/snapshots/{id}", func(w http.ResponseWriter, r *http.Request) {
-		if !a.authorizeAdmin(w, r) {
-			return
+		if a.Authz != nil && a.Authz.Enabled() {
+			if _, ok := a.authorizeRole(w, r, authz.PermRouteManage); !ok {
+				return
+			}
 		}
 		if a.rejectIfReadOnly(w) {
 			return
@@ -1637,11 +1792,15 @@ func (a *Application) Handler() http.Handler {
 			writeJSON(w, http.StatusNotFound, map[string]any{"error": "snapshot not found"})
 			return
 		}
+		p, allowed := a.authorizeRBAC(w, r, authz.PermRouteManage, authz.ExtractNamespace(snap.ToolName), "incident.snapshot.delete", id)
+		if !allowed {
+			return
+		}
 		if err := a.Store.DeleteSnapshot(id); err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 			return
 		}
-		a.recordAudit(a.callerPrincipal(r), authz.ExtractNamespace(snap.ToolName), "incident.snapshot.delete", id, "allowed", nil)
+		a.recordAudit(p, authz.ExtractNamespace(snap.ToolName), "incident.snapshot.delete", id, "allowed", nil)
 		writeJSON(w, http.StatusOK, map[string]any{"status": "deleted", "incident_id": id})
 	})
 
@@ -1836,15 +1995,23 @@ func (a *Application) Handler() http.Handler {
 	})
 
 	mux.HandleFunc("POST /v1/vcr", func(w http.ResponseWriter, r *http.Request) {
-		if !a.authorizeAdmin(w, r) {
-			return
-		}
 		if a.rejectIfReadOnly(w) {
 			return
+		}
+		if a.Authz != nil && a.Authz.Enabled() {
+			if _, ok := a.authorizeRole(w, r, authz.PermRouteManage); !ok {
+				return
+			}
 		}
 		var c v1.VCRCassette
 		if !decodeStrictJSON(w, r, 2<<20, &c, false) {
 			return
+		}
+		if a.Authz != nil && a.Authz.Enabled() {
+			ns := authz.ExtractNamespace(c.ToolName)
+			if _, ok := a.authorizeRBAC(w, r, authz.PermRouteManage, ns, "vcr.create", c.Key); !ok {
+				return
+			}
 		}
 		if strings.TrimSpace(c.Key) == "" {
 			if strings.TrimSpace(c.Method) != "" && strings.TrimSpace(c.URL) != "" {
@@ -1900,16 +2067,31 @@ func (a *Application) Handler() http.Handler {
 	})
 
 	mux.HandleFunc("DELETE /v1/vcr", func(w http.ResponseWriter, r *http.Request) {
-		if !a.authorizeAdmin(w, r) {
-			return
-		}
 		if a.rejectIfReadOnly(w) {
 			return
+		}
+		if a.Authz != nil && a.Authz.Enabled() {
+			if _, ok := a.authorizeRole(w, r, authz.PermRouteManage); !ok {
+				return
+			}
 		}
 		key := strings.TrimSpace(r.URL.Query().Get("key"))
 		if key == "" {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "query parameter key is required"})
 			return
+		}
+		if a.Authz != nil && a.Authz.Enabled() {
+			ns := authz.DefaultNamespace
+			redKey := telemetry.NewRedactor().RedactString(key)
+			for _, item := range a.VCR.ListCassettes() {
+				if item.Key == key || item.Key == redKey {
+					ns = authz.ExtractNamespace(item.ToolName)
+					break
+				}
+			}
+			if _, ok := a.authorizeRBAC(w, r, authz.PermRouteManage, ns, "vcr.delete", key); !ok {
+				return
+			}
 		}
 		if err := a.VCR.Delete(key); err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
@@ -2030,19 +2212,26 @@ func (a *Application) Handler() http.Handler {
 				}
 			}
 		default: // promote_write_tool
+			canRollout := false
 			if ap.TargetHash != "" && !hasOtherPendingApproval(a.Store, ap.TargetHash, ap.ID) {
-				if rec, exists := a.Store.GetArtifact(ap.TargetHash); exists && rec.State == model.ArtifactTesting {
-					att := &v1.Attestation{
-						ContentHash: ap.TargetHash,
-						Stage:       "write_tool_approval",
-						Verdict:     "approved",
-						Summary:     "non_idempotent write tool approved by " + reviewer,
-						IssuedBy:    reviewer,
+				if rec, exists := a.Store.GetArtifact(ap.TargetHash); exists {
+					if rec.State == model.ArtifactTesting {
+						att := &v1.Attestation{
+							ContentHash: ap.TargetHash,
+							Stage:       "write_tool_approval",
+							Verdict:     "approved",
+							Summary:     "non_idempotent write tool approved by " + reviewer,
+							IssuedBy:    reviewer,
+						}
+						if _, routeErr = a.Ledger.TransitionWithAttestation(r.Context(), ap.TargetHash, model.ArtifactActive, att, nil); routeErr == nil {
+							canRollout = true
+						}
+					} else if rec.State == model.ArtifactActive {
+						canRollout = true
 					}
-					_, routeErr = a.Ledger.TransitionWithAttestation(r.Context(), ap.TargetHash, model.ArtifactActive, att, nil)
 				}
 			}
-			if routeErr == nil && ap.AliasURI != "" {
+			if routeErr == nil && canRollout && ap.AliasURI != "" {
 				primaryHealthy := true
 				if curRt, found := a.Store.GetRoute(ap.AliasURI); found {
 					if pRec, exists := a.Store.GetArtifact(curRt.PrimaryHash); exists && pRec.State != model.ArtifactActive {
@@ -2169,8 +2358,10 @@ func (a *Application) Handler() http.Handler {
 	})
 
 	mux.HandleFunc("DELETE /v1/approvals/{id}", func(w http.ResponseWriter, r *http.Request) {
-		if !a.authorizeAdmin(w, r) {
-			return
+		if a.Authz != nil && a.Authz.Enabled() {
+			if _, ok := a.authorizeRole(w, r, authz.PermRouteManage); !ok {
+				return
+			}
 		}
 		if a.rejectIfReadOnly(w) {
 			return
@@ -2181,17 +2372,39 @@ func (a *Application) Handler() http.Handler {
 			writeJSON(w, http.StatusNotFound, map[string]any{"error": "approval not found"})
 			return
 		}
+		p, allowed := a.authorizeRBAC(w, r, authz.PermRouteManage, authz.ExtractNamespace(ap.ToolName), "approval.delete", id)
+		if !allowed {
+			return
+		}
+		// 防绕过 D5：严禁非 super_admin 删除待审批工单
+		isSuperAdmin := false
+		for _, r := range p.Roles {
+			if r == authz.RoleSuperAdmin {
+				isSuperAdmin = true
+				break
+			}
+		}
+		if a.Authz != nil && a.Authz.Enabled() && ap.Status == "pending" && !isSuperAdmin {
+			a.recordAudit(p, authz.ExtractNamespace(ap.ToolName), "approval.delete", id, "denied", map[string]any{"reason": "cannot delete pending approval"})
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": "cannot delete pending approval without super_admin role"})
+			return
+		}
 		if err := a.Store.DeleteApproval(id); err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 			return
 		}
-		a.recordAudit(a.callerPrincipal(r), authz.ExtractNamespace(ap.ToolName), "approval.delete", id, "allowed", nil)
+		a.recordAudit(p, authz.ExtractNamespace(ap.ToolName), "approval.delete", id, "allowed", nil)
 		writeJSON(w, http.StatusOK, map[string]any{"status": "deleted", "id": id})
 	})
 
 	mux.HandleFunc("POST /v1/routes/unquarantine", func(w http.ResponseWriter, r *http.Request) {
 		if a.rejectIfReadOnly(w) {
 			return
+		}
+		if a.Authz != nil && a.Authz.Enabled() {
+			if _, ok := a.authorizeRole(w, r, authz.PermApprovalRelease); !ok {
+				return
+			}
 		}
 		var req struct {
 			AliasURI   string `json:"alias_uri"`
@@ -2213,11 +2426,22 @@ func (a *Application) Handler() http.Handler {
 			return
 		}
 		approver := p.ID
-		if !a.Authz.Enabled() && strings.TrimSpace(req.Approver) != "" {
+		if (a.Authz == nil || !a.Authz.Enabled()) && strings.TrimSpace(req.Approver) != "" {
 			approver = strings.TrimSpace(req.Approver)
 		}
 		a.approvalMu.Lock()
 		defer a.approvalMu.Unlock()
+		// SoD：检查待审批 unquarantine 工单不可自提自批
+		if a.Authz != nil && a.Authz.Enabled() {
+			for _, ap := range a.Store.ListApprovals() {
+				if ap.Status == "pending" && ap.Action == "unquarantine" && ap.AliasURI == req.AliasURI &&
+					ap.RequestedBy != "" && strings.EqualFold(ap.RequestedBy, p.ID) {
+					a.recordAudit(p, routeNS, "route.unquarantine", req.AliasURI, "denied", map[string]any{"reason": "self-approval forbidden (SoD)"})
+					writeJSON(w, http.StatusForbidden, map[string]any{"error": "self-approval is forbidden (segregation of duties)"})
+					return
+				}
+			}
+		}
 		rt, err := a.Router.Unquarantine(r.Context(), req.AliasURI, req.TargetHash, approver, req.Reason)
 		if err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
@@ -2228,11 +2452,10 @@ func (a *Application) Handler() http.Handler {
 			"approver":    approver,
 			"reason":      req.Reason,
 		})
-		// 联动记录人工解封审计与关闭关联待审批单（精确校验 TargetHash 防止误关其他哈希工单）
+		// 精确关闭匹配 rt.PrimaryHash 的 pending unquarantine 工单（防止 req.TargetHash=="" 误关他哈希工单）
 		now := time.Now().UTC()
 		for _, ap := range a.Store.ListApprovals() {
-			if ap.Status == "pending" && ap.Action == "unquarantine" && ap.AliasURI == req.AliasURI &&
-				(req.TargetHash == "" || ap.TargetHash == req.TargetHash) {
+			if ap.Status == "pending" && ap.Action == "unquarantine" && ap.AliasURI == req.AliasURI && ap.TargetHash == rt.PrimaryHash {
 				ap.Status = "approved"
 				ap.ReviewedBy = approver
 				ap.Comment = req.Reason
@@ -2329,22 +2552,43 @@ func (a *Application) Handler() http.Handler {
 	})
 
 	mux.HandleFunc("DELETE /v1/outbox/{id}", func(w http.ResponseWriter, r *http.Request) {
-		if !a.authorizeAdmin(w, r) {
-			return
-		}
 		if a.rejectIfReadOnly(w) {
 			return
 		}
+		var caller authz.Principal
+		if a.Authz != nil && a.Authz.Enabled() {
+			var ok bool
+			caller, ok = a.authorizeRole(w, r, authz.PermRouteManage)
+			if !ok {
+				return
+			}
+		}
 		id := r.PathValue("id")
-		if _, ok := a.Store.GetOutbox(id); !ok {
+		cur, ok := a.Store.GetOutbox(id)
+		if !ok {
 			writeJSON(w, http.StatusNotFound, map[string]any{"error": "outbox event not found"})
 			return
+		}
+		evNS := authz.DefaultNamespace
+		if tn, ok := cur.Event.Data["tool_name"].(string); ok && tn != "" {
+			evNS = authz.ExtractNamespace(tn)
+		}
+		if a.Authz != nil && a.Authz.Enabled() {
+			p, ok := a.authorizeRBAC(w, r, authz.PermRouteManage, evNS, "outbox.delete", id)
+			if !ok {
+				return
+			}
+			caller = p
 		}
 		if err := a.Store.DeleteOutbox(id); err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 			return
 		}
-		a.recordAudit(a.callerPrincipal(r), authz.DefaultNamespace, "outbox.delete", id, "allowed", nil)
+		if a.Authz != nil && a.Authz.Enabled() {
+			a.recordAudit(caller, evNS, "outbox.delete", id, "allowed", nil)
+		} else {
+			a.recordAudit(a.callerPrincipal(r), evNS, "outbox.delete", id, "allowed", nil)
+		}
 		writeJSON(w, http.StatusOK, map[string]any{"status": "deleted", "event_id": id})
 	})
 
@@ -2379,7 +2623,15 @@ func (a *Application) Handler() http.Handler {
 	mux.Handle("/mcp", a.wrapMCPAuth(a.MCP))
 	mux.HandleFunc("GET /mcp/sse", a.wrapMCPAuthFunc(a.MCP.ServeLegacySSE))
 
-	mux.HandleFunc("GET /metrics", a.Metrics.PrometheusHandler(a.refreshRuntimeGauges))
+	promHandler := a.Metrics.PrometheusHandler(a.refreshRuntimeGauges)
+	mux.HandleFunc("GET /metrics", func(w http.ResponseWriter, r *http.Request) {
+		if a.Authz != nil && a.Authz.Enabled() && !a.Authz.DevMode() {
+			if _, ok := a.authorizeRole(w, r, authz.PermAuditRead); !ok {
+				return
+			}
+		}
+		promHandler(w, r)
+	})
 	mux.HandleFunc("GET /v1/observability/traces", func(w http.ResponseWriter, r *http.Request) {
 		if _, ok := a.authorizeRBAC(w, r, authz.PermAuditRead, authz.DefaultNamespace, "observability.traces", "traces"); !ok {
 			return
@@ -2665,7 +2917,9 @@ func hasOtherPendingApproval(st store.Store, targetHash, excludeID string) bool 
 		if ap.ID == excludeID {
 			continue
 		}
-		if ap.TargetHash == targetHash && ap.Status == "pending" && (ap.Action == "approve_security_manifest" || ap.Action == "promote_write_tool") {
+		// 同时拦截 pending 和 rejected 阻断工单，防止拒审后被另一角色绕过 D5 上线
+		if ap.TargetHash == targetHash && (ap.Status == "pending" || ap.Status == "rejected") &&
+			(ap.Action == "approve_security_manifest" || ap.Action == "promote_write_tool") {
 			return true
 		}
 	}

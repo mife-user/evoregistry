@@ -276,8 +276,8 @@ flowchart TB
 - [x] **H1-03** `✅ 已完成 (2026-12-19)`：`removeTempDirBestEffort` 显式跳过 `os.ModeSymlink`；`readLimitedFile` 升级 `os.OpenRoot`/`O_NOFOLLOW`；实现跨平台进程树强杀（Unix `Setpgid` + 负 PID `SIGKILL` / Windows Job Object）；修复相对 `WorkBaseDir` 双拼与保留设备名/环境变量黑名单（解决 `P0-07`, `P0-09`, `P1-16`, `P2-03`）
 - [x] **H1-04** `✅ 已完成 (2026-12-19)`：`model.ValidateMutationLocks` 锁定 `Entrypoint`/`Name`/`ParentHash` 并归一化 `ActorRole`；修复 `ValidateAliasRef` `sha512:`；`python_ast.go` 改为作用域栈分析、阻断 `from os import *`/`[eval][0]`/`sys.modules` 等 4 类绕过，非 `dev` 模式无 Python 时 Fail-Closed（解决 `P0-08`, `P2-04`）
 - [x] **H1-05** `✅ 已完成 (2026-12-19)`：容器/MicroVM 生产态默认开启 `RequireIsolatedNetwork=true` 与 `--internal` 校验；补齐 `SandboxService` 容器配置透传与 `--env-file` 令牌保护；Wasmtime `/workspace/code` 只读与载荷上限、Firecracker 快照网络隔离校验（解决 `P0-10`, `P1-15`, `P1-17`）
-- [-] **H1-06** `🚧 进行中`：非 `dev` 模式无 `AdminToken`/`RBACPrincipals` 启动 Fail-Closed；`LoadConfigFile` 不再静默继承 `dev`；将 `/mcp`、`/mcp/sse`、`/v1/skills`、`/v1/incidents`、`/v1/darwin/budget`、`/v1/events`、`/v1/outbox` 与集群 `CoreService` 纳入多租户 RBAC；生产态关闭 `/v1/demo/trigger-evolution` 与前置鉴权（解决 `P0-11`, `P1-24`）
-- [-] **H1-07** `🚧 进行中`：补齐 `promote`/`rollback`/`vcr`/`outbox replay`/`skills`/`policy/callbacks`/`traces` 命名空间隔离；审批/解封强制 SoD（`RequestedBy != p.ID`）、无条件绑死 `p.ID` 覆写 `ReviewedBy`/`CreatedBy`、核验 `TargetHash`、阻断未获批 `SecurityManifest`/`non_idempotent` 制品进入 `active`（解决 `P0-12`, `P1-19`）
+- [x] **H1-06** `✅ 已完成 (2026-12-19)`：非 `dev` 模式无 `AdminToken`/`RBACPrincipals` 启动 Fail-Closed；`LoadConfigFile` 不再静默继承 `dev`；将 `/mcp`、`/mcp/sse`、`/v1/skills`、`/v1/incidents`、`/v1/darwin/budget`、`/v1/events`、`/v1/outbox` 与集群 `CoreService` 纳入多租户 RBAC；生产态关闭 `/v1/demo/trigger-evolution` 与前置鉴权（解决 `P0-11`, `P1-24`）
+- [x] **H1-07** `✅ 已完成 (2026-12-19)`：补齐 `promote`/`rollback`/`vcr`/`outbox replay`/`skills`/`policy/callbacks`/`traces` 命名空间隔离；审批/解封强制 SoD（`RequestedBy != p.ID`）、无条件绑死 `p.ID` 覆写 `ReviewedBy`/`CreatedBy`、核验 `TargetHash`、阻断未获批 `SecurityManifest`/`non_idempotent` 制品进入 `active`（解决 `P0-12`, `P1-19`）
 - [ ] **H1-08** `⏳ 待启动`：分离 `PolicyWebhookSecret` 与 `EventBusWebhookSecret`；`RuntimeService /v1/execute` 校验账本 `active` 准入；动态订阅加限额/TTL/SSRF 防护；`WebhookBus` 加时间戳防重放与空密钥 Fail-Closed（解决 `P0-13`, `P1-20`, `P1-21`）
 - [ ] **H1-09** `⏳ 待启动`：修复 `policy/hmac.go` `math.MinInt64` 溢出；升级 `telemetry/redactor.go`（Base64 Bearer `+/=~`、`x-api-key`、URL userinfo/query、嵌套 JSON、`map[string]string`、PEM/JWT）与 `ParentCode` 脱敏；修复企微/Slack Markdown 注入（解决 `P0-15`, `P2-06`）
 - [ ] **H1-10** `⏳ 待启动`：修复控制台 `refreshAll()` 携带 `authHeaders()`、安全响应头（`X-Frame-Options: DENY`/`CSP`/`nosniff`）、`renderSkillDAG` 记忆化防环图卡死、展示完整审批上下文、`autocomplete="off"` 与 `canary_split` 枚举修正（解决 `P1-24`, `P2-09`）
@@ -290,7 +290,7 @@ flowchart TB
 - [ ] **H2-04** `⏳ 待启动`：`MemoryWALStore` 补充 `f.Sync()`、单事务 CRC32 原子帧与短写 `Truncate` 回滚；补齐全量读写深拷贝并替换 4MB `Scanner` 为有界流式读；保护 `dead_letter` 单调性（解决 `P0-04`, `P1-03`）
 - [ ] **H2-05** `⏳ 待启动`：改造 Outbox 租约接口引入 `ownerToken` 与 DB 服务端时钟 `NOW()`；`ledger.Service` 改为事务插入 Outbox 行时原子预占，消除 `SQLStore` 先 Claim 后 Insert 失效与跨副本误释租约（解决 `P0-05`）
 - [ ] **H2-06** `⏳ 待启动`：`clone.go` 补全全部引用类型并保留非 nil 空切片；`AuditLog` 关键写路径改用 `RecordErr()` 并加 `fsync`/偏移回滚、流式读与流式导出、解除 4MB 行死锁并支持全量磁盘验链（解决 `P1-04`, `P1-08`）
-- [ ] **H2-07** `⏳ 待启动`：`SQLStore` 演进 `*Context` 方法并透传 DB 读错误、修正 `PutApproval` 全列更新与状态 CAS、补齐 SQLite `foreign_keys` 与复合/部分索引；按决策结果推进 `CanonicalJSON` RFC 8785 规范化（解决 `P1-05`, `P1-07`）
+- [ ] **H2-07** `⏳ 待启动`：`SQLStore` 演进 `*Context` 方法并透传 DB 读错误、补充 `ListApprovalsErr`/`RecordAttestation` 消除 `RemoteStore` 吞错与 `ArtifactTesting` 重复回放、修正 `PutApproval` 全列更新与状态 CAS、补齐 SQLite `foreign_keys` 与复合/部分索引；按决策结果推进 `CanonicalJSON` RFC 8785 规范化（解决 `P1-05`, `P1-07`）
 
 ### Wave 3：高并发容错、自研解析器抗 DoS 与自治引擎闭环
 

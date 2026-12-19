@@ -275,7 +275,8 @@ func (s *CoreService) Handler() http.Handler {
 		}
 		tok := strings.TrimSpace(s.cfg.Config.AdminToken)
 		if tok == "" {
-			tok = s.cfg.InternalToken
+			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "admin_token not configured for public CoreService API (fail-closed)"})
+			return false
 		}
 		return authorizeBearer(w, r, tok, false)
 	}

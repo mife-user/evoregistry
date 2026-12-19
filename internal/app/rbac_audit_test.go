@@ -16,6 +16,7 @@ import (
 	"github.com/evoregistry/evoregistry/internal/model"
 	"github.com/evoregistry/evoregistry/internal/store"
 	v1 "github.com/evoregistry/evoregistry/pkg/api/v1"
+	"github.com/evoregistry/evoregistry/pkg/cloudevents"
 )
 
 func TestMultiTenantRBACApprovalAndAuditExport(t *testing.T) {
@@ -347,5 +348,62 @@ func TestCycle4FailClosedAuthSoDAndD5ApprovalGates(t *testing.T) {
 	})
 	if mcpListB.Code != http.StatusOK || strings.Contains(mcpListB.Body.String(), "tenant-a/tool:fx") {
 		t.Fatalf("MCP tools/list leaked tenant-a tool to view-b: %d %s", mcpListB.Code, mcpListB.Body.String())
+	}
+
+	// 8. 审查回归：伪造不存在的 parent_hash 拒绝 (400)；未审制品禁绑路由 (400)；非 super_admin 禁删 pending 审批 (403)；GET /metrics 非 dev 须鉴权 (401)
+	badParentArt := v2Art
+	badParentArt.ParentHash = "sha256:does-not-exist"
+	if r := doReq(http.MethodPost, "/v1/tools", "tok-dev-a", badParentArt); r.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for nonexistent parent_hash, got %d %s", r.Code, r.Body.String())
+	}
+	if r := doReq(http.MethodGet, "/metrics", "", nil); r.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for anonymous /metrics in production mode, got %d", r.Code)
+	}
+	_ = application.Store.PutApproval(v1.ApprovalRequest{
+		ID: "apr-pending-protect", ToolName: "tenant-a/tool:fx", Action: "approve_security_manifest", Status: "pending", RequestedBy: "dev-a",
+	})
+	if r := doReq(http.MethodDelete, "/v1/approvals/apr-pending-protect", "tok-rel-a", nil); r.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 when non-super_admin tries to delete pending approval, got %d", r.Code)
+	}
+
+	// 9. 非 dev 模式禁用 /v1/runtime/modes 演示开关；跨租户 Skill/VCR/Outbox 隔离
+	if r := doReq(http.MethodPost, "/v1/runtime/modes", "tok-rel-a", map[string]any{"demo_force_unsafe": true}); r.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for demo_force_unsafe in production mode, got %d %s", r.Code, r.Body.String())
+	}
+	if r := doReq(http.MethodPost, "/v1/runtime/modes", "tok-rel-a", map[string]any{"demo_upstream_v2": true}); r.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for demo_upstream_v2 in production mode, got %d %s", r.Code, r.Body.String())
+	}
+	crossSkill := map[string]any{
+		"name": "skill:tenant-a-cross",
+		"nodes": []map[string]any{
+			{"id": "n1", "tool_ref": "tenant-b/tool:secret@stable"},
+		},
+	}
+	if r := doReq(http.MethodPost, "/v1/skills", "tok-rel-a", crossSkill); r.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for cross-tenant skill node ref, got %d %s", r.Code, r.Body.String())
+	}
+	if r := doReq(http.MethodPost, "/v1/vcr", "tok-rel-a", map[string]any{
+		"key": "GET https://api.example.com/b", "method": "GET", "url": "https://api.example.com/b", "tool_name": "tenant-b/tool:secret", "status_code": 200,
+	}); r.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for cross-tenant VCR create, got %d %s", r.Code, r.Body.String())
+	}
+	if err := application.VCR.RecordCassetteErr("GET https://api.example.com/b-del", "tenant-b/tool:secret", "", v1.HTTPExchange{RequestMethod: "GET", RequestURL: "https://api.example.com/b-del", ResponseStatus: 200}, nil, []byte("ok")); err != nil {
+		t.Fatal(err)
+	}
+	if r := doReq(http.MethodDelete, "/v1/vcr?key=GET+https%3A%2F%2Fapi.example.com%2Fb-del", "tok-rel-a", nil); r.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for cross-tenant VCR delete, got %d %s", r.Code, r.Body.String())
+	}
+	evtB := cloudevents.NewEvent("io.evoregistry.test", "evoregistry://test", "tenant-b/tool:secret", map[string]any{"tool_name": "tenant-b/tool:secret"})
+	probeArt := v1.ToolArtifact{
+		Name:        "tenant-b/tool:secret",
+		ContentHash: "sha256:tenant-b-outbox-probe",
+		ActorRole:   v1.ActorHuman,
+		CreatedBy:   "dev-b",
+	}
+	if err := application.Store.PutArtifact(store.ArtifactRecord{Artifact: probeArt, State: model.ArtifactPendingAudit}, &evtB); err != nil {
+		t.Fatal(err)
+	}
+	if r := doReq(http.MethodDelete, "/v1/outbox/"+evtB.ID, "tok-rel-a", nil); r.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for cross-tenant outbox delete, got %d %s", r.Code, r.Body.String())
 	}
 }

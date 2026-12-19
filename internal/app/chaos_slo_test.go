@@ -225,6 +225,7 @@ func TestChaosAuditChainAndMetricsUnderConcurrentLoad(t *testing.T) {
 					req.Header.Set("Authorization", "Bearer tok-dev-a")
 				default:
 					req = httptest.NewRequest(http.MethodGet, "/metrics", nil)
+					req.Header.Set("Authorization", "Bearer tok-sec-a")
 				}
 				rec := httptest.NewRecorder()
 				h.ServeHTTP(rec, req)
@@ -244,8 +245,16 @@ func TestChaosAuditChainAndMetricsUnderConcurrentLoad(t *testing.T) {
 	if !ok || err != nil {
 		t.Fatalf("audit hash chain corrupted under concurrent chaos load: ok=%v broken=%d err=%v", ok, broken, err)
 	}
-	// 确认 /metrics 输出有效 Prometheus 格式
+	// 确认生产模式下匿名访问 /metrics 返回 401
+	anonMReq := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+	anonMRec := httptest.NewRecorder()
+	h.ServeHTTP(anonMRec, anonMReq)
+	if anonMRec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected anonymous /metrics 401 in production mode, got %d", anonMRec.Code)
+	}
+	// 确认授权主体访问 /metrics 输出有效 Prometheus 格式
 	mReq := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+	mReq.Header.Set("Authorization", "Bearer tok-sec-a")
 	mRec := httptest.NewRecorder()
 	h.ServeHTTP(mRec, mReq)
 	if mRec.Code != http.StatusOK || !strings.Contains(mRec.Body.String(), "evoregistry_http_requests_total") {

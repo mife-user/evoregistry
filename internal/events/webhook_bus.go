@@ -107,12 +107,15 @@ func NewWebhookBus(cfg WebhookConfig) (*WebhookBus, error) {
 	if maxSkew <= 0 {
 		maxSkew = defaultMaxTimestampSkew
 	}
+	if dedup < maxSkew+10*time.Second {
+		dedup = maxSkew + 10*time.Second
+	}
 	maxEndpoints := cfg.MaxEndpoints
 	if maxEndpoints <= 0 {
 		maxEndpoints = defaultMaxEndpoints
 	}
-	client := cfg.HTTPClient
-	if client == nil {
+	var client *http.Client
+	if cfg.HTTPClient == nil {
 		tr := http.DefaultTransport.(*http.Transport).Clone()
 		if cfg.BlockPrivateIPs || cfg.BlockLinkLocal {
 			tr.Proxy = nil // 严禁通过环境 HTTP_PROXY/HTTPS_PROXY 绕过 SSRF 拨号守卫
@@ -126,15 +129,39 @@ func NewWebhookBus(cfg WebhookConfig) (*WebhookBus, error) {
 				return http.ErrUseLastResponse
 			},
 		}
+	} else {
+		cp := *cfg.HTTPClient
+		cp.CheckRedirect = func(_ *http.Request, _ []*http.Request) error {
+			return http.ErrUseLastResponse
+		}
+		if cfg.BlockPrivateIPs || cfg.BlockLinkLocal {
+			if cp.Transport == nil {
+				tr := http.DefaultTransport.(*http.Transport).Clone()
+				tr.Proxy = nil
+				dialer := &net.Dialer{Timeout: defaultWebhookExpiry}
+				tr.DialContext = netsec.NewSafeDialContextWithLookup(dialer, !cfg.BlockPrivateIPs, cfg.BlockLinkLocal, nil)
+				cp.Transport = tr
+			} else if tr, ok := cp.Transport.(*http.Transport); ok {
+				trClone := tr.Clone()
+				trClone.Proxy = nil
+				dialer := &net.Dialer{Timeout: defaultWebhookExpiry}
+				trClone.DialContext = netsec.NewSafeDialContextWithLookup(dialer, !cfg.BlockPrivateIPs, cfg.BlockLinkLocal, nil)
+				cp.Transport = trClone
+			}
+		}
+		client = &cp
 	}
 
 	validEps := make([]WebhookEndpoint, 0, len(cfg.Endpoints))
 	for _, ep := range cfg.Endpoints {
+		ep.URL = strings.TrimSpace(ep.URL)
 		if _, err := validateWebhookEndpointURL(ep.URL, cfg.BlockPrivateIPs, cfg.BlockLinkLocal); err != nil {
 			return nil, err
 		}
 		if ep.Timeout <= 0 {
 			ep.Timeout = defaultWebhookExpiry
+		} else if ep.Timeout > 60*time.Second {
+			ep.Timeout = 60 * time.Second
 		}
 		if ep.MaxRetries < 0 {
 			ep.MaxRetries = 0
@@ -185,11 +212,14 @@ func (b *WebhookBus) NodeID() string { return b.nodeID }
 
 // AddEndpoint 动态注册或更新远端 Webhook 订阅端（按 URL 去重更新）。
 func (b *WebhookBus) AddEndpoint(ep WebhookEndpoint) error {
+	ep.URL = strings.TrimSpace(ep.URL)
 	if _, err := validateWebhookEndpointURL(ep.URL, b.blockPrivateIPs, b.blockLinkLocal); err != nil {
 		return err
 	}
 	if ep.Timeout <= 0 {
 		ep.Timeout = defaultWebhookExpiry
+	} else if ep.Timeout > 60*time.Second {
+		ep.Timeout = 60 * time.Second
 	}
 	if ep.MaxRetries < 0 {
 		ep.MaxRetries = 0
@@ -199,6 +229,9 @@ func (b *WebhookBus) AddEndpoint(ep WebhookEndpoint) error {
 		ep.MaxRetries = maxEndpointRetries
 	}
 	now := time.Now().UTC()
+	if !ep.ExpiresAt.IsZero() && !ep.ExpiresAt.After(now) {
+		return errors.New("webhook endpoint is already expired")
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.pruneExpiredEndpointsLocked(now)
@@ -226,11 +259,13 @@ func (b *WebhookBus) pruneExpiredEndpointsLocked(now time.Time) {
 		}
 		out = append(out, ep)
 	}
+	clear(b.endpoints[len(out):])
 	b.endpoints = out
 }
 
 // RemoveEndpoint 注销指定 URL 的远端 Webhook 订阅端。
 func (b *WebhookBus) RemoveEndpoint(targetURL string) {
+	targetURL = strings.TrimSpace(targetURL)
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	out := b.endpoints[:0]
@@ -239,10 +274,11 @@ func (b *WebhookBus) RemoveEndpoint(targetURL string) {
 			out = append(out, ep)
 		}
 	}
+	clear(b.endpoints[len(out):])
 	b.endpoints = out
 }
 
-// ListEndpoints 返回当前已注册的远端 Webhook 列表快照。
+// ListEndpoints 返回当前已注册的远端 Webhook 列表快照（脱敏 Secret）。
 func (b *WebhookBus) ListEndpoints() []WebhookEndpoint {
 	now := time.Now().UTC()
 	b.mu.Lock()
@@ -251,6 +287,7 @@ func (b *WebhookBus) ListEndpoints() []WebhookEndpoint {
 	out := make([]WebhookEndpoint, len(b.endpoints))
 	for i, ep := range b.endpoints {
 		cp := ep
+		cp.Secret = ""
 		cp.EventTypes = append([]string(nil), ep.EventTypes...)
 		out[i] = cp
 	}
@@ -435,7 +472,7 @@ func (b *WebhookBus) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		tsSec, err := strconv.ParseInt(tsHeader, 10, 64)
-		if err != nil {
+		if err != nil || strconv.FormatInt(tsSec, 10) != tsHeader {
 			writeHTTPJSON(w, http.StatusUnauthorized, map[string]any{"error": "invalid webhook timestamp"})
 			return
 		}
@@ -443,7 +480,17 @@ func (b *WebhookBus) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if maxSkew <= 0 {
 			maxSkew = defaultMaxTimestampSkew
 		}
-		if absInt64Diff(now.Unix(), tsSec) > uint64(maxSkew/time.Second) {
+		skewSec := absInt64Diff(now.Unix(), tsSec)
+		maxSkewSec := uint64(maxSkew / time.Second)
+		if skewSec > maxSkewSec+1 {
+			writeHTTPJSON(w, http.StatusUnauthorized, map[string]any{"error": "webhook timestamp skew exceeds limit"})
+			return
+		}
+		diff := now.Sub(time.Unix(tsSec, 0))
+		if diff < 0 {
+			diff = -diff
+		}
+		if diff > maxSkew {
 			writeHTTPJSON(w, http.StatusUnauthorized, map[string]any{"error": "webhook timestamp skew exceeds limit"})
 			return
 		}

@@ -278,9 +278,9 @@ flowchart TB
 - [x] **H1-05** `✅ 已完成 (2026-12-19)`：容器/MicroVM 生产态默认开启 `RequireIsolatedNetwork=true` 与 `--internal` 校验；补齐 `SandboxService` 容器配置透传与 `--env-file` 令牌保护；Wasmtime `/workspace/code` 只读与载荷上限、Firecracker 快照网络隔离校验（解决 `P0-10`, `P1-15`, `P1-17`）
 - [x] **H1-06** `✅ 已完成 (2026-12-19)`：非 `dev` 模式无 `AdminToken`/`RBACPrincipals` 启动 Fail-Closed；`LoadConfigFile` 不再静默继承 `dev`；将 `/mcp`、`/mcp/sse`、`/v1/skills`、`/v1/incidents`、`/v1/darwin/budget`、`/v1/events`、`/v1/outbox` 与集群 `CoreService` 纳入多租户 RBAC；生产态关闭 `/v1/demo/trigger-evolution` 与前置鉴权（解决 `P0-11`, `P1-24`）
 - [x] **H1-07** `✅ 已完成 (2026-12-19)`：补齐 `promote`/`rollback`/`vcr`/`outbox replay`/`skills`/`policy/callbacks`/`traces` 命名空间隔离；审批/解封强制 SoD（`RequestedBy != p.ID`）、无条件绑死 `p.ID` 覆写 `ReviewedBy`/`CreatedBy`、核验 `TargetHash`、阻断未获批 `SecurityManifest`/`non_idempotent` 制品进入 `active`（解决 `P0-12`, `P1-19`）
-- [-] **H1-08** `🚧 进行中`：分离 `PolicyWebhookSecret` 与 `EventBusWebhookSecret`；`RuntimeService /v1/execute` 校验账本 `active` 准入；动态订阅加限额/TTL/SSRF 防护；`WebhookBus` 加时间戳防重放与空密钥 Fail-Closed（解决 `P0-13`, `P1-20`, `P1-21`）
-- [-] **H1-09** `🚧 进行中`：修复 `policy/hmac.go` `math.MinInt64` 溢出；升级 `telemetry/redactor.go`（Base64 Bearer `+/=~`、`x-api-key`、URL userinfo/query、嵌套 JSON、`map[string]string`、PEM/JWT）与 `ParentCode` 脱敏；修复企微/Slack Markdown 注入（解决 `P0-15`, `P2-06`）
-- [-] **H1-10** `🚧 进行中`：修复控制台 `refreshAll()` 携带 `authHeaders()`、安全响应头（`X-Frame-Options: DENY`/`CSP`/`nosniff`）、`renderSkillDAG` 记忆化防环图卡死、展示完整审批上下文、`autocomplete="off"` 与 `canary_split` 枚举修正（解决 `P1-24`, `P2-09`）
+- [x] **H1-08** `✅ 已完成 (2026-12-19)`：分离 `PolicyWebhookSecret` 与 `EventBusWebhookSecret`；`RuntimeService /v1/execute` 校验账本 `active` 准入；动态订阅加限额/TTL/SSRF 防护；`WebhookBus` 加时间戳防重放与空密钥 Fail-Closed（解决 `P0-13`, `P1-20`, `P1-21`）
+- [x] **H1-09** `✅ 已完成 (2026-12-19)`：修复 `policy/hmac.go` `math.MinInt64` 溢出；升级 `telemetry/redactor.go`（Base64 Bearer `+/=~`、`x-api-key`、URL userinfo/query、嵌套 JSON、`map[string]string`、PEM/JWT）与 `ParentCode` 脱敏；修复企微/Slack Markdown 注入（解决 `P0-15`, `P2-06`）
+- [x] **H1-10** `✅ 已完成 (2026-12-19)`：修复控制台 `refreshAll()` 携带 `authHeaders()`、安全响应头（`X-Frame-Options: DENY`/`CSP`/`nosniff`）、`renderSkillDAG` 记忆化防环图卡死、展示完整审批上下文、`autocomplete="off"` 与 `canary_split` 枚举修正（解决 `P1-24`, `P2-09`）
 
 ### Wave 2：MySQL 级存储持久性、PG Wire 状态机与审计链硬化
 

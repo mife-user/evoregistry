@@ -812,7 +812,7 @@ func (a *Application) Handler() http.Handler {
 			w.Header().Set("X-Frame-Options", "DENY")
 			w.Header().Set("X-Content-Type-Options", "nosniff")
 			w.Header().Set("Referrer-Policy", "no-referrer")
-			w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'")
+			w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'; form-action 'self'")
 			_, _ = w.Write(console.IndexHTML)
 		})
 	}
@@ -2641,7 +2641,12 @@ func (a *Application) Handler() http.Handler {
 		writeJSON(w, http.StatusOK, map[string]any{"spans": a.Tracer.RecentSpans(50)})
 	})
 
-	return observability.HTTPMiddleware(a.Metrics, a.Tracer, mux)
+	secMux := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		mux.ServeHTTP(w, r)
+	})
+	return observability.HTTPMiddleware(a.Metrics, a.Tracer, secMux)
 }
 
 func (a *Application) refreshRuntimeGauges() {

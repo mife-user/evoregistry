@@ -99,6 +99,7 @@ func (customWebhookPlugin) Format(rule Rule, evt cloudevents.Event, deliveryID, 
 
 func escapeWeComMarkdown(s string) string {
 	r := strings.NewReplacer(
+		"\\", "\\\\",
 		"\r\n", " ",
 		"\r", " ",
 		"\n", " ",
@@ -107,8 +108,41 @@ func escapeWeComMarkdown(s string) string {
 		">", "&gt;",
 		"[", "\\[",
 		"]", "\\]",
+		"(", "\\(",
+		")", "\\)",
+		"*", "\\*",
+		"_", "\\_",
+		"~", "\\~",
 	)
 	return r.Replace(s)
+}
+
+func sanitizeMentionID(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '-' || r == '.' {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+func sanitizeSlackChannel(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" || hasControlChar(s) {
+		return ""
+	}
+	for _, r := range s {
+		if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '-' || r == '#' || r == '@' || r == '.') {
+			return ""
+		}
+	}
+	return s
 }
 
 func escapeSlackMrkdwn(s string) string {
@@ -152,12 +186,8 @@ func (wecomPlugin) Format(rule Rule, evt cloudevents.Event, deliveryID, callback
 	if len(rule.MentionedList) > 0 {
 		mentions := make([]string, 0, len(rule.MentionedList))
 		for _, m := range rule.MentionedList {
-			if mm := strings.TrimSpace(m); mm != "" {
-				// 仅保留安全字符，防止注入伪造 Markdown 或控制标签
-				mm = strings.NewReplacer("<", "", ">", "", "\r", "", "\n", "", "`", "").Replace(mm)
-				if mm != "" {
-					mentions = append(mentions, "<@"+mm+">")
-				}
+			if mm := sanitizeMentionID(m); mm != "" {
+				mentions = append(mentions, "<@"+mm+">")
 			}
 		}
 		if len(mentions) > 0 {
@@ -219,7 +249,7 @@ func (slackPlugin) Format(rule Rule, evt cloudevents.Event, deliveryID, callback
 		"text":   fallbackText,
 		"blocks": blocks,
 	}
-	if ch := strings.TrimSpace(rule.Channel); ch != "" {
+	if ch := sanitizeSlackChannel(rule.Channel); ch != "" {
 		payload["channel"] = ch
 	}
 	b, err := json.Marshal(payload)
@@ -283,7 +313,7 @@ func (pagerDutyPlugin) Format(rule Rule, evt cloudevents.Event, deliveryID, call
 
 func resolveAlertSeverity(rule Rule, evt cloudevents.Event) string {
 	if s := strings.ToLower(strings.TrimSpace(rule.Severity)); s != "" {
-		return s
+		return normalizePagerDutySeverity(s)
 	}
 	if strings.Contains(strings.ToLower(evt.Type), "quarantined") {
 		return "critical"

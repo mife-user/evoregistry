@@ -253,6 +253,7 @@ func TestLiveDeliveryHMACRetryAndSSRFGuards(t *testing.T) {
 	// 3. 双向异步回调：错误签名 -> 401
 	cbBody, _ := json.Marshal(CallbackRequest{
 		DeliveryID: receivedDelivery,
+		EventID:    evt.ID,
 		Action:     "audit_pass",
 		Summary:    "secops scan ok",
 	})
@@ -402,30 +403,54 @@ func TestH108H109PolicyHardening(t *testing.T) {
 		t.Fatalf("expected 200 for matching hash-bound callback, got %d %s", r.Code, r.Body.String())
 	}
 
-	// 4. WeCom / Slack Markdown 与 Slack 特殊标签注入转义
+	// 4. WeCom / Slack Markdown 与 Slack 特殊标签注入转义（含 Severity / MentionedList / Channel）
 	injectEvt := cloudevents.NewEvent(
 		cloudevents.EventEvolutionQuarantined,
 		"evoregistry://darwin",
 		"prod/tool:<!channel>`bad`\n[click](https://evil.example)",
 		map[string]any{"reason": "<!here> <https://evil.example|fake> `cmd`\n>spoof"},
 	)
-	wecomRaw, _, _, err := FormatPluginPayload(Rule{Plugin: "wecom", NamespacePattern: "prod/*"}, injectEvt, "dlv-esc", "")
+	wecomRaw, _, _, err := FormatPluginPayload(Rule{
+		Plugin:           "wecom",
+		NamespacePattern: "prod/*",
+		Severity:         "<!channel>critical",
+		MentionedList:    []string{"alice[evil](http://x)<!here>"},
+	}, injectEvt, "dlv-esc", "")
 	if err != nil {
 		t.Fatal(err)
 	}
 	var wecomMap map[string]any
 	_ = json.Unmarshal(wecomRaw, &wecomMap)
 	wecomMD := wecomMap["markdown"].(map[string]any)["content"].(string)
-	if strings.Contains(wecomMD, "<!channel>") || strings.Contains(wecomMD, "<!here>") || strings.Contains(wecomMD, "[click]") {
+	if strings.Contains(wecomMD, "<!channel>") || strings.Contains(wecomMD, "<!here>") || strings.Contains(wecomMD, "[click]") || strings.Contains(wecomMD, "[evil]") {
 		t.Fatalf("wecom markdown did not escape untrusted markup: %s", wecomMD)
 	}
 
-	slackRaw, _, _, err := FormatPluginPayload(Rule{Plugin: "slack", NamespacePattern: "prod/*"}, injectEvt, "dlv-esc", "")
+	slackRaw, _, _, err := FormatPluginPayload(Rule{
+		Plugin:           "slack",
+		NamespacePattern: "prod/*",
+		Severity:         "<!everyone>",
+		Channel:          "#ops\r\n<!channel>",
+	}, injectEvt, "dlv-esc", "")
 	if err != nil {
 		t.Fatal(err)
 	}
 	slackStr := string(slackRaw)
-	if strings.Contains(slackStr, "<!channel>") || strings.Contains(slackStr, "<!here>") || strings.Contains(slackStr, "<https://evil.example|fake>") {
+	if strings.Contains(slackStr, "<!channel>") || strings.Contains(slackStr, "<!here>") || strings.Contains(slackStr, "<!everyone>") || strings.Contains(slackStr, "<https://evil.example|fake>") {
 		t.Fatalf("slack mrkdwn did not escape untrusted tags: %s", slackStr)
+	}
+
+	// 5. 大写 SHA256: 前缀与缺失 event_id 必须拒绝
+	eng.RegisterPendingCallback(CallbackRecord{
+		DeliveryID: "dlv-upper-hash",
+		EventID:    "evt-upper",
+		Subject:    "SHA256:UPPERHASH",
+		Plugin:     "custom_webhook",
+	})
+	if r := sendCB(CallbackRequest{DeliveryID: "dlv-upper-hash", Action: "audit_pass", ContentHash: "SHA256:UPPERHASH"}); r.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for missing event_id, got %d %s", r.Code, r.Body.String())
+	}
+	if r := sendCB(CallbackRequest{DeliveryID: "dlv-upper-hash", EventID: "evt-upper", Action: "audit_pass"}); r.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for uppercase SHA256: missing content_hash, got %d %s", r.Code, r.Body.String())
 	}
 }

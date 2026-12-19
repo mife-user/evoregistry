@@ -530,15 +530,17 @@ func TestWebhookBusHardeningH108(t *testing.T) {
 	if err := bus.AddEndpoint(WebhookEndpoint{URL: "http://169.254.169.254/hook"}); err == nil {
 		t.Fatal("expected metadata SSRF endpoint rejected")
 	}
-	if err := bus.AddEndpoint(WebhookEndpoint{URL: "https://a.example/hook", ExpiresAt: time.Now().UTC().Add(-time.Second)}); err != nil {
+	if err := bus.AddEndpoint(WebhookEndpoint{URL: "https://expired.example/hook", ExpiresAt: time.Now().UTC().Add(-time.Second)}); err == nil {
+		t.Fatal("expected already-expired endpoint rejected")
+	}
+	if err := bus.AddEndpoint(WebhookEndpoint{URL: "  https://b.example/hook  ", Secret: "ep-secret", ExpiresAt: time.Now().UTC().Add(time.Minute)}); err != nil {
 		t.Fatal(err)
 	}
-	if err := bus.AddEndpoint(WebhookEndpoint{URL: "https://b.example/hook", ExpiresAt: time.Now().UTC().Add(time.Minute)}); err != nil {
-		t.Fatal(err)
-	}
-	// a.example 已过期，应被清理后允许添加 c.example
 	if err := bus.AddEndpoint(WebhookEndpoint{URL: "https://c.example/hook", ExpiresAt: time.Now().UTC().Add(time.Minute)}); err != nil {
-		t.Fatalf("expected expired endpoint pruned before limit check, got %v", err)
+		t.Fatalf("expected second endpoint accepted, got %v", err)
+	}
+	if eps := bus.ListEndpoints(); len(eps) != 2 || eps[0].URL != "https://b.example/hook" || eps[0].Secret != "" {
+		t.Fatalf("expected trimmed URL and scrubbed Secret in ListEndpoints, got %+v", eps)
 	}
 	if err := bus.AddEndpoint(WebhookEndpoint{URL: "https://d.example/hook", ExpiresAt: time.Now().UTC().Add(time.Minute)}); err == nil {
 		t.Fatal("expected endpoint limit error when MaxEndpoints=2 reached")

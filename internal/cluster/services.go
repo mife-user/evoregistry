@@ -38,6 +38,7 @@ type CoreServiceConfig struct {
 	WebhookSecret         string
 	AllowInsecureNoAuth   bool
 	AllowPrivateSubscribe bool
+	AllowedSubscribeHosts []string
 	RuntimeURL            string
 	TelemetryURL        string
 	SeedDemo            bool
@@ -94,12 +95,14 @@ func NewCoreService(cfg CoreServiceConfig) (*CoreService, error) {
 	}
 	cfg.WebhookSecret = secret
 
+	isDev := strings.EqualFold(strings.TrimSpace(cfg.Config.Mode), "dev")
 	bus := cfg.Bus
 	if bus == nil {
 		bus, err = events.NewWebhookBus(events.WebhookConfig{
 			NodeID:         "core-" + cfg.Config.NodeID,
 			SigningSecret:  secret,
-			BlockLinkLocal: true,
+			RequireSecret:  !isDev && !cfg.AllowInsecureNoAuth,
+			BlockLinkLocal: !isDev,
 			HTTPClient:     cfg.HTTPClient,
 		})
 		if err != nil {
@@ -583,6 +586,10 @@ func (s *CoreService) Handler() http.Handler {
 		if !decodeInternalJSON(w, r, &req) {
 			return
 		}
+		if req.TTLMS < 0 {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "ttl_ms must be non-negative"})
+			return
+		}
 		ttlMS := req.TTLMS
 		if ttlMS < 1000 {
 			ttlMS = 1000
@@ -818,9 +825,37 @@ func (s *CoreService) Handler() http.Handler {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid subscribe url (http/https required, no embedded credentials)"})
 			return
 		}
+		if len(req.EventTypes) > 32 {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "too many event_types (max 32)"})
+			return
+		}
+		for _, et := range req.EventTypes {
+			if strings.TrimSpace(et) == "" || strings.ContainsAny(et, "\r\n\x00") {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid event_type in subscribe request"})
+				return
+			}
+		}
+		host := strings.ToLower(strings.TrimSuffix(strings.TrimPrefix(parsedURL.Hostname(), "["), "]"))
 		allowPrivate := strings.EqualFold(strings.TrimSpace(s.cfg.Config.Mode), "dev") || s.cfg.AllowPrivateSubscribe || s.cfg.AllowInsecureNoAuth
-		if err := netsec.ValidateHostWithOptions(parsedURL.Hostname(), allowPrivate, true); err != nil {
+		if err := netsec.ValidateHostWithOptions(host, allowPrivate, true); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": fmt.Sprintf("subscribe url blocked by SSRF guard: %v", err)})
+			return
+		}
+		hostAllowed := len(s.cfg.AllowedSubscribeHosts) == 0 && allowPrivate
+		if len(s.cfg.AllowedSubscribeHosts) > 0 {
+			for _, allowed := range s.cfg.AllowedSubscribeHosts {
+				a := strings.ToLower(strings.TrimSpace(allowed))
+				if a == "" {
+					continue
+				}
+				if host == a || (strings.HasPrefix(a, ".") && strings.HasSuffix(host, a)) {
+					hostAllowed = true
+					break
+				}
+			}
+		}
+		if !hostAllowed {
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": fmt.Sprintf("subscribe host %q is not in allowed_subscribe_hosts", host)})
 			return
 		}
 		ttlSec := req.TTLSeconds
@@ -989,6 +1024,13 @@ func NewRuntimeService(cfg RuntimeServiceConfig) (*RuntimeService, error) {
 	if st == nil && strings.TrimSpace(cfg.CoreURL) != "" {
 		st = NewRemoteStore(cfg.CoreURL, cfg.InternalToken, cfg.HTTPClient)
 	}
+	isDev := strings.EqualFold(strings.TrimSpace(cfg.Mode), "dev")
+	if st == nil && !isDev && !cfg.AllowInsecureNoAuth {
+		if proxy != nil {
+			_ = proxy.Close(context.Background())
+		}
+		return nil, errors.New("runtime service requires Store or CoreURL in non-dev mode (fail-closed)")
+	}
 
 	return &RuntimeService{
 		cfg:         cfg,
@@ -1014,15 +1056,36 @@ func (s *RuntimeService) Handler() http.Handler {
 			return
 		}
 		execArtifact := req.Artifact
-		if s.Store != nil {
+		if s.Store == nil {
+			isDev := strings.EqualFold(strings.TrimSpace(s.cfg.Mode), "dev")
+			if !isDev && !s.cfg.AllowInsecureNoAuth {
+				writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "runtime ledger store unavailable (fail-closed)"})
+				return
+			}
+		} else {
 			h := strings.TrimSpace(req.Artifact.ContentHash)
 			if h == "" {
 				writeJSON(w, http.StatusForbidden, map[string]any{"error": "artifact content_hash is required for ledger verification"})
 				return
 			}
-			rec, ok := s.Store.GetArtifact(h)
+			var rec store.ArtifactRecord
+			var ok bool
+			var lookupErr error
+			if rs, isRemote := s.Store.(*RemoteStore); isRemote {
+				rec, ok, lookupErr = rs.GetArtifactErr(h)
+			} else {
+				rec, ok = s.Store.GetArtifact(h)
+			}
+			if lookupErr != nil {
+				writeJSON(w, http.StatusBadGateway, map[string]any{"error": fmt.Sprintf("ledger verification failed: %v", lookupErr)})
+				return
+			}
 			if !ok {
 				writeJSON(w, http.StatusForbidden, map[string]any{"error": "artifact not found in ledger"})
+				return
+			}
+			if rec.Artifact.ContentHash != "" && rec.Artifact.ContentHash != h {
+				writeJSON(w, http.StatusForbidden, map[string]any{"error": "ledger artifact content_hash mismatch"})
 				return
 			}
 			if rec.State != model.ArtifactActive {
@@ -1454,7 +1517,7 @@ func initComponentBus(cfg ComponentServiceConfig, role string, _ []string) (even
 	if nodeID == "" {
 		nodeID = role
 	}
-	rbus, err := NewRemoteEventBus(cfg.TargetCore, cfg.AdvertiseURL, cfg.InternalToken, cfg.WebhookSecret, nodeID, cfg.HTTPClient)
+	rbus, err := NewRemoteEventBusWithOptions(cfg.TargetCore, cfg.AdvertiseURL, cfg.InternalToken, cfg.WebhookSecret, nodeID, !cfg.AllowInsecureNoAuth && strings.TrimSpace(cfg.WebhookSecret) != "", true, cfg.HTTPClient)
 	if err != nil {
 		return nil, nil, err
 	}

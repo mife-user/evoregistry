@@ -64,7 +64,7 @@ func validateWebhookURL(rawURL string, allowPrivate bool) (*url.URL, error) {
 	if host == "" {
 		return nil, errors.New("webhook URL missing host")
 	}
-	if err := netsec.ValidateHost(host, allowPrivate); err != nil {
+	if err := netsec.ValidateHostWithOptions(host, allowPrivate, true); err != nil {
 		return nil, fmt.Errorf("webhook target blocked by SSRF guard: %w", err)
 	}
 	return u, nil
@@ -74,7 +74,7 @@ func newPolicyTransport(allowPrivate bool) *http.Transport {
 	dialer := &net.Dialer{Timeout: defaultDispatchTimeout}
 	return &http.Transport{
 		Proxy:               nil,
-		DialContext:         netsec.NewSafeDialContext(dialer, allowPrivate),
+		DialContext:         netsec.NewSafeDialContextWithLookup(dialer, allowPrivate, true, nil),
 		TLSHandshakeTimeout: defaultDispatchTimeout,
 		MaxIdleConnsPerHost: 16,
 		IdleConnTimeout:     30 * time.Second,

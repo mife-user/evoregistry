@@ -50,10 +50,13 @@ func VerifyPayload(secret, timestamp, signature string, body []byte, now time.Ti
 		return fmt.Errorf("invalid signature format: expected %q prefix", signaturePrefix)
 	}
 	tsSec, err := strconv.ParseInt(timestamp, 10, 64)
-	if err != nil {
-		return fmt.Errorf("invalid %s header: %w", HeaderTimestamp, err)
+	if err != nil || strconv.FormatInt(tsSec, 10) != timestamp {
+		return fmt.Errorf("invalid %s header: must be canonical unix seconds integer", HeaderTimestamp)
 	}
-	if maxSkew <= 0 {
+	if maxSkew < 0 {
+		return fmt.Errorf("invalid max signature skew: %s", maxSkew)
+	}
+	if maxSkew == 0 {
 		maxSkew = DefaultMaxSignatureSkew
 	}
 	if now.IsZero() {
@@ -68,7 +71,7 @@ func VerifyPayload(secret, timestamp, signature string, body []byte, now time.Ti
 		skewSec = uint64(tsSec) - uint64(nowSec)
 	}
 	maxSkewSec := uint64(maxSkew / time.Second)
-	if maxSkew%time.Second != 0 && skewSec == maxSkewSec {
+	if skewSec <= maxSkewSec+1 {
 		// 精确到纳秒级边界比较（此时 skewSec 已确认在安全范围内，无溢出风险）
 		diff := now.Sub(time.Unix(tsSec, 0))
 		if diff < 0 {
@@ -77,7 +80,7 @@ func VerifyPayload(secret, timestamp, signature string, body []byte, now time.Ti
 		if diff > maxSkew {
 			return fmt.Errorf("signature timestamp skew %s exceeds max allowed %s", diff.Round(time.Second), maxSkew)
 		}
-	} else if skewSec > maxSkewSec {
+	} else {
 		return fmt.Errorf("signature timestamp skew %ds exceeds max allowed %s", skewSec, maxSkew)
 	}
 

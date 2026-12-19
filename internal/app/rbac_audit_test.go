@@ -465,8 +465,14 @@ func TestH108H110TrustIsolationAndConsoleHardening(t *testing.T) {
 	if got := htmlRec.Header().Get("Referrer-Policy"); got != "no-referrer" {
 		t.Fatalf("expected Referrer-Policy: no-referrer, got %q", got)
 	}
-	if got := htmlRec.Header().Get("Content-Security-Policy"); !strings.Contains(got, "frame-ancestors 'none'") {
-		t.Fatalf("expected CSP with frame-ancestors 'none', got %q", got)
+	if got := htmlRec.Header().Get("Content-Security-Policy"); !strings.Contains(got, "frame-ancestors 'none'") || !strings.Contains(got, "base-uri 'none'") {
+		t.Fatalf("expected CSP with frame-ancestors 'none' and base-uri 'none', got %q", got)
+	}
+	apiReq := httptest.NewRequest(http.MethodGet, "/v1/health", nil)
+	apiRec := httptest.NewRecorder()
+	h.ServeHTTP(apiRec, apiReq)
+	if apiRec.Header().Get("X-Content-Type-Options") != "nosniff" || apiRec.Header().Get("Referrer-Policy") != "no-referrer" {
+		t.Fatalf("expected global nosniff and referrer-policy headers on API responses, got %v", apiRec.Header())
 	}
 
 	// 3. 静态校验 web/console/index.html 加固要点

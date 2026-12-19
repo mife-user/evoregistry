@@ -119,15 +119,27 @@ func (s *RemoteStore) PutArtifact(rec store.ArtifactRecord, outbox *cloudevents.
 }
 
 func (s *RemoteStore) GetArtifact(contentHash string) (store.ArtifactRecord, bool) {
-	if strings.TrimSpace(contentHash) == "" {
-		return store.ArtifactRecord{}, false
-	}
-	var rec store.ArtifactRecord
-	status, _, err := s.caller.doJSON(context.Background(), http.MethodGet, "/v1/internal/store/artifacts/"+url.PathEscape(contentHash), nil, &rec)
-	if err != nil || status == http.StatusNotFound {
+	rec, ok, err := s.GetArtifactErr(contentHash)
+	if err != nil || !ok {
 		return store.ArtifactRecord{}, false
 	}
 	return rec, true
+}
+
+// GetArtifactErr 查询制品并透传传输/认证/5xx 错误，避免调用方混淆「不存在」与「控制面故障」。
+func (s *RemoteStore) GetArtifactErr(contentHash string) (store.ArtifactRecord, bool, error) {
+	if strings.TrimSpace(contentHash) == "" {
+		return store.ArtifactRecord{}, false, nil
+	}
+	var rec store.ArtifactRecord
+	status, _, err := s.caller.doJSON(context.Background(), http.MethodGet, "/v1/internal/store/artifacts/"+url.PathEscape(contentHash), nil, &rec)
+	if status == http.StatusNotFound {
+		return store.ArtifactRecord{}, false, nil
+	}
+	if err != nil {
+		return store.ArtifactRecord{}, false, err
+	}
+	return rec, true, nil
 }
 
 func (s *RemoteStore) ListArtifacts() []store.ArtifactRecord {
@@ -507,10 +519,17 @@ type RemoteEventBus struct {
 
 // NewRemoteEventBus 创建远程事件总线客户端（内置入站 WebhookBus 接收 Core 推送）。
 func NewRemoteEventBus(coreURL, advertiseIngestURL, internalToken, webhookSecret, nodeID string, client *http.Client) (*RemoteEventBus, error) {
+	return NewRemoteEventBusWithOptions(coreURL, advertiseIngestURL, internalToken, webhookSecret, nodeID, false, true, client)
+}
+
+// NewRemoteEventBusWithOptions 支持显式开启 RequireSecret 与 BlockLinkLocal（非 dev 集群模式必须开启）。
+func NewRemoteEventBusWithOptions(coreURL, advertiseIngestURL, internalToken, webhookSecret, nodeID string, requireSecret, blockLinkLocal bool, client *http.Client) (*RemoteEventBus, error) {
 	wb, err := events.NewWebhookBus(events.WebhookConfig{
-		NodeID:        nodeID,
-		SigningSecret: webhookSecret,
-		HTTPClient:    client,
+		NodeID:         nodeID,
+		SigningSecret:  webhookSecret,
+		RequireSecret:  requireSecret,
+		BlockLinkLocal: blockLinkLocal,
+		HTTPClient:     client,
 	})
 	if err != nil {
 		return nil, err

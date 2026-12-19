@@ -348,6 +348,7 @@ func TestClusterFailClosedTrailingJSONAndRemoteStoreErrorIsolation(t *testing.T)
 
 	// 2. 尾部多余 JSON 必须被 400 拒绝
 	rtSvc, err := NewRuntimeService(RuntimeServiceConfig{
+		Mode:          "dev",
 		ExecutorMode:  "mock",
 		InternalToken: "tok-1",
 	})
@@ -501,6 +502,24 @@ func TestClusterH108RuntimeLedgerGuardSubscribeSSRFAndNoRedirect(t *testing.T) {
 		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "SSRF") {
 			t.Fatalf("expected SSRF block for subscribe url %s, got %d %s", badURL, rec.Code, rec.Body.String())
 		}
+	}
+
+	// 2b. 非 dev 模式未接账本 Store / CoreURL 时必须 Fail-Closed 拒绝启动
+	if _, err := NewRuntimeService(RuntimeServiceConfig{
+		Mode:          "production",
+		ExecutorMode:  "mock",
+		InternalToken: internalTok,
+	}); err == nil {
+		t.Fatal("expected NewRuntimeService in production mode without Store/CoreURL to fail closed")
+	}
+
+	// 2c. 订阅未列入白名单的外部主机在非 dev 模式下必须 403 拒绝（防止外发 WebhookSecret）
+	extSubReq := httptest.NewRequest(http.MethodPost, "/v1/internal/events/subscribe", strings.NewReader(`{"url":"https://evil.example/hook","event_types":["*"],"ttl_seconds":300}`))
+	extSubReq.Header.Set("Authorization", "Bearer "+internalTok)
+	extSubRec := httptest.NewRecorder()
+	coreSvc.Handler().ServeHTTP(extSubRec, extSubReq)
+	if extSubRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for non-allowlisted external subscribe host, got %d %s", extSubRec.Code, extSubRec.Body.String())
 	}
 
 	// 2. RuntimeService 绑定账本后：拦截未登记或非 active 制品，并强制执行账本权威源码

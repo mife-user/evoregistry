@@ -95,6 +95,10 @@ Strict rules (Dual-Lock & Security Gateway):
 
 	red := telemetry.NewRedactor()
 	redactedSnap := req.Snapshot
+	redactedSnap.IncidentID = red.RedactString(req.Snapshot.IncidentID)
+	redactedSnap.ToolName = red.RedactString(req.Snapshot.ToolName)
+	redactedSnap.ErrorType = red.RedactString(req.Snapshot.ErrorType)
+	redactedSnap.ErrorSignature = red.RedactString(req.Snapshot.ErrorSignature)
 	redactedSnap.InputPayload = red.RedactMap(req.Snapshot.InputPayload)
 	redactedSnap.StackTrace = red.RedactString(req.Snapshot.StackTrace)
 	redactedSnap.HTTPExchange = red.RedactHTTPExchange(req.Snapshot.HTTPExchange)
@@ -118,7 +122,7 @@ Repair Attempt: %d
 %s
 
 Generate the fixed complete source_code in JSON format.`,
-		req.ToolName,
+		red.RedactString(req.ToolName),
 		req.Attempt,
 		red.RedactString(req.ParentCode),
 		string(snapJSON),

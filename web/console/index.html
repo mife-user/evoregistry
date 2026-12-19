@@ -1691,26 +1691,30 @@
       const uniqueNodes = Array.from(nodeMap.values());
       const missingDeps = [];
       let hasCycle = false;
+      let hasMaxDepth = false;
       const backEdges = new Set();
       const levels = new Map();
 
       function getLevel(id, visiting) {
         if (levels.has(id)) return levels.get(id);
         if (visiting.has(id)) { hasCycle = true; return 0; }
-        if (visiting.size > 128) { hasCycle = true; return 0; }
+        if (visiting.size > 128) { hasMaxDepth = true; return 0; }
         const n = nodeMap.get(id);
         if (!n) return 0;
         visiting.add(id);
         let lv = 0;
+        let tainted = false;
         if (Array.isArray(n.depends_on)) {
           n.depends_on.forEach(dep => {
             if (!nodeMap.has(dep)) { missingDeps.push(`${id}->${dep}`); return; }
-            if (visiting.has(dep)) { hasCycle = true; backEdges.add(`${dep}=>${id}`); return; }
+            if (visiting.has(dep)) { hasCycle = true; backEdges.add(`${dep}=>${id}`); tainted = true; return; }
+            const beforeCycle = hasCycle, beforeDepth = hasMaxDepth;
             lv = Math.max(lv, getLevel(dep, visiting) + 1);
+            if (hasCycle !== beforeCycle || hasMaxDepth !== beforeDepth) tainted = true;
           });
         }
         visiting.delete(id);
-        levels.set(id, lv);
+        if (!tainted) levels.set(id, lv);
         return lv;
       }
       uniqueNodes.forEach(n => getLevel(n.id, new Set()));
@@ -1766,6 +1770,7 @@
 
       const warnings = [];
       if (hasCycle) warnings.push("检测到环状依赖 / cycle detected");
+      if (hasMaxDepth) warnings.push("超过最大依赖深度(128) / max depth exceeded");
       if (missingDeps.length > 0) warnings.push("缺失依赖 / missing: " + missingDeps.join(", "));
       if (duplicateIDs.length > 0) warnings.push("重复节点 / duplicate: " + duplicateIDs.join(", "));
       const warnHTML = warnings.length > 0 ? `<div class="dag-warn">⚠ ${esc(warnings.join(" | "))}</div>` : "";

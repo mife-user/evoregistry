@@ -9,16 +9,19 @@ import (
 	v1 "github.com/evoregistry/evoregistry/pkg/api/v1"
 )
 
-const maxRedactorJSONDepth = 32
+const (
+	maxRedactorJSONDepth = 32
+	maxRedactorJSONBytes = 256 << 10
+)
 
 var (
-	bearerPattern        = regexp.MustCompile(`(?i)Bearer\s+[A-Za-z0-9._\-+/=~]+`)
+	bearerPattern        = regexp.MustCompile(`(?i)\b(Bearer|Basic|Token|Digest)\s+[A-Za-z0-9._\-+/=~]+`)
 	skKeyPattern         = regexp.MustCompile(`\bsk-[A-Za-z0-9_\-]{8,}\b`)
 	cloudKeyPattern      = regexp.MustCompile(`\b(?:AKIA[0-9A-Z]{16}|ghp_[A-Za-z0-9]{20,}|xox[baprs]-[A-Za-z0-9\-]{10,})\b`)
-	jwtPattern           = regexp.MustCompile(`\beyJ[A-Za-z0-9_\-]+\.eyJ[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-=+/]+\b`)
-	pemPrivateKeyPattern = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----`)
-	urlUserinfoPattern   = regexp.MustCompile(`(?i)\b([a-z][a-z0-9+.\-]*://)[^/\s:@]+:[^/\s@]+@`)
-	urlQuerySecretPat    = regexp.MustCompile(`(?i)([?&](?:access_token|refresh_token|id_token|api_key|apikey|token|secret|password|passwd|client_secret|auth|signature|sig|private_key)=)[^&#\s]+`)
+	jwtPattern           = regexp.MustCompile(`eyJ[A-Za-z0-9_\-]+\.eyJ[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-=+/]+`)
+	pemPrivateKeyPattern = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:.*?-----END [A-Z0-9 ]*PRIVATE KEY-----|.*)`)
+	urlUserinfoPattern   = regexp.MustCompile(`(?i)\b([a-z][a-z0-9+.\-]*://)[^/\s@]+@`)
+	urlQuerySecretPat    = regexp.MustCompile(`(?i)([?&#](?:access_token|refresh_token|id_token|api_key|apikey|token|secret|password|passwd|client_secret|auth|signature|sig|private_key|code|x-amz-security-token|x-amz-signature|x-amz-credential)=)[^&#\s"'<>)]+`)
 	emailPattern         = regexp.MustCompile(`[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}`)
 	phonePattern         = regexp.MustCompile(`\b1[3-9]\d{9}\b`)
 
@@ -56,7 +59,7 @@ func NewRedactor() *Redactor {
 // RedactString 对纯文本（堆栈、HTTP 报文体、Header 值）及合法 JSON 对象/数组字符串执行脱敏。
 func (r *Redactor) RedactString(s string) string {
 	trimmed := strings.TrimSpace(s)
-	if len(trimmed) >= 2 && ((trimmed[0] == '{' && trimmed[len(trimmed)-1] == '}') || (trimmed[0] == '[' && trimmed[len(trimmed)-1] == ']')) {
+	if len(trimmed) >= 2 && len(trimmed) <= maxRedactorJSONBytes && ((trimmed[0] == '{' && trimmed[len(trimmed)-1] == '}') || (trimmed[0] == '[' && trimmed[len(trimmed)-1] == ']')) {
 		if redacted, ok := r.tryRedactJSONString(trimmed, 0); ok {
 			return redacted
 		}
@@ -66,7 +69,7 @@ func (r *Redactor) RedactString(s string) string {
 
 func (r *Redactor) redactPlainString(s string) string {
 	s = pemPrivateKeyPattern.ReplaceAllString(s, "<REDACTED_PRIVATE_KEY>")
-	s = bearerPattern.ReplaceAllString(s, "Bearer <REDACTED_SECRET>")
+	s = bearerPattern.ReplaceAllString(s, "${1} <REDACTED_SECRET>")
 	s = jwtPattern.ReplaceAllString(s, "<REDACTED_SECRET>")
 	s = skKeyPattern.ReplaceAllString(s, "<REDACTED_SECRET>")
 	s = cloudKeyPattern.ReplaceAllString(s, "<REDACTED_SECRET>")
@@ -78,7 +81,7 @@ func (r *Redactor) redactPlainString(s string) string {
 }
 
 func (r *Redactor) tryRedactJSONString(raw string, depth int) (string, bool) {
-	if depth >= maxRedactorJSONDepth {
+	if depth >= maxRedactorJSONDepth || len(raw) > maxRedactorJSONBytes {
 		return "", false
 	}
 	dec := json.NewDecoder(strings.NewReader(raw))
@@ -91,7 +94,7 @@ func (r *Redactor) tryRedactJSONString(raw string, depth int) (string, bool) {
 	if err := dec.Decode(&trailing); err == nil {
 		return "", false
 	}
-	clean := r.redactValueDepth(parsed, depth+1)
+	clean := r.redactValueDepth(parsed, depth)
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
 	enc.SetEscapeHTML(false)
@@ -124,6 +127,14 @@ func (r *Redactor) redactMapDepth(in map[string]any, depth int) map[string]any {
 	return out
 }
 
+func (r *Redactor) redactStringSafe(s string, depth int) string {
+	v := r.redactValueDepth(s, depth)
+	if str, ok := v.(string); ok {
+		return str
+	}
+	return r.redactPlainString(s)
+}
+
 func (r *Redactor) redactValue(v any) any {
 	return r.redactValueDepth(v, 0)
 }
@@ -135,7 +146,10 @@ func (r *Redactor) redactValueDepth(v any, depth int) any {
 	switch val := v.(type) {
 	case string:
 		trimmed := strings.TrimSpace(val)
-		if depth < maxRedactorJSONDepth && len(trimmed) >= 2 && ((trimmed[0] == '{' && trimmed[len(trimmed)-1] == '}') || (trimmed[0] == '[' && trimmed[len(trimmed)-1] == ']')) {
+		if len(trimmed) >= 2 && ((trimmed[0] == '{' && trimmed[len(trimmed)-1] == '}') || (trimmed[0] == '[' && trimmed[len(trimmed)-1] == ']')) {
+			if depth >= maxRedactorJSONDepth {
+				return "<REDACTED_MAX_DEPTH>"
+			}
 			if redacted, ok := r.tryRedactJSONString(trimmed, depth+1); ok {
 				return redacted
 			}
@@ -152,8 +166,29 @@ func (r *Redactor) redactValueDepth(v any, depth int) any {
 			if isSensitiveKey(k) {
 				cp[k] = "<REDACTED_SECRET>"
 			} else {
-				cp[k] = r.redactValueDepth(s, depth+1).(string)
+				cp[k] = r.redactStringSafe(s, depth+1)
 			}
+		}
+		return cp
+	case map[string][]string:
+		if val == nil {
+			return nil
+		}
+		cp := make(map[string][]string, len(val))
+		for k, arr := range val {
+			if isSensitiveKey(k) {
+				cp[k] = []string{"<REDACTED_SECRET>"}
+				continue
+			}
+			if arr == nil {
+				cp[k] = nil
+				continue
+			}
+			sub := make([]string, len(arr))
+			for i, s := range arr {
+				sub[i] = r.redactStringSafe(s, depth+1)
+			}
+			cp[k] = sub
 		}
 		return cp
 	case []any:
@@ -168,7 +203,7 @@ func (r *Redactor) redactValueDepth(v any, depth int) any {
 		}
 		cp := make([]string, len(val))
 		for i, s := range val {
-			cp[i] = r.redactValueDepth(s, depth+1).(string)
+			cp[i] = r.redactStringSafe(s, depth+1)
 		}
 		return cp
 	case []map[string]any:
@@ -178,6 +213,26 @@ func (r *Redactor) redactValueDepth(v any, depth int) any {
 		cp := make([]map[string]any, len(val))
 		for i, m := range val {
 			cp[i] = r.redactMapDepth(m, depth+1)
+		}
+		return cp
+	case []map[string]string:
+		if val == nil {
+			return nil
+		}
+		cp := make([]map[string]string, len(val))
+		for i, m := range val {
+			if m == nil {
+				continue
+			}
+			sub := make(map[string]string, len(m))
+			for k, s := range m {
+				if isSensitiveKey(k) {
+					sub[k] = "<REDACTED_SECRET>"
+				} else {
+					sub[k] = r.redactStringSafe(s, depth+1)
+				}
+			}
+			cp[i] = sub
 		}
 		return cp
 	default:
@@ -208,6 +263,9 @@ func (r *Redactor) RedactHTTPExchange(ex *v1.HTTPExchange) *v1.HTTPExchange {
 
 func isSensitiveKey(key string) bool {
 	lk := strings.ToLower(strings.TrimSpace(key))
+	if lk == "prompt_tokens" || lk == "completion_tokens" || lk == "total_tokens" || lk == "input_tokens" || lk == "output_tokens" {
+		return false
+	}
 	for _, frag := range sensitiveKeyFragments {
 		if strings.Contains(lk, frag) {
 			return true

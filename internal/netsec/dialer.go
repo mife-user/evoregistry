@@ -53,6 +53,7 @@ var (
 	prefixNAT64LocalUse   = netip.MustParsePrefix("64:ff9b:1::/48")
 	prefixIPv4Compatible  = netip.MustParsePrefix("::/96")
 	prefixIPv4Translated  = netip.MustParsePrefix("::ffff:0:0:0/96")
+	prefixIPv4ThisNetwork = netip.MustParsePrefix("0.0.0.0/8")
 	prefix6to4            = netip.MustParsePrefix("2002::/16")
 	prefixTeredo          = netip.MustParsePrefix("2001::/32")
 	addrAliyunMetadata    = netip.MustParseAddr("100.100.100.200")
@@ -107,7 +108,7 @@ func IsLinkLocalOrUnspecifiedIP(ip net.IP) bool {
 		return true
 	}
 	a := addr.Unmap().WithZone("")
-	if a.IsLinkLocalUnicast() || a.IsLinkLocalMulticast() || a.IsUnspecified() || a.IsMulticast() {
+	if a.IsLinkLocalUnicast() || a.IsLinkLocalMulticast() || a.IsUnspecified() || a.IsMulticast() || prefixIPv4ThisNetwork.Contains(a) {
 		return true
 	}
 	if a == addrAliyunMetadata || a == addrAWSMetadataIPv6 {
@@ -120,7 +121,7 @@ func IsLinkLocalOrUnspecifiedIP(ip net.IP) bool {
 		if prefixNAT64WellKnown.Contains(a) || prefixIPv4Translated.Contains(a) || (prefixIPv4Compatible.Contains(a) && !a.IsLoopback()) {
 			b := a.As16()
 			embedded := netip.AddrFrom4([4]byte{b[12], b[13], b[14], b[15]})
-			return embedded.IsLinkLocalUnicast() || embedded.IsLinkLocalMulticast() || embedded.IsUnspecified() || embedded.IsMulticast() || embedded == addrAliyunMetadata
+			return embedded.IsLinkLocalUnicast() || embedded.IsLinkLocalMulticast() || embedded.IsUnspecified() || embedded.IsMulticast() || prefixIPv4ThisNetwork.Contains(embedded) || embedded == addrAliyunMetadata
 		}
 	}
 	return false

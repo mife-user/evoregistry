@@ -207,21 +207,29 @@ func (e *Engine) ServeCallbackHTTP(w http.ResponseWriter, r *http.Request) {
 		writePolicyJSON(w, http.StatusNotFound, map[string]any{"error": "unknown delivery_id"})
 		return
 	}
-	if cbEventID := strings.TrimSpace(cb.EventID); cbEventID != "" && rec.EventID != "" && cbEventID != rec.EventID {
+	cbEventID := strings.TrimSpace(cb.EventID)
+	if rec.EventID != "" && cbEventID != rec.EventID {
 		e.callbacksRejectedTotal++
 		e.mu.Unlock()
 		writePolicyJSON(w, http.StatusBadRequest, map[string]any{"error": "callback event_id mismatch"})
 		return
 	}
+	if cbPlugin := strings.TrimSpace(cb.Plugin); cbPlugin != "" && rec.Plugin != "" && !strings.EqualFold(cbPlugin, rec.Plugin) {
+		e.callbacksRejectedTotal++
+		e.mu.Unlock()
+		writePolicyJSON(w, http.StatusBadRequest, map[string]any{"error": "callback plugin mismatch"})
+		return
+	}
 	cbHash := strings.TrimSpace(cb.ContentHash)
 	recSubject := strings.TrimSpace(rec.Subject)
-	if cbHash != "" && recSubject != "" && cbHash != recSubject {
+	if cbHash != "" && recSubject != "" && !strings.EqualFold(cbHash, recSubject) {
 		e.callbacksRejectedTotal++
 		e.mu.Unlock()
 		writePolicyJSON(w, http.StatusBadRequest, map[string]any{"error": "callback content_hash does not match delivery subject"})
 		return
 	}
-	if strings.HasPrefix(recSubject, "sha256:") && cb.Action != "ack" && cbHash == "" {
+	lowerSubject := strings.ToLower(recSubject)
+	if (strings.HasPrefix(lowerSubject, "sha256:") || strings.HasPrefix(lowerSubject, "sha512:")) && cb.Action != "ack" && cbHash == "" {
 		e.callbacksRejectedTotal++
 		e.mu.Unlock()
 		writePolicyJSON(w, http.StatusBadRequest, map[string]any{"error": "callback content_hash is required for hash-bound delivery"})

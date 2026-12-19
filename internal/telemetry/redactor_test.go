@@ -64,15 +64,24 @@ func TestRedactorUpgradedPatternsAndTypes(t *testing.T) {
 		"aws=AKIAIOSFODNN7EXAMPLE",
 		"gh=ghp_1234567890abcdefghij123456",
 		"sl=xoxb-123456-abcdef-xyz",
+		"Basic dXNlcjpzZWNyZXQ=",
+		"redis://:redispass@cache.internal:6379/0",
+		"https://app.example/cb#access_token=fragsecret&code=oauthcode1",
+		"-----BEGIN EC PRIVATE KEY-----\nMHcCAQEEITRUNCATEDSECRET",
+		"jwtpad=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.abc==",
 	}, "\n")
 	cleaned := red.RedactString(raw)
-	for _, leaked := range []string{"abc+def/ghi=jkl~123", "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c", "MIIEowIBAAKCAQEAsecret", "supersecret", "xyz999", "k123", "AKIAIOSFODNN7EXAMPLE", "ghp_1234567890abcdefghij123456", "xoxb-123456-abcdef-xyz"} {
+	for _, leaked := range []string{"abc+def/ghi=jkl~123", "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c", "MIIEowIBAAKCAQEAsecret", "supersecret", "xyz999", "k123", "AKIAIOSFODNN7EXAMPLE", "ghp_1234567890abcdefghij123456", "xoxb-123456-abcdef-xyz", "dXNlcjpzZWNyZXQ=", "redispass", "fragsecret", "oauthcode1", "MHcCAQEEITRUNCATEDSECRET", "abc=="} {
 		if strings.Contains(cleaned, leaked) {
 			t.Fatalf("expected secret %q redacted, got:\n%s", leaked, cleaned)
 		}
 	}
 	if !strings.Contains(cleaned, "ok=1") {
 		t.Fatalf("expected benign query param preserved, got:\n%s", cleaned)
+	}
+	usageOut := red.RedactMap(map[string]any{"prompt_tokens": 120, "total_tokens": 200})
+	if usageOut["prompt_tokens"] != 120 || usageOut["total_tokens"] != 200 {
+		t.Fatalf("expected benign token count fields preserved, got %+v", usageOut)
 	}
 
 	// 2. 扩展类型 (map[string]string, []string, []map[string]any) 与嵌套 JSON 字符串

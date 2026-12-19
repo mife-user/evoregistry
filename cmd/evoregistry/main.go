@@ -427,7 +427,15 @@ func runSplitComponent(component string, args []string) {
 		}
 		svc, err = cluster.NewSandboxService(cluster.SandboxServiceConfig{
 			ComponentServiceConfig: compCfg,
+			Mode:                   cfg.Mode,
+			EgressProxyAddr:        cfg.EgressProxyAddr,
 			DriverName:             drv,
+			Container: runtime.ContainerConfig{
+				Engine:                 cfg.ContainerEngine,
+				NetworkName:            cfg.ContainerNetwork,
+				RequireIsolatedNetwork: !strings.EqualFold(strings.TrimSpace(cfg.Mode), "dev"),
+				ProxyHost:              cfg.ContainerProxyHost,
+			},
 			MicroVM: runtime.MicroVMConfig{
 				Backend:          cfg.MicroVMBackend,
 				KernelImagePath:  cfg.FirecrackerKernel,

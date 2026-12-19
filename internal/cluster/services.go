@@ -829,10 +829,12 @@ func (s *CoreService) Handler() http.Handler {
 
 // RuntimeServiceConfig 配置独立的数据面 Runtime 执行池微服务。
 type RuntimeServiceConfig struct {
+	Mode                string
 	ExecutorMode        string
 	ContainerEngine     string
 	ContainerNetwork    string
 	ProxyHost           string
+	Container           runtime.ContainerConfig
 	MicroVM             runtime.MicroVMConfig
 	EgressProxyAddr     string
 	InternalToken       string
@@ -880,12 +882,21 @@ func NewRuntimeService(cfg RuntimeServiceConfig) (*RuntimeService, error) {
 		case "subprocess":
 			exec = runtime.NewSubprocessExecutor(runtime.SubprocessConfig{Egress: hook})
 		case "container":
-			exec = runtime.NewContainerExecutor(runtime.ContainerConfig{
-				Engine:      cfg.ContainerEngine,
-				NetworkName: cfg.ContainerNetwork,
-				ProxyHost:   cfg.ProxyHost,
-				Egress:      hook,
-			})
+			ctrCfg := cfg.Container
+			if ctrCfg.Engine == "" {
+				ctrCfg.Engine = cfg.ContainerEngine
+			}
+			if ctrCfg.NetworkName == "" {
+				ctrCfg.NetworkName = cfg.ContainerNetwork
+			}
+			if ctrCfg.ProxyHost == "" {
+				ctrCfg.ProxyHost = cfg.ProxyHost
+			}
+			if !strings.EqualFold(strings.TrimSpace(cfg.Mode), "dev") {
+				ctrCfg.RequireIsolatedNetwork = true
+			}
+			ctrCfg.Egress = hook
+			exec = runtime.NewContainerExecutor(ctrCfg)
 		case "microvm", "firecracker", "wasmtime":
 			vmCfg := cfg.MicroVM
 			if mode == "firecracker" || mode == "wasmtime" {
@@ -1022,10 +1033,12 @@ func (s *GatewayService) Close(_ context.Context) error {
 // SandboxServiceConfig 配置独立 Sandbox 微服务。
 type SandboxServiceConfig struct {
 	ComponentServiceConfig
-	DriverName string // mock | subprocess | container | microvm | firecracker | wasmtime
-	Container  runtime.ContainerConfig
-	MicroVM    runtime.MicroVMConfig
-	CustomExec runtime.ToolExecutor
+	Mode            string
+	EgressProxyAddr string
+	DriverName      string // mock | subprocess | container | microvm | firecracker | wasmtime
+	Container       runtime.ContainerConfig
+	MicroVM         runtime.MicroVMConfig
+	CustomExec      runtime.ToolExecutor
 }
 
 // SandboxService 运行独立的崩溃流量回放沙盒微服务。
@@ -1051,8 +1064,12 @@ func NewSandboxService(cfg SandboxServiceConfig) (*SandboxService, error) {
 	var egressHook runtime.EgressHook
 	drvLower := strings.ToLower(strings.TrimSpace(cfg.DriverName))
 	if drvLower == "subprocess" || drvLower == "local_subprocess" || drvLower == "container" || drvLower == "microvm" || drvLower == "firecracker" || drvLower == "wasmtime" {
+		proxyAddr := strings.TrimSpace(cfg.EgressProxyAddr)
+		if proxyAddr == "" {
+			proxyAddr = "127.0.0.1:0"
+		}
 		egressProxy = egress.NewTransparentProxy(vcr)
-		if err := egressProxy.Start("127.0.0.1:0"); err != nil {
+		if err := egressProxy.Start(proxyAddr); err != nil {
 			if rbus != nil {
 				_ = rbus.Close()
 			}
@@ -1073,6 +1090,9 @@ func NewSandboxService(cfg SandboxServiceConfig) (*SandboxService, error) {
 			sbDriver = sandbox.NewLocalDriverWithName(runtime.NewSubprocessExecutor(runtime.SubprocessConfig{Egress: egressHook}).WithReplayVCR(true), "tier0-local-subprocess")
 		case "container":
 			ctrCfg := cfg.Container
+			if !strings.EqualFold(strings.TrimSpace(cfg.Mode), "dev") {
+				ctrCfg.RequireIsolatedNetwork = true
+			}
 			ctrCfg.Egress = egressHook
 			sbDriver = sandbox.NewContainerDriver(runtime.NewContainerExecutor(ctrCfg))
 		case "microvm", "firecracker", "wasmtime":

@@ -41,7 +41,9 @@ const (
 
 var (
 	ociImagePattern    = regexp.MustCompile(`^(?:[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?(?::\d+)?/)?[A-Za-z0-9][A-Za-z0-9._/-]*(?::[A-Za-z0-9_.-]+)?(?:@sha256:[a-fA-F0-9]{64})?$`)
-	containerSafeToken = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.:/-]*$`)
+	containerSafeToken          = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.:/-]*$`)
+	containerNetworkPattern     = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]*$`)
+	containerNonRootUserPattern = regexp.MustCompile(`^[1-9][0-9]*(:[1-9][0-9]*)?$`)
 )
 
 // CommandRunner 抽象容器 CLI 执行层，便于在无本地 Docker/Podman Daemon 时通过注入桩执行全量单元测试。
@@ -250,32 +252,46 @@ func (e *ContainerExecutor) Execute(ctx context.Context, artifact v1.ToolArtifac
 		}
 	}
 
-	netLower := strings.ToLower(strings.TrimSpace(cfg.NetworkName))
-	if netLower == "host" || strings.HasPrefix(netLower, "container:") {
+	netTrim := strings.TrimSpace(cfg.NetworkName)
+	netLower := strings.ToLower(netTrim)
+	if netTrim != "" {
+		switch netLower {
+		case "host", "bridge", "default", "podman", "pasta", "slirp4netns", "private":
+			return ExecutionResult{
+				Success:      false,
+				ErrorType:    "ContainerConfigError",
+				ErrorMessage: fmt.Sprintf("forbidden non-isolated container network mode %q", netTrim),
+				DurationMS:   1,
+			}
+		}
+		if strings.HasPrefix(netLower, "container:") || strings.HasPrefix(netLower, "ns:") || !containerNetworkPattern.MatchString(netTrim) {
+			return ExecutionResult{
+				Success:      false,
+				ErrorType:    "ContainerConfigError",
+				ErrorMessage: fmt.Sprintf("invalid container network name %q", netTrim),
+				DurationMS:   1,
+			}
+		}
+		if len(artifact.SecurityManifest.EgressAllowlist) > 0 && netLower == "none" {
+			return ExecutionResult{
+				Success:      false,
+				ErrorType:    "ContainerConfigError",
+				ErrorMessage: "network mode \"none\" cannot satisfy non-empty egress_allowlist",
+				DurationMS:   1,
+			}
+		}
+		cfg.NetworkName = netTrim
+	}
+	userTrim := strings.TrimSpace(cfg.User)
+	if !isStrictNonRootNumericUser(userTrim) {
 		return ExecutionResult{
 			Success:      false,
 			ErrorType:    "ContainerConfigError",
-			ErrorMessage: fmt.Sprintf("forbidden container network mode %q (host/container namespace sharing denied)", cfg.NetworkName),
+			ErrorMessage: fmt.Sprintf("forbidden or invalid container user %q (strict non-zero numeric uid[:gid] required)", cfg.User),
 			DurationMS:   1,
 		}
 	}
-	if cfg.NetworkName != "" && !containerSafeToken.MatchString(cfg.NetworkName) {
-		return ExecutionResult{
-			Success:      false,
-			ErrorType:    "ContainerConfigError",
-			ErrorMessage: fmt.Sprintf("invalid container network name %q", cfg.NetworkName),
-			DurationMS:   1,
-		}
-	}
-	userLower := strings.ToLower(strings.TrimSpace(cfg.User))
-	if userLower == "0" || userLower == "root" || strings.HasPrefix(userLower, "0:") || strings.HasPrefix(userLower, "root:") {
-		return ExecutionResult{
-			Success:      false,
-			ErrorType:    "ContainerConfigError",
-			ErrorMessage: fmt.Sprintf("forbidden privileged container user %q (root/uid 0 denied)", cfg.User),
-			DurationMS:   1,
-		}
-	}
+	cfg.User = userTrim
 	if cfg.ProxyHost != "" && !containerSafeToken.MatchString(strings.Trim(cfg.ProxyHost, "[]")) {
 		return ExecutionResult{
 			Success:      false,
@@ -559,6 +575,20 @@ func (e *ContainerExecutor) Execute(ctx context.Context, artifact v1.ToolArtifac
 	}
 }
 
+func isStrictNonRootNumericUser(u string) bool {
+	if !containerNonRootUserPattern.MatchString(u) {
+		return false
+	}
+	parts := strings.Split(u, ":")
+	for _, p := range parts {
+		id, err := strconv.ParseUint(p, 10, 32)
+		if err != nil || id == 0 {
+			return false
+		}
+	}
+	return true
+}
+
 func (e *ContainerExecutor) resolveImage(cfg ContainerConfig, lang, raw string) (string, error) {
 	img := strings.TrimSpace(raw)
 	if img == "" {
@@ -568,26 +598,36 @@ func (e *ContainerExecutor) resolveImage(cfg ContainerConfig, lang, raw string) 
 			img = cfg.DefaultPythonImage
 		}
 	}
-	if strings.HasPrefix(img, "-") || !ociImagePattern.MatchString(img) {
+	if strings.HasPrefix(img, "-") || !ociImagePattern.MatchString(img) || strings.Contains(img, "..") || strings.Contains(img, "//") {
 		return "", fmt.Errorf("invalid OCI image reference %q", img)
 	}
 	if len(cfg.AllowedImagePrefixes) > 0 {
 		matched := false
 		for _, prefix := range cfg.AllowedImagePrefixes {
 			p := strings.TrimSpace(prefix)
-			if p == "" {
+			if p == "" || !strings.HasPrefix(img, p) {
 				continue
 			}
-			if strings.HasPrefix(img, p) {
-				if strings.HasSuffix(p, "/") || len(img) == len(p) {
-					matched = true
-					break
-				}
-				next := img[len(p)]
-				if next == '/' || next == ':' || next == '@' {
-					matched = true
-					break
-				}
+			if strings.HasSuffix(p, "/") || len(img) == len(p) {
+				matched = true
+				break
+			}
+			// 若前缀已含 :tag，严禁继续追加 @sha256: 覆盖标签指向
+			if strings.Contains(p[strings.LastIndex(p, "/")+1:], ":") && strings.HasPrefix(img[len(p):], "@") {
+				continue
+			}
+			next := img[len(p)]
+			// 不含 '.'、':' 且不含 '/' 的裸官方镜像名禁止通过 '/' 放行同名第三方组织
+			if !strings.ContainsAny(p, "./:") && next == '/' {
+				continue
+			}
+			if next == '/' || next == '@' {
+				matched = true
+				break
+			}
+			if next == ':' && strings.Contains(p, "/") {
+				matched = true
+				break
 			}
 		}
 		if !matched {
@@ -664,6 +704,13 @@ func (e *ContainerExecutor) buildDockerArgs(
 		if err != nil {
 			return nil, err
 		}
+		if strings.ContainsAny(rewritten, "\r\n\x00") {
+			return nil, errors.New("proxy URL contains forbidden control characters")
+		}
+		pu, parseErr := url.Parse(rewritten)
+		if parseErr != nil || (pu.Scheme != "http" && pu.Scheme != "https") {
+			return nil, errors.New("proxy URL must use http or https scheme")
+		}
 		proxyLines := []string{
 			"HTTP_PROXY=" + rewritten,
 			"HTTPS_PROXY=" + rewritten,
@@ -676,10 +723,16 @@ func (e *ContainerExecutor) buildDockerArgs(
 				"no_proxy="+noProxy,
 			)
 		}
-		// 通过 0600 临时 env-file 传入代理令牌，防止在宿主机 /proc/<pid>/cmdline 中明文暴露
+		// 通过 0600 独占创建临时 env-file 传入代理令牌，防止在宿主机 /proc/<pid>/cmdline 中明文暴露
 		envFilePath := filepath.Join(filepath.Dir(codeDir), "proxy.env")
-		if err := os.WriteFile(envFilePath, []byte(strings.Join(proxyLines, "\n")+"\n"), 0o600); err != nil {
-			return nil, fmt.Errorf("write container proxy env-file: %w", err)
+		ef, openErr := os.OpenFile(envFilePath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		if openErr != nil {
+			return nil, fmt.Errorf("create container proxy env-file: %w", openErr)
+		}
+		_, writeErr := ef.WriteString(strings.Join(proxyLines, "\n") + "\n")
+		closeErr := ef.Close()
+		if writeErr != nil || closeErr != nil {
+			return nil, fmt.Errorf("write container proxy env-file: write=%v close=%v", writeErr, closeErr)
 		}
 		args = append(args, "--env-file", envFilePath)
 	}

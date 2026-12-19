@@ -344,6 +344,7 @@ func NewAllInOneWithDeps(cfg config.Config, customStore store.Store, customBus e
 	})
 	microVMExec := runtime.NewMicroVMExecutor(runtime.MicroVMConfig{
 		Backend:          cfg.MicroVMBackend,
+		RequireTapNetwork: !strings.EqualFold(strings.TrimSpace(cfg.Mode), "dev"),
 		KernelImagePath:  cfg.FirecrackerKernel,
 		RootfsPath:       cfg.FirecrackerRootfs,
 		SnapshotPath:     cfg.FirecrackerSnapshot,

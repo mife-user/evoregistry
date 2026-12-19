@@ -549,8 +549,11 @@ func (e *SubprocessExecutor) buildSanitizedEnv(tmpDir, binDir string, sess *Egre
 	return env
 }
 
-// sanitizeNoProxy 过滤包含 "*" 通配符的 NO_PROXY 逗号列表，防止旁路受控出向代理。
+// sanitizeNoProxy 过滤包含 "*" 通配符或控制/引号/换行字符的 NO_PROXY 列表，防止旁路代理或 env-file 注入。
 func sanitizeNoProxy(raw string) string {
+	if strings.ContainsAny(raw, "\r\n\x00\"'\\#$") {
+		return ""
+	}
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return ""
@@ -564,6 +567,14 @@ func sanitizeNoProxy(raw string) string {
 		}
 		if tok == "*" || strings.Contains(tok, "*") {
 			return ""
+		}
+		for i := 0; i < len(tok); i++ {
+			c := tok[i]
+			ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+				c == '.' || c == '_' || c == ':' || c == '[' || c == ']' || c == '-'
+			if !ok {
+				return ""
+			}
 		}
 		cleaned = append(cleaned, tok)
 	}

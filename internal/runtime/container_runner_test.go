@@ -480,17 +480,46 @@ func TestContainerExecutorEdgeCasesFailClosedAndResultGuards(t *testing.T) {
 		t.Fatalf("expected prefix boundary bypass blocked, got %+v", r)
 	}
 
-	// 危险网络模式与 root 用户必须拒绝
-	for _, badNet := range []string{"host", "HOST", "container:target"} {
+	// 危险网络模式与 root 用户变体必须全部拒绝
+	for _, badNet := range []string{"host", "HOST", "bridge", "default", "podman", "pasta", "slirp4netns", "private", "container:target", "ns:/proc/1/ns/net"} {
 		badExec := NewContainerExecutor(ContainerConfig{Engine: "docker", NetworkName: badNet, Runner: okRunner})
 		if r := badExec.Execute(context.Background(), artWithNet, nil); r.Success || r.ErrorType != "ContainerConfigError" {
 			t.Fatalf("expected network %q blocked, got %+v", badNet, r)
 		}
 	}
-	for _, badUser := range []string{"0", "0:0", "root", "root:root", "0:1000"} {
+	for _, badUser := range []string{"0", "0:0", "00", "00:65534", "+0", "-0", "1000:0", "1000:root", ":0", ":1000", ":", "root", "root:root", "0 :1000", "nobody"} {
 		badExec := NewContainerExecutor(ContainerConfig{Engine: "docker", User: badUser, Runner: okRunner})
 		if r := badExec.Execute(context.Background(), artWithNet, nil); r.Success || r.ErrorType != "ContainerConfigError" {
 			t.Fatalf("expected user %q blocked, got %+v", badUser, r)
+		}
+	}
+
+	// sanitizeNoProxy 阻断换行/CRLF/引号/注入字符
+	for _, badNP := range []string{"localhost\nLD_PRELOAD=/evil.so", "localhost\r\nHTTP_PROXY=http://x", "a,\"b\"", "a;b", "a$PATH"} {
+		if got := sanitizeNoProxy(badNP); got != "" {
+			t.Fatalf("expected malicious NoProxy %q sanitized to empty, got %q", badNP, got)
+		}
+	}
+
+	// tag 后追加 @sha256:、裸官方镜像组织名与 .. 穿越必须拒绝
+	for _, tc := range []struct {
+		prefix string
+		img    string
+	}{
+		{"registry.internal/team/python:3.11", "registry.internal/team/python:3.11@sha256:" + strings.Repeat("a", 64)},
+		{"registry.internal", "registry.internal:9999/team/app:1"},
+		{"python", "python/evil:latest"},
+		{"registry.internal/team/", "registry.internal/team/../evil:1"},
+	} {
+		pxExec := NewContainerExecutor(ContainerConfig{
+			Engine:               "podman",
+			AllowedImagePrefixes: []string{tc.prefix},
+			Runner:               okRunner,
+		})
+		testArt := privArt
+		testArt.RuntimeFingerprint.BaseImage = tc.img
+		if r := pxExec.Execute(context.Background(), testArt, nil); r.Success || r.ErrorType != "InvalidImageReference" {
+			t.Fatalf("expected prefix=%q image=%q blocked, got %+v", tc.prefix, tc.img, r)
 		}
 	}
 

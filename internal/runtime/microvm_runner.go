@@ -58,8 +58,8 @@ const (
 )
 
 var (
-	firecrackerSnapshotMu sync.Mutex
-	macAddressPattern     = regexp.MustCompile(`^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$`)
+	firecrackerSnapSem = make(chan struct{}, 1)
+	macAddressPattern  = regexp.MustCompile(`^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$`)
 	tapDevicePattern  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,14}$`)
 	proxyHostnamePat  = regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$`)
 )
@@ -465,6 +465,52 @@ func (e *MicroVMExecutor) executeFirecracker(
 		}
 	}
 
+	injectedMock := cfg.APIClient != nil && cfg.GuestRPC != nil
+
+	// 快照恢复安全检查与可取消信号量抢占（前移至 createMicroVMWorkDir 与 Egress.Prepare 之前）
+	if snapshotMode && !hasAllowlist {
+		if strings.TrimSpace(cfg.TapDevice) != "" {
+			return ExecutionResult{
+				Success:      false,
+				ErrorType:    "MicroVMConfigError",
+				ErrorMessage: "refusing to restore networked snapshot for tool with empty egress_allowlist (fail-closed)",
+				DurationMS:   MeasureExecution(start),
+			}
+		}
+		if !injectedMock {
+			if err := verifySnapshotNoNetworkManifest(cfg.SnapshotPath); err != nil {
+				return ExecutionResult{
+					Success:      false,
+					ErrorType:    "MicroVMConfigError",
+					ErrorMessage: err.Error(),
+					DurationMS:   MeasureExecution(start),
+				}
+			}
+		}
+	}
+
+	timeout := cfg.DefaultTimeout
+	if artifact.RuntimeFingerprint.TimeoutMS > 0 {
+		ms := min(artifact.RuntimeFingerprint.TimeoutMS, 300000)
+		timeout = time.Duration(ms) * time.Millisecond
+	}
+	runCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	if snapshotMode {
+		select {
+		case firecrackerSnapSem <- struct{}{}:
+			defer func() { <-firecrackerSnapSem }()
+		case <-runCtx.Done():
+			return ExecutionResult{
+				Success:      false,
+				ErrorType:    "TimeoutError",
+				ErrorMessage: fmt.Sprintf("canceled while waiting for firecracker snapshot slot: %v", runCtx.Err()),
+				DurationMS:   MeasureExecution(start),
+			}
+		}
+	}
+
 	tmpDir, err := createMicroVMWorkDir(cfg.WorkBaseDir)
 	if err != nil {
 		return ExecutionResult{
@@ -508,13 +554,6 @@ func (e *MicroVMExecutor) executeFirecracker(
 	}
 	defer finishEgress()
 
-	timeout := cfg.DefaultTimeout
-	if artifact.RuntimeFingerprint.TimeoutMS > 0 {
-		timeout = time.Duration(artifact.RuntimeFingerprint.TimeoutMS) * time.Millisecond
-	}
-	runCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-
 	vmID := newMicroVMID()
 	apiSock := filepath.Join(tmpDir, firecrackerVMSockFileName)
 	vsockPath := filepath.Join(tmpDir, firecrackerVsockUDSFileName)
@@ -527,22 +566,7 @@ func (e *MicroVMExecutor) executeFirecracker(
 		}
 	}
 
-	// 快照恢复安全检查：无出向白名单时禁止恢复自带 TAP 网卡配置的快照
-	if snapshotMode && !hasAllowlist && strings.TrimSpace(cfg.TapDevice) != "" {
-		return ExecutionResult{
-			Success:      false,
-			ErrorType:    "MicroVMConfigError",
-			ErrorMessage: "refusing to restore networked snapshot for tool with empty egress_allowlist (fail-closed)",
-			DurationMS:   1,
-		}
-	}
-	if snapshotMode {
-		firecrackerSnapshotMu.Lock()
-		defer firecrackerSnapshotMu.Unlock()
-	}
-
 	// 仅在未同时注入测试用 APIClient 和 GuestRPC 时启动真实 Firecracker / Jailer 进程
-	injectedMock := cfg.APIClient != nil && cfg.GuestRPC != nil
 	var procCancel context.CancelFunc
 	var procDone chan struct{}
 	var procErrMu sync.Mutex
@@ -574,11 +598,11 @@ func (e *MicroVMExecutor) executeFirecracker(
 		}
 
 		go func() {
+			defer close(procDone)
 			err := cfg.Runner.Run(procCtx, procName, procArgs, nil, io.Discard, stderrBuf)
 			procErrMu.Lock()
 			procErr = err
 			procErrMu.Unlock()
-			close(procDone)
 		}()
 
 		getProcErr := func() error {
@@ -972,8 +996,9 @@ func (e *MicroVMExecutor) executeWasmtime(
 			wasmBytes = []byte(rawSrc)
 		} else {
 			encoded := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(rawSrc), wasmBase64Prefix))
+			compact := strings.NewReplacer("\r", "", "\n", "").Replace(encoded)
 			maxEncodedLen := base64.StdEncoding.EncodedLen(maxWasmPayloadBytes)
-			if len(encoded) > maxEncodedLen {
+			if len(compact) > maxEncodedLen {
 				return ExecutionResult{
 					Success:      false,
 					ErrorType:    "MicroVMConfigError",
@@ -981,7 +1006,7 @@ func (e *MicroVMExecutor) executeWasmtime(
 					DurationMS:   MeasureExecution(start),
 				}
 			}
-			wasmBytes, err = base64.StdEncoding.DecodeString(encoded)
+			wasmBytes, err = base64.StdEncoding.DecodeString(compact)
 			if err != nil {
 				return ExecutionResult{
 					Success:      false,
@@ -1458,6 +1483,24 @@ func (g *vsockGuestRPC) Invoke(ctx context.Context, vsockPath string, port uint3
 	return parsed, nil
 }
 
+func verifySnapshotNoNetworkManifest(snapshotPath string) error {
+	manifestPath := snapshotPath + ".manifest.json"
+	raw, err := os.ReadFile(manifestPath)
+	if err != nil {
+		return fmt.Errorf("snapshot isolation manifest %q missing (fail-closed): %w", manifestPath, err)
+	}
+	var meta struct {
+		HasNetwork *bool `json:"has_network"`
+	}
+	if err := json.Unmarshal(raw, &meta); err != nil {
+		return fmt.Errorf("invalid snapshot isolation manifest %q: %w", manifestPath, err)
+	}
+	if meta.HasNetwork == nil || *meta.HasNetwork {
+		return fmt.Errorf("snapshot %q does not guarantee network-free state (has_network must be false)", snapshotPath)
+	}
+	return nil
+}
+
 func waitForSocket(ctx context.Context, sockPath string, timeout time.Duration, procDone <-chan struct{}, getProcErr func() error) error {
 	deadline := time.Now().Add(timeout)
 	ticker := time.NewTicker(microVMSocketPollInterval)
@@ -1473,16 +1516,22 @@ func waitForSocket(ctx context.Context, sockPath string, timeout time.Duration, 
 	}
 
 	for {
-		if info, err := os.Lstat(sockPath); err == nil {
-			if info.Mode()&os.ModeSocket != 0 {
-				return nil
-			}
-			return fmt.Errorf("api socket path %s exists but is not a unix socket (mode %s)", sockPath, info.Mode())
-		}
+		// 优先检查进程是否已退出，避免进程创建 socket 后秒崩残留文件被误判为就绪
 		select {
 		case <-procDone:
 			return exitedErr()
 		default:
+		}
+		if info, err := os.Lstat(sockPath); err == nil {
+			select {
+			case <-procDone:
+				return exitedErr()
+			default:
+			}
+			if info.Mode()&os.ModeSocket != 0 {
+				return nil
+			}
+			return fmt.Errorf("api socket path %s exists but is not a unix socket (mode %s)", sockPath, info.Mode())
 		}
 		if time.Now().After(deadline) {
 			return fmt.Errorf("timed out after %s waiting for %s", timeout, sockPath)

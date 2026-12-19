@@ -9,10 +9,16 @@ import (
 	"unicode/utf8"
 )
 
+const (
+	maxYAMLDepth = 64
+	maxYAMLNodes = 50000
+)
+
 type yamlLine struct {
-	num    int
-	indent int
-	text   string
+	num           int
+	indent        int
+	text          string
+	hasLeadingTab bool
 }
 
 // ParseYAML 解析纯 Go 零外部依赖的 YAML 1.2 子集，支持映射、块/行内序列、行内映射、单双引号转义、块标量 (| / >) 与注释剥离。
@@ -25,14 +31,25 @@ func ParseYAML(input string) (any, error) {
 	for idx, raw := range rawLines {
 		lineNo := idx + 1
 		indent := 0
+		hasLeadingTab := false
 		for indent < len(raw) {
 			if raw[indent] == ' ' {
 				indent++
 			} else if raw[indent] == '\t' {
-				return nil, fmt.Errorf("yaml line %d: tab indentation is not permitted", lineNo)
+				hasLeadingTab = true
+				break
 			} else {
 				break
 			}
+		}
+		if hasLeadingTab {
+			lines = append(lines, yamlLine{
+				num:           lineNo,
+				indent:        indent,
+				text:          raw[indent:],
+				hasLeadingTab: true,
+			})
+			continue
 		}
 		trimmed := stripYAMLComment(raw[indent:])
 		trimmed = strings.TrimRight(trimmed, " \t")
@@ -56,32 +73,42 @@ func ParseYAML(input string) (any, error) {
 		rawLines: rawLines,
 		lines:    lines,
 	}
-	val, err := p.parseNode(lines[0].indent)
+	val, err := p.parseNode(lines[0].indent, 0)
 	if err != nil {
 		return nil, err
 	}
 	if p.pos < len(p.lines) {
 		cur := p.lines[p.pos]
+		if cur.hasLeadingTab {
+			return nil, fmt.Errorf("yaml line %d: tab indentation is not permitted", cur.num)
+		}
 		return nil, fmt.Errorf("yaml line %d: unexpected trailing indentation or content %q", cur.num, cur.text)
 	}
 	return val, nil
 }
 
-// ExpandEnvVars 递归替换结构化 YAML 数据中的 ${VAR} 与 ${VAR:-default} 环境变量占位符。
+// ExpandEnvVars 递归替换结构化 YAML 数据中的 ${VAR} 与 ${VAR:-default} 环境变量占位符（带最大深度保护）。
 func ExpandEnvVars(v any) any {
+	return expandEnvVars(v, 0)
+}
+
+func expandEnvVars(v any, depth int) any {
+	if depth > maxYAMLDepth {
+		return v
+	}
 	switch tv := v.(type) {
 	case string:
 		return ExpandEnvString(tv)
 	case []any:
 		out := make([]any, len(tv))
 		for i, item := range tv {
-			out[i] = ExpandEnvVars(item)
+			out[i] = expandEnvVars(item, depth+1)
 		}
 		return out
 	case map[string]any:
 		out := make(map[string]any, len(tv))
 		for k, val := range tv {
-			out[k] = ExpandEnvVars(val)
+			out[k] = expandEnvVars(val, depth+1)
 		}
 		return out
 	default:
@@ -166,33 +193,61 @@ func findEnvCloseBrace(s string, start int) int {
 }
 
 type yamlParser struct {
-	rawLines []string
-	lines    []yamlLine
-	pos      int
+	rawLines  []string
+	lines     []yamlLine
+	pos       int
+	nodeCount int
 }
 
-func (p *yamlParser) parseNode(expectedIndent int) (any, error) {
+func (p *yamlParser) countNode(lineNo int) error {
+	p.nodeCount++
+	if p.nodeCount > maxYAMLNodes {
+		return fmt.Errorf("yaml line %d: maximum node budget (%d) exceeded", lineNo, maxYAMLNodes)
+	}
+	return nil
+}
+
+func (p *yamlParser) parseNode(expectedIndent, depth int) (any, error) {
 	if p.pos >= len(p.lines) {
 		return nil, nil
 	}
 	cur := p.lines[p.pos]
+	if cur.hasLeadingTab {
+		return nil, fmt.Errorf("yaml line %d: tab indentation is not permitted", cur.num)
+	}
+	if depth > maxYAMLDepth {
+		return nil, fmt.Errorf("yaml line %d: maximum nesting depth (%d) exceeded", cur.num, maxYAMLDepth)
+	}
+	if err := p.countNode(cur.num); err != nil {
+		return nil, err
+	}
 	if cur.indent < expectedIndent {
 		return nil, nil
 	}
 	if isSeqLine(cur.text) {
-		return p.parseSequence(cur.indent)
+		return p.parseSequence(cur.indent, depth)
 	}
 	if _, _, isMap := splitMappingKeyValue(cur.text); isMap {
-		return p.parseMapping(cur.indent)
+		return p.parseMapping(cur.indent, depth)
 	}
 	p.pos++
-	return parseYAMLScalarOrFlow(cur.text, cur.num)
+	return parseYAMLScalarOrFlowDepth(cur.text, cur.num, depth, &p.nodeCount)
 }
 
-func (p *yamlParser) parseSequence(seqIndent int) ([]any, error) {
+func (p *yamlParser) parseSequence(seqIndent, depth int) ([]any, error) {
+	if depth > maxYAMLDepth {
+		lineNo := 0
+		if p.pos < len(p.lines) {
+			lineNo = p.lines[p.pos].num
+		}
+		return nil, fmt.Errorf("yaml line %d: maximum nesting depth (%d) exceeded", lineNo, maxYAMLDepth)
+	}
 	out := make([]any, 0)
 	for p.pos < len(p.lines) {
 		cur := p.lines[p.pos]
+		if cur.hasLeadingTab {
+			return nil, fmt.Errorf("yaml line %d: tab indentation is not permitted", cur.num)
+		}
 		if cur.indent < seqIndent {
 			break
 		}
@@ -202,11 +257,17 @@ func (p *yamlParser) parseSequence(seqIndent int) ([]any, error) {
 		if !isSeqLine(cur.text) {
 			break
 		}
+		if err := p.countNode(cur.num); err != nil {
+			return nil, err
+		}
 		rest := strings.TrimSpace(cur.text[1:])
 		if rest == "" {
 			p.pos++
+			if p.pos < len(p.lines) && p.lines[p.pos].hasLeadingTab {
+				return nil, fmt.Errorf("yaml line %d: tab indentation is not permitted", p.lines[p.pos].num)
+			}
 			if p.pos < len(p.lines) && p.lines[p.pos].indent > seqIndent {
-				val, err := p.parseNode(p.lines[p.pos].indent)
+				val, err := p.parseNode(p.lines[p.pos].indent, depth+1)
 				if err != nil {
 					return nil, err
 				}
@@ -228,8 +289,11 @@ func (p *yamlParser) parseSequence(seqIndent int) ([]any, error) {
 			m := make(map[string]any)
 			p.pos++
 			if valPart == "" {
+				if p.pos < len(p.lines) && p.lines[p.pos].hasLeadingTab {
+					return nil, fmt.Errorf("yaml line %d: tab indentation is not permitted", p.lines[p.pos].num)
+				}
 				if p.pos < len(p.lines) && (p.lines[p.pos].indent > itemIndent || (p.lines[p.pos].indent == itemIndent && isSeqLine(p.lines[p.pos].text))) {
-					nested, err := p.parseNode(p.lines[p.pos].indent)
+					nested, err := p.parseNode(p.lines[p.pos].indent, depth+1)
 					if err != nil {
 						return nil, err
 					}
@@ -244,7 +308,7 @@ func (p *yamlParser) parseSequence(seqIndent int) ([]any, error) {
 				}
 				m[key] = blockVal
 			} else {
-				v, err := parseYAMLScalarOrFlow(valPart, cur.num)
+				v, err := parseYAMLScalarOrFlowDepth(valPart, cur.num, depth+1, &p.nodeCount)
 				if err != nil {
 					return nil, err
 				}
@@ -253,6 +317,9 @@ func (p *yamlParser) parseSequence(seqIndent int) ([]any, error) {
 			// 继续读取同一列表项下的其余同级映射键
 			for p.pos < len(p.lines) {
 				nxt := p.lines[p.pos]
+				if nxt.hasLeadingTab {
+					return nil, fmt.Errorf("yaml line %d: tab indentation is not permitted", nxt.num)
+				}
 				if nxt.indent < itemIndent {
 					break
 				}
@@ -262,11 +329,14 @@ func (p *yamlParser) parseSequence(seqIndent int) ([]any, error) {
 				if isSeqLine(nxt.text) {
 					break
 				}
-				subMap, err := p.parseMapping(itemIndent)
+				subMap, err := p.parseMapping(itemIndent, depth+1)
 				if err != nil {
 					return nil, err
 				}
 				for k, v := range subMap {
+					if _, exists := m[k]; exists {
+						return nil, fmt.Errorf("yaml line %d: duplicate mapping key %q", nxt.num, k)
+					}
 					m[k] = v
 				}
 				break
@@ -288,7 +358,7 @@ func (p *yamlParser) parseSequence(seqIndent int) ([]any, error) {
 			continue
 		}
 		p.pos++
-		v, err := parseYAMLScalarOrFlow(rest, cur.num)
+		v, err := parseYAMLScalarOrFlowDepth(rest, cur.num, depth+1, &p.nodeCount)
 		if err != nil {
 			return nil, err
 		}
@@ -297,10 +367,20 @@ func (p *yamlParser) parseSequence(seqIndent int) ([]any, error) {
 	return out, nil
 }
 
-func (p *yamlParser) parseMapping(mapIndent int) (map[string]any, error) {
+func (p *yamlParser) parseMapping(mapIndent, depth int) (map[string]any, error) {
+	if depth > maxYAMLDepth {
+		lineNo := 0
+		if p.pos < len(p.lines) {
+			lineNo = p.lines[p.pos].num
+		}
+		return nil, fmt.Errorf("yaml line %d: maximum nesting depth (%d) exceeded", lineNo, maxYAMLDepth)
+	}
 	out := make(map[string]any)
 	for p.pos < len(p.lines) {
 		cur := p.lines[p.pos]
+		if cur.hasLeadingTab {
+			return nil, fmt.Errorf("yaml line %d: tab indentation is not permitted", cur.num)
+		}
 		if cur.indent < mapIndent {
 			break
 		}
@@ -314,10 +394,19 @@ func (p *yamlParser) parseMapping(mapIndent int) (map[string]any, error) {
 		if !isMap {
 			return nil, fmt.Errorf("yaml line %d: expected key: value mapping entry, got %q", cur.num, cur.text)
 		}
+		if _, exists := out[key]; exists {
+			return nil, fmt.Errorf("yaml line %d: duplicate mapping key %q", cur.num, key)
+		}
+		if err := p.countNode(cur.num); err != nil {
+			return nil, err
+		}
 		p.pos++
 		if valPart == "" {
+			if p.pos < len(p.lines) && p.lines[p.pos].hasLeadingTab {
+				return nil, fmt.Errorf("yaml line %d: tab indentation is not permitted", p.lines[p.pos].num)
+			}
 			if p.pos < len(p.lines) && (p.lines[p.pos].indent > mapIndent || (p.lines[p.pos].indent == mapIndent && isSeqLine(p.lines[p.pos].text))) {
-				val, err := p.parseNode(p.lines[p.pos].indent)
+				val, err := p.parseNode(p.lines[p.pos].indent, depth+1)
 				if err != nil {
 					return nil, err
 				}
@@ -335,7 +424,7 @@ func (p *yamlParser) parseMapping(mapIndent int) (map[string]any, error) {
 			out[key] = blockVal
 			continue
 		}
-		val, err := parseYAMLScalarOrFlow(valPart, cur.num)
+		val, err := parseYAMLScalarOrFlowDepth(valPart, cur.num, depth+1, &p.nodeCount)
 		if err != nil {
 			return nil, err
 		}
@@ -353,31 +442,44 @@ func (p *yamlParser) parseBlockScalar(headerLineNum, parentIndent int, header st
 		chomp = "keep"
 	}
 
-	var nextNonEmptyIdx int
-	if p.pos < len(p.lines) {
-		nextNonEmptyIdx = p.lines[p.pos].num - 1
-	} else {
-		return "", nil
-	}
-	if p.lines[p.pos].indent <= parentIndent {
-		return "", nil
-	}
-	blockIndent := p.lines[p.pos].indent
-
-	// 按 rawLines 收集属于块标量的连续行（保留空行并忽略首行内容之前的纯注释行）
-	var rawBlockLines []string
+	// 直接扫描原始行 rawLines，避免预处理阶段剥离首行 '#' 注释或 Shebang (如 #!/usr/bin/env python3)
 	startRawIdx := headerLineNum // 1-based lineNum 即下一行 0-based index
-	lastNonEmptyRawIdx := startRawIdx - 1
+	var rawBlockLines []string
+	blockIndent := -1
+	lastContentRawIdx := startRawIdx - 1
+
 	for idx := startRawIdx; idx < len(p.rawLines); idx++ {
 		raw := p.rawLines[idx]
-		if idx < nextNonEmptyIdx {
-			if strings.TrimSpace(raw) == "" {
+		if blockIndent < 0 {
+			// 尚未确定块缩进：跳过前导纯空行，定位首个非空原始行（保留 '#' / '#!' 字面行）
+			if raw == "" || strings.Trim(raw, " ") == "" {
 				rawBlockLines = append(rawBlockLines, "")
+				continue
 			}
+			ind := 0
+			for ind < len(raw) && raw[ind] == ' ' {
+				ind++
+			}
+			if ind < len(raw) && raw[ind] == '\t' && ind <= parentIndent {
+				return "", fmt.Errorf("yaml line %d: tab indentation is not permitted", idx+1)
+			}
+			if ind <= parentIndent {
+				// 首个非空行未超过父级缩进，说明块标量为空（若是块外注释或下一键则均不消费）
+				break
+			}
+			blockIndent = ind
+			rawBlockLines = append(rawBlockLines, raw[blockIndent:])
+			lastContentRawIdx = idx
 			continue
 		}
-		if strings.TrimSpace(raw) == "" {
-			rawBlockLines = append(rawBlockLines, "")
+
+		// 已确定块缩进：纯空行/仅空格行保留为空行或超出缩进后的尾空格
+		if raw == "" || strings.Trim(raw, " ") == "" {
+			if len(raw) > blockIndent {
+				rawBlockLines = append(rawBlockLines, raw[blockIndent:])
+			} else {
+				rawBlockLines = append(rawBlockLines, "")
+			}
 			continue
 		}
 		ind := 0
@@ -385,14 +487,17 @@ func (p *yamlParser) parseBlockScalar(headerLineNum, parentIndent int, header st
 			ind++
 		}
 		if ind < blockIndent {
+			if ind < len(raw) && raw[ind] == '\t' {
+				return "", fmt.Errorf("yaml line %d: tab indentation is not permitted", idx+1)
+			}
 			break
 		}
 		rawBlockLines = append(rawBlockLines, raw[blockIndent:])
-		lastNonEmptyRawIdx = idx
+		lastContentRawIdx = idx
 	}
 
-	// 推进 p.pos 跳过已被块标量消费的行
-	for p.pos < len(p.lines) && p.lines[p.pos].num-1 <= lastNonEmptyRawIdx {
+	// 推进 p.pos 跳过确实被块标量消费的行
+	for p.pos < len(p.lines) && p.lines[p.pos].num-1 <= lastContentRawIdx {
 		p.pos++
 	}
 
@@ -450,6 +555,18 @@ func isBlockScalarHeader(val string) bool {
 	}
 }
 
+func canStartYAMLQuote(s string, i int) bool {
+	if i == 0 {
+		return true
+	}
+	switch s[i-1] {
+	case ' ', '\t', ':', ',', '[', '{':
+		return true
+	default:
+		return false
+	}
+}
+
 func stripYAMLComment(s string) string {
 	inSingle := false
 	inDouble := false
@@ -480,11 +597,11 @@ func stripYAMLComment(s string) string {
 			}
 			continue
 		}
-		if ch == '\'' {
+		if ch == '\'' && canStartYAMLQuote(s, i) {
 			inSingle = true
 			continue
 		}
-		if ch == '"' {
+		if ch == '"' && canStartYAMLQuote(s, i) {
 			inDouble = true
 			continue
 		}
@@ -572,16 +689,19 @@ func splitMappingKeyValueMode(s string, allowTightColon bool) (key, valPart stri
 	return "", "", false
 }
 
-func parseYAMLScalarOrFlow(raw string, lineNo int) (any, error) {
+func parseYAMLScalarOrFlowDepth(raw string, lineNo, depth int, nodeCount *int) (any, error) {
+	if depth > maxYAMLDepth {
+		return nil, fmt.Errorf("yaml line %d: maximum nesting depth (%d) exceeded", lineNo, maxYAMLDepth)
+	}
 	s := strings.TrimSpace(raw)
 	if s == "" {
 		return nil, nil
 	}
 	if s[0] == '[' {
-		return parseFlowArray(s, lineNo)
+		return parseFlowArray(s, lineNo, depth, nodeCount)
 	}
 	if s[0] == '{' {
-		return parseFlowMap(s, lineNo)
+		return parseFlowMap(s, lineNo, depth, nodeCount)
 	}
 	if s[0] == '"' || s[0] == '\'' {
 		return parseQuotedString(s, lineNo)
@@ -661,6 +781,28 @@ func parseQuotedString(s string, lineNo int) (string, error) {
 			b.WriteByte('/')
 		case '0':
 			b.WriteByte(0)
+		case 'a':
+			b.WriteByte('\a')
+		case 'b':
+			b.WriteByte('\b')
+		case 'v':
+			b.WriteByte('\v')
+		case 'f':
+			b.WriteByte('\f')
+		case 'e':
+			b.WriteByte(0x1b)
+		case ' ':
+			b.WriteByte(' ')
+		case 'x':
+			if i+2 >= len(inner) {
+				return "", fmt.Errorf("yaml line %d: invalid \\x escape", lineNo)
+			}
+			code, err := strconv.ParseUint(inner[i+1:i+3], 16, 8)
+			if err != nil {
+				return "", fmt.Errorf("yaml line %d: invalid \\x hex %q", lineNo, inner[i+1:i+3])
+			}
+			b.WriteByte(byte(code))
+			i += 2
 		case 'u':
 			if i+4 >= len(inner) {
 				return "", fmt.Errorf("yaml line %d: invalid \\u escape", lineNo)
@@ -669,18 +811,41 @@ func parseQuotedString(s string, lineNo int) (string, error) {
 			if err != nil {
 				return "", fmt.Errorf("yaml line %d: invalid \\u hex %q", lineNo, inner[i+1:i+5])
 			}
+			r := rune(code)
+			if !utf8.ValidRune(r) {
+				return "", fmt.Errorf("yaml line %d: invalid Unicode code point \\u%s", lineNo, inner[i+1:i+5])
+			}
 			var buf [utf8.UTFMax]byte
-			n := utf8.EncodeRune(buf[:], rune(code))
+			n := utf8.EncodeRune(buf[:], r)
 			b.Write(buf[:n])
 			i += 4
+		case 'U':
+			if i+8 >= len(inner) {
+				return "", fmt.Errorf("yaml line %d: invalid \\U escape", lineNo)
+			}
+			code, err := strconv.ParseUint(inner[i+1:i+9], 16, 32)
+			if err != nil {
+				return "", fmt.Errorf("yaml line %d: invalid \\U hex %q", lineNo, inner[i+1:i+9])
+			}
+			r := rune(code)
+			if !utf8.ValidRune(r) {
+				return "", fmt.Errorf("yaml line %d: invalid Unicode code point \\U%s", lineNo, inner[i+1:i+9])
+			}
+			var buf [utf8.UTFMax]byte
+			n := utf8.EncodeRune(buf[:], r)
+			b.Write(buf[:n])
+			i += 8
 		default:
-			b.WriteByte(inner[i])
+			return "", fmt.Errorf("yaml line %d: invalid escape sequence \\%c in double-quoted string", lineNo, inner[i])
 		}
 	}
 	return b.String(), nil
 }
 
-func parseFlowArray(s string, lineNo int) ([]any, error) {
+func parseFlowArray(s string, lineNo, depth int, nodeCount *int) ([]any, error) {
+	if depth > maxYAMLDepth {
+		return nil, fmt.Errorf("yaml line %d: maximum nesting depth (%d) exceeded", lineNo, maxYAMLDepth)
+	}
 	if len(s) < 2 || s[len(s)-1] != ']' {
 		return nil, fmt.Errorf("yaml line %d: malformed flow array %q", lineNo, s)
 	}
@@ -688,13 +853,19 @@ func parseFlowArray(s string, lineNo int) ([]any, error) {
 	if inner == "" {
 		return []any{}, nil
 	}
-	parts, err := splitFlowItems(inner, lineNo)
+	parts, err := splitFlowItems(inner, lineNo, depth+1)
 	if err != nil {
 		return nil, err
 	}
 	out := make([]any, 0, len(parts))
 	for _, p := range parts {
-		v, err := parseYAMLScalarOrFlow(p, lineNo)
+		if nodeCount != nil {
+			*nodeCount++
+			if *nodeCount > maxYAMLNodes {
+				return nil, fmt.Errorf("yaml line %d: maximum node budget (%d) exceeded", lineNo, maxYAMLNodes)
+			}
+		}
+		v, err := parseYAMLScalarOrFlowDepth(p, lineNo, depth+1, nodeCount)
 		if err != nil {
 			return nil, err
 		}
@@ -703,7 +874,10 @@ func parseFlowArray(s string, lineNo int) ([]any, error) {
 	return out, nil
 }
 
-func parseFlowMap(s string, lineNo int) (map[string]any, error) {
+func parseFlowMap(s string, lineNo, depth int, nodeCount *int) (map[string]any, error) {
+	if depth > maxYAMLDepth {
+		return nil, fmt.Errorf("yaml line %d: maximum nesting depth (%d) exceeded", lineNo, maxYAMLDepth)
+	}
 	if len(s) < 2 || s[len(s)-1] != '}' {
 		return nil, fmt.Errorf("yaml line %d: malformed flow map %q", lineNo, s)
 	}
@@ -711,17 +885,26 @@ func parseFlowMap(s string, lineNo int) (map[string]any, error) {
 	if inner == "" {
 		return map[string]any{}, nil
 	}
-	parts, err := splitFlowItems(inner, lineNo)
+	parts, err := splitFlowItems(inner, lineNo, depth+1)
 	if err != nil {
 		return nil, err
 	}
 	out := make(map[string]any, len(parts))
 	for _, p := range parts {
+		if nodeCount != nil {
+			*nodeCount++
+			if *nodeCount > maxYAMLNodes {
+				return nil, fmt.Errorf("yaml line %d: maximum node budget (%d) exceeded", lineNo, maxYAMLNodes)
+			}
+		}
 		k, vPart, ok := splitMappingKeyValueMode(p, true)
 		if !ok {
 			return nil, fmt.Errorf("yaml line %d: invalid flow map entry %q", lineNo, p)
 		}
-		v, err := parseYAMLScalarOrFlow(vPart, lineNo)
+		if _, exists := out[k]; exists {
+			return nil, fmt.Errorf("yaml line %d: duplicate mapping key %q", lineNo, k)
+		}
+		v, err := parseYAMLScalarOrFlowDepth(vPart, lineNo, depth+1, nodeCount)
 		if err != nil {
 			return nil, err
 		}
@@ -730,7 +913,10 @@ func parseFlowMap(s string, lineNo int) (map[string]any, error) {
 	return out, nil
 }
 
-func splitFlowItems(s string, lineNo int) ([]string, error) {
+func splitFlowItems(s string, lineNo, baseDepth int) ([]string, error) {
+	if baseDepth > maxYAMLDepth {
+		return nil, fmt.Errorf("yaml line %d: maximum nesting depth (%d) exceeded", lineNo, maxYAMLDepth)
+	}
 	var parts []string
 	depth := 0
 	inSingle := false
@@ -766,11 +952,18 @@ func splitFlowItems(s string, lineNo int) ([]string, error) {
 		}
 		switch ch {
 		case '\'':
-			inSingle = true
+			if canStartYAMLQuote(s, i) {
+				inSingle = true
+			}
 		case '"':
-			inDouble = true
+			if canStartYAMLQuote(s, i) {
+				inDouble = true
+			}
 		case '[', '{':
 			depth++
+			if baseDepth+depth > maxYAMLDepth {
+				return nil, fmt.Errorf("yaml line %d: maximum nesting depth (%d) exceeded", lineNo, maxYAMLDepth)
+			}
 		case ']', '}':
 			depth--
 			if depth < 0 {

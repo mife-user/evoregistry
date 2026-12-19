@@ -298,8 +298,8 @@ flowchart TB
 - [x] **H3-02** `✅ 已完成 (2026-12-19)`：`NATSBus` 写路径补齐写超时防 `connMu` 全局死锁、限制单行读取长度、丢消息告警、`recover()`、重连补 `inboxes`、校验帧尾 `\r\n` 与通配符；`RedisRedlock` 限制行长、向全部节点释放、支持失败重试与节点去重（解决 `P0-14`, `P0-15`, `P1-22`）
 - [x] **H3-03** `✅ 已完成 (2026-12-19)`：`mcp.Server` `s.sessions` 增加最大容量与 LRU/到期淘汰；`validateMCPOrigin` 严格校验完整 origin 防 DNS Rebinding；`shadow_mirror` 非阻塞抢信号量并深拷贝 `args`；`http.Server` 补齐 `ReadTimeout`/`IdleTimeout`/`MaxHeaderBytes`（解决 `P0-14`, `P1-10`, `P1-11`, `P1-12`）
 - [x] **H3-04** `✅ 已完成 (2026-12-19)`：`schema/validator.go` 限制 `toBigRat` 科学计数法指数范围防 `1e999999999` OOM，全部递归关键字与 `deepCopyValue` 增加 `maxDepth=64` 与环检测，`uniqueItems`/`enum` 计入 `evalBudget`（解决 `P0-14`）
-- [ ] **H3-05** `⏳ 待启动`：`yaml.go` 增加最大递归深度保护、修复块标量误删首行 `#`/Shebang Bug、限制引号态触发条件、拒绝非法转义与重复安全键（解决 `P0-14`, `P1-09`）
-- [ ] **H3-06** `⏳ 待启动`：`PostgresAdvisoryLocker` 隔离独立小型连接池防池级死锁并在异常路径返回 `driver.ErrBadConn`；`Darwin` 调整锁 TTL 并支持续租、工单状态 CAS、`SubmitArtifact` 失败回滚与非递归重试（解决 `P0-15`, `P1-01`）
+- [-] **H3-05** `🚧 进行中`：`yaml.go` 增加最大递归深度保护、修复块标量误删首行 `#`/Shebang Bug、限制引号态触发条件、拒绝非法转义与重复安全键（解决 `P0-14`, `P1-09`）
+- [-] **H3-06** `🚧 进行中`：`PostgresAdvisoryLocker` 隔离独立小型连接池防池级死锁并在异常路径返回 `driver.ErrBadConn`；`Darwin` 调整锁 TTL 并支持续租、工单状态 CAS、`SubmitArtifact` 失败回滚与非递归重试（解决 `P0-15`, `P1-01`）
 - [ ] **H3-07** `⏳ 待启动`：`BudgetGuard` 严格拦截 `NaN`/`±Inf`/负数/`int64` 溢出并修复 `res.settled` 并发竞态；`collector` 加窗口上限并修复 `Publish` 失败不重触发；`llm_provider` 改为单遍 JSON 扫描提取补丁（解决 `P0-15`, `P1-23`）
 - [ ] **H3-08** `⏳ 待启动`：修复 `evoregistry_darwin_runs` 状态标签为 `mutating`/`promoted`；`MetricsRegistry` 拦截 `NaN`/`Inf`/非法 `Method`、转义 `\r`、先解锁再写 HTTP 响应；修复 `OTLPExporter.Stop` 超时泄漏与双循环竞态；`TimeoutMS` 全链路钳位；`SkillOrchestrator` 依赖切片拷贝；升级随机 ID 至 128-bit（解决 `P1-18`, `P1-23`, `P2-01`, `P2-15`）
 

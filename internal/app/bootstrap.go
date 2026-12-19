@@ -67,6 +67,7 @@ type Application struct {
 	Provider       *darwin.DeterministicRepairProvider
 	ActiveProvider darwin.LLMProvider
 	Darwin         *darwin.Worker
+	pgLockerClose  func() error
 	Policy         *policy.Engine
 	Authz          *authz.Authorizer
 	Audit          *authz.AuditLog
@@ -289,7 +290,11 @@ func NewAllInOneWithDeps(cfg config.Config, customStore store.Store, customBus e
 		}
 	}
 	var egressProxy *egress.TransparentProxy
+	var pgLockerClose func() error
 	cleanupDeps := func() {
+		if pgLockerClose != nil {
+			_ = pgLockerClose()
+		}
 		if egressProxy != nil {
 			_ = egressProxy.Close(context.Background())
 		}
@@ -440,11 +445,18 @@ func NewAllInOneWithDeps(cfg config.Config, customStore store.Store, customBus e
 			cleanupDeps()
 			return nil, fmt.Errorf("darwin lock_driver=postgres requires postgres storage driver")
 		}
-		pgLocker, lErr := darwin.NewPostgresAdvisoryLocker(sqlSt.DB())
+		var pgLocker *darwin.PostgresAdvisoryLocker
+		var lErr error
+		if strings.TrimSpace(cfg.StorageDSN) != "" {
+			pgLocker, lErr = darwin.NewPostgresAdvisoryLockerFromDSN(context.Background(), cfg.StorageDSN)
+		} else {
+			pgLocker, lErr = darwin.NewPostgresAdvisoryLocker(sqlSt.DB())
+		}
 		if lErr != nil {
 			cleanupDeps()
 			return nil, lErr
 		}
+		pgLockerClose = pgLocker.Close
 		dw.SetLocker(pgLocker)
 	case "redis":
 		nodes := make([]darwin.RedisNodeConfig, 0, len(cfg.DarwinRedisAddrs))
@@ -661,6 +673,7 @@ func NewAllInOneWithDeps(cfg config.Config, customStore store.Store, customBus e
 		Provider:       prov,
 		ActiveProvider: activeProvider,
 		Darwin:         dw,
+		pgLockerClose:  pgLockerClose,
 		Policy:         pol,
 		Authz:          authzEngine,
 		Audit:          auditLog,
@@ -699,6 +712,16 @@ func (a *Application) Close(ctx context.Context) error {
 	}
 	if a.Audit != nil {
 		if err := a.Audit.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if a.Darwin != nil {
+		if err := a.Darwin.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if a.pgLockerClose != nil {
+		if err := a.pgLockerClose(); err != nil {
 			errs = append(errs, err)
 		}
 	}

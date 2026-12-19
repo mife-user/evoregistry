@@ -98,6 +98,14 @@ var ErrApprovalConflict = errors.New("approval status conflict")
 // ErrRouteConflict 表示路由记录版本号与 CAS 预期版本不匹配。
 var ErrRouteConflict = errors.New("route version conflict")
 
+// ErrEvolutionRunConflict 表示演化工单版本号与 CAS 预期版本不匹配。
+var ErrEvolutionRunConflict = errors.New("evolution run version conflict")
+
+// EvolutionRunCASStore 提供基于版本号的演化工单乐观锁 CAS 更新能力。
+type EvolutionRunCASStore interface {
+	PutEvolutionRunCAS(expectedVersion int64, run v1.EvolutionRun) (v1.EvolutionRun, error)
+}
+
 // RouteCASStore 提供基于版本号的路由乐观锁 CAS 与原子 Outbox 广播能力。
 type RouteCASStore interface {
 	PutRouteCAS(expectedVersion int64, route v1.AliasRoute, outbox *cloudevents.Event, ownerToken string, ttl time.Duration) (v1.AliasRoute, error)

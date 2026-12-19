@@ -580,3 +580,200 @@ func TestRedisRedlockHardeningH302(t *testing.T) {
 		t.Fatal("expected retry-key released on recovered node n3")
 	}
 }
+
+func TestH306PostgresAdvisoryLockerRenewAndBadConnDiscard(t *testing.T) {
+	ln := newDarwinPipeListener("127.0.0.1:5432")
+	defer ln.Close()
+
+	var mu sync.Mutex
+	heldLocks := make(map[int64]bool)
+	var connCount atomic.Int32
+	var failUnlock atomic.Bool
+	var failPing atomic.Bool
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			nc, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			connCount.Add(1)
+			wg.Add(1)
+			go func(c net.Conn) {
+				defer wg.Done()
+				defer c.Close()
+				var lenBuf [4]byte
+				if _, err := io.ReadFull(c, lenBuf[:]); err != nil {
+					return
+				}
+				ml := int(binary.BigEndian.Uint32(lenBuf[:]))
+				buf := make([]byte, ml-4)
+				if _, err := io.ReadFull(c, buf); err != nil {
+					return
+				}
+				r := bufio.NewReader(c)
+				w := bufio.NewWriter(c)
+				_, _ = w.Write([]byte{'R', 0, 0, 0, 8, 0, 0, 0, 0, 'Z', 0, 0, 0, 5, 'I'})
+				_ = w.Flush()
+
+				var lastQ, lastParam string
+				for {
+					var hdr [5]byte
+					if _, err := io.ReadFull(r, hdr[:]); err != nil {
+						return
+					}
+					flen := int(binary.BigEndian.Uint32(hdr[1:5])) - 4
+					var payload []byte
+					if flen > 0 {
+						payload = make([]byte, flen)
+						if _, err := io.ReadFull(r, payload); err != nil {
+							return
+						}
+					}
+					switch hdr[0] {
+					case 'X':
+						return
+					case 'P':
+						i := strings.IndexByte(string(payload), 0) + 1
+						j := strings.IndexByte(string(payload[i:]), 0)
+						lastQ = string(payload[i : i+j])
+						_, _ = w.Write([]byte{'1', 0, 0, 0, 4})
+					case 'B':
+						p := 6
+						if p+4 <= len(payload) {
+							l := int(binary.BigEndian.Uint32(payload[p : p+4]))
+							p += 4
+							if l > 0 && p+l <= len(payload) {
+								lastParam = string(payload[p : p+l])
+							}
+						}
+						_, _ = w.Write([]byte{'2', 0, 0, 0, 4})
+					case 'E':
+						if strings.Contains(lastQ, "SELECT 1") {
+							if failPing.Load() {
+								return
+							}
+							var tdBody []byte
+							tdBody = append(tdBody, 0, 1)
+							tdBody = append(tdBody, 'n', 0)
+							tdBody = append(tdBody, 0, 0, 0, 0, 0, 0, 0, 0, 0, 23, 255, 255, 255, 255, 255, 255, 0, 0)
+							var tdHdr [5]byte
+							tdHdr[0] = 'T'
+							binary.BigEndian.PutUint32(tdHdr[1:5], uint32(4+len(tdBody)))
+							_, _ = w.Write(tdHdr[:])
+							_, _ = w.Write(tdBody)
+							_, _ = w.Write([]byte{'D', 0, 0, 0, 11, 0, 1, 0, 0, 0, 1, '1'})
+							_, _ = w.Write([]byte{'C', 0, 0, 0, 13})
+							_, _ = w.WriteString("SELECT 1\x00")
+							continue
+						}
+						id, _ := strconv.ParseInt(lastParam, 10, 64)
+						mu.Lock()
+						res := "f"
+						if strings.Contains(lastQ, "pg_try_advisory_lock") {
+							if !heldLocks[id] {
+								heldLocks[id] = true
+								res = "t"
+							}
+						} else if strings.Contains(lastQ, "pg_advisory_unlock") {
+							if failUnlock.Load() {
+								mu.Unlock()
+								return // 模拟断连导致解锁失败
+							}
+							if heldLocks[id] {
+								delete(heldLocks, id)
+								res = "t"
+							}
+						}
+						mu.Unlock()
+						var tdBody []byte
+						tdBody = append(tdBody, 0, 1)
+						tdBody = append(tdBody, 'o', 'k', 0)
+						tdBody = append(tdBody, 0, 0, 0, 0, 0, 0, 0, 0, 0, 16, 255, 255, 255, 255, 255, 255, 0, 0)
+						var tdHdr [5]byte
+						tdHdr[0] = 'T'
+						binary.BigEndian.PutUint32(tdHdr[1:5], uint32(4+len(tdBody)))
+						_, _ = w.Write(tdHdr[:])
+						_, _ = w.Write(tdBody)
+						_, _ = w.Write([]byte{'D', 0, 0, 0, 11, 0, 1, 0, 0, 0, 1, res[0]})
+						_, _ = w.Write([]byte{'C', 0, 0, 0, 13})
+						_, _ = w.WriteString("SELECT 1\x00")
+					case 'S':
+						_, _ = w.Write([]byte{'Z', 0, 0, 0, 5, 'I'})
+						_ = w.Flush()
+					}
+				}
+			}(nc)
+		}
+	}()
+	defer func() {
+		_ = ln.Close()
+		wg.Wait()
+	}()
+
+	db, err := pgwire.OpenDBWithDialer("postgres://evo:pw@127.0.0.1:5432/evo?sslmode=disable", ln.DialContext)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	locker, err := NewPostgresAdvisoryLocker(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Renew 成功延长有效期
+	lease1, ok, err := locker.TryAcquire(context.Background(), "pg-renew-key", 150*time.Millisecond)
+	if err != nil || !ok {
+		t.Fatalf("TryAcquire failed: ok=%v err=%v", ok, err)
+	}
+	rl, ok := lease1.(RenewableLease)
+	if !ok {
+		t.Fatal("expected pgAdvisoryLease to implement RenewableLease")
+	}
+	exp1 := rl.ExpiresAt()
+	time.Sleep(30 * time.Millisecond)
+	if err := rl.Renew(context.Background(), 500*time.Millisecond); err != nil {
+		t.Fatalf("Renew failed: %v", err)
+	}
+	if !rl.ExpiresAt().After(exp1) {
+		t.Fatalf("expected ExpiresAt extended after Renew: before=%v after=%v", exp1, rl.ExpiresAt())
+	}
+
+	// 2. 解锁断连时必须标记 ErrBadConn 丢弃旧连接，后续 TryAcquire 打开新连接
+	beforeConns := connCount.Load()
+	failUnlock.Store(true)
+	if err := lease1.Release(context.Background()); err == nil {
+		t.Fatal("expected Release error when server drops connection during unlock")
+	}
+	failUnlock.Store(false)
+	lease2, ok, err := locker.TryAcquire(context.Background(), "pg-other-key", 2*time.Second)
+	if err != nil || !ok {
+		t.Fatalf("expected new acquire on fresh conn after bad conn discard, ok=%v err=%v", ok, err)
+	}
+	if connCount.Load() <= beforeConns {
+		t.Fatalf("expected bad connection discarded and new connection opened (before=%d after=%d)", beforeConns, connCount.Load())
+	}
+	// 3. Renew 断连返回 ErrLeaseLost 并销毁连接
+	failPing.Store(true)
+	if err := lease2.(RenewableLease).Renew(context.Background(), time.Second); !errors.Is(err, ErrLeaseLost) {
+		t.Fatalf("expected ErrLeaseLost on Renew disconnect, got %v", err)
+	}
+	failPing.Store(false)
+
+	// 4. MemoryLocker 续租与过期校验
+	ml := NewMemoryLocker()
+	mLease, ok, err := ml.TryAcquire(context.Background(), "mem-k", 50*time.Millisecond)
+	if err != nil || !ok {
+		t.Fatalf("memory TryAcquire failed: %v", err)
+	}
+	if err := mLease.(RenewableLease).Renew(context.Background(), 500*time.Millisecond); err != nil {
+		t.Fatalf("memory Renew failed: %v", err)
+	}
+	_ = mLease.Release(context.Background())
+	if err := mLease.(RenewableLease).Renew(context.Background(), 500*time.Millisecond); !errors.Is(err, ErrLeaseLost) {
+		t.Fatalf("expected ErrLeaseLost after memory lease release, got %v", err)
+	}
+}

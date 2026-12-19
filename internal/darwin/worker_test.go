@@ -2,6 +2,7 @@ package darwin
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"sync/atomic"
 	"testing"
@@ -180,5 +181,153 @@ func TestWorkerIdempotentFailureEventAndContextDeadlineGuard(t *testing.T) {
 	afterDup, _ := st.GetEvolutionRun(run.RunID)
 	if afterDup.AttemptCount != 2 || prov.calls.Load() != 1 {
 		t.Fatalf("expected duplicate failure event ignored, attempts=%d calls=%d", afterDup.AttemptCount, prov.calls.Load())
+	}
+}
+
+type slowPatchProvider struct {
+	delay time.Duration
+	fail  bool
+	calls atomic.Int32
+}
+
+func (p *slowPatchProvider) Name() string { return "slow-patch-provider" }
+
+func (p *slowPatchProvider) GeneratePatch(ctx context.Context, _ RepairRequest) (string, error) {
+	p.calls.Add(1)
+	if p.delay > 0 {
+		select {
+		case <-time.After(p.delay):
+		case <-ctx.Done():
+			return "", ctx.Err()
+		}
+	}
+	if p.fail {
+		return "", errors.New("synthetic llm failure")
+	}
+	return "def execute(p): return {'ok': True}", nil
+}
+
+type failingArtifactStore struct {
+	*store.MemoryWALStore
+	failPut atomic.Bool
+}
+
+func (s *failingArtifactStore) PutArtifact(rec store.ArtifactRecord, outbox *cloudevents.Event) error {
+	if s.failPut.Load() {
+		return errors.New("injected disk full on SubmitArtifact")
+	}
+	return s.MemoryWALStore.PutArtifact(rec, outbox)
+}
+
+func (s *failingArtifactStore) PutArtifactWithOutboxClaim(rec store.ArtifactRecord, outbox *cloudevents.Event, ownerToken string, ttl time.Duration) error {
+	if s.failPut.Load() {
+		return errors.New("injected disk full on SubmitArtifact")
+	}
+	return s.MemoryWALStore.PutArtifactWithOutboxClaim(rec, outbox, ownerToken, ttl)
+}
+
+func TestH306DarwinWorkerLeaseRenewCASSubmitRollbackAndIterativeRetry(t *testing.T) {
+	baseSt, err := store.NewMemoryWALStore("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := &failingArtifactStore{MemoryWALStore: baseSt}
+	bus := events.NewMemoryBus(64)
+	led := ledger.NewService(st, bus)
+	rt := alias.NewRouter(st, bus)
+
+	parentArt := v1.ToolArtifact{
+		Name:            "tool:h306_worker",
+		ActorRole:       v1.ActorHuman,
+		CreatedBy:       "human:test",
+		SideEffectLevel: v1.SideEffectReadOnly,
+		Payload:         v1.ToolPayload{Entrypoint: "main:execute", SourceCode: "def execute(p): return {}"},
+	}
+	parentRec, err := led.SeedActiveArtifact(parentArt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	aliasURI := "tool:h306_worker@stable"
+	_, _ = rt.BindDirect(aliasURI, parentArt.Name, parentRec.Artifact.ContentHash, parentArt.SideEffectLevel)
+
+	// 1. 短 TTL (90ms) + 慢 LLM (220ms) 验证后台自动续租生效，期间并发请求仍被锁互斥拦截
+	slowProv := &slowPatchProvider{delay: 220 * time.Millisecond}
+	locker := NewMemoryLocker()
+	w := NewWorker(slowProv, st, led, rt, bus)
+	w.SetLocker(locker)
+	w.SetLockTTL(90 * time.Millisecond)
+	defer func() { _ = w.Close() }()
+
+	evt := cloudevents.NewEvent(cloudevents.EventTelemetrySLABreached, "tel", parentRec.Artifact.ContentHash, map[string]any{
+		"tool_name":       parentArt.Name,
+		"alias_uri":       aliasURI,
+		"failed_hash":     parentRec.Artifact.ContentHash,
+		"error_signature": "sig-renew",
+		"snapshot_id":     "snap-renew",
+	})
+	done := make(chan error, 1)
+	go func() { done <- w.HandleSLABreached(context.Background(), evt) }()
+	time.Sleep(150 * time.Millisecond) // 已超过初始 90ms TTL，但应已续租
+	_, acq, lErr := locker.TryAcquire(context.Background(), parentArt.Name+"|"+parentRec.Artifact.ContentHash+"|sig-renew", time.Second)
+	if lErr != nil || acq {
+		t.Fatalf("expected lock still held via background renewal past initial TTL, acq=%v err=%v", acq, lErr)
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("HandleSLABreached failed: %v", err)
+	}
+	runs := st.ListEvolutionRuns()
+	if len(runs) != 1 || len(runs[0].RunID) != len("run-")+32 {
+		t.Fatalf("expected 128-bit RunID (32 hex chars), got %+v", runs)
+	}
+
+	// 2. SubmitArtifact 失败时工单不得卡死在 verifying，必须回滚并释放租约
+	st.failPut.Store(true)
+	rollbackEvt := cloudevents.NewEvent(cloudevents.EventTelemetrySLABreached, "tel", parentRec.Artifact.ContentHash, map[string]any{
+		"tool_name":       parentArt.Name,
+		"alias_uri":       aliasURI,
+		"failed_hash":     parentRec.Artifact.ContentHash,
+		"error_signature": "sig-submit-fail",
+		"snapshot_id":     "snap-sf",
+	})
+	if err := w.HandleSLABreached(context.Background(), rollbackEvt); err == nil {
+		t.Fatal("expected SubmitArtifact failure propagated")
+	}
+	st.failPut.Store(false)
+	for _, r := range st.ListEvolutionRuns() {
+		if r.LockKey == parentArt.Name+"|"+parentRec.Artifact.ContentHash+"|sig-submit-fail" {
+			if r.State == string(model.RunVerifying) {
+				t.Fatalf("expected run rolled back from verifying on SubmitArtifact error, got %+v", r)
+			}
+		}
+	}
+
+	// 3. 大次数 MaxAttempts=50 连续 LLM 失败以非递归 for 循环稳定收敛至 quarantined
+	failProv := &slowPatchProvider{fail: true}
+	wIter := NewWorker(failProv, st, led, rt, bus)
+	wIter.SetMaxAttempts(50)
+	defer func() { _ = wIter.Close() }()
+	iterEvt := cloudevents.NewEvent(cloudevents.EventTelemetrySLABreached, "tel", parentRec.Artifact.ContentHash, map[string]any{
+		"tool_name":       parentArt.Name,
+		"alias_uri":       aliasURI,
+		"failed_hash":     parentRec.Artifact.ContentHash,
+		"error_signature": "sig-iter-50",
+		"snapshot_id":     "snap-iter",
+	})
+	if err := wIter.HandleSLABreached(context.Background(), iterEvt); err != nil {
+		t.Fatalf("iterative 50-attempt retry failed: %v", err)
+	}
+	if failProv.calls.Load() != 50 {
+		t.Fatalf("expected exactly 50 iterative LLM attempts, got %d", failProv.calls.Load())
+	}
+	foundQ := false
+	for _, r := range st.ListEvolutionRuns() {
+		if r.LockKey == parentArt.Name+"|"+parentRec.Artifact.ContentHash+"|sig-iter-50" {
+			if r.State == string(model.RunQuarantined) && r.AttemptCount == 50 {
+				foundQ = true
+			}
+		}
+	}
+	if !foundQ {
+		t.Fatal("expected 50-attempt run quarantined cleanly")
 	}
 }

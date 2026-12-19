@@ -21,6 +21,7 @@ const (
 	maxRESPBulkBytes    = 1 << 20 // 1 MiB RESP2 Bulk String 上限防 OOM
 	maxRESPLineBytes    = 64 * 1024
 	redlockUnlockScript = `if redis.call("get", KEYS[1]) == ARGV[1] then return redis.call("del", KEYS[1]) else return 0 end`
+	redlockRenewScript  = `if redis.call("get", KEYS[1]) == ARGV[1] then return redis.call("pexpire", KEYS[1], ARGV[2]) else return 0 end`
 )
 
 // RedisNodeConfig 配置单个 Redis 节点（支持注入自定义 DialContext 以便测试）。
@@ -255,8 +256,76 @@ type redlockLease struct {
 	released []bool
 }
 
-func (l *redlockLease) Key() string          { return l.key }
-func (l *redlockLease) ExpiresAt() time.Time { return l.expiresAt }
+func (r *RedisRedlock) renewNode(ctx context.Context, node RedisNodeConfig, key, token string, ttlMS int64) (bool, error) {
+	c, err := r.dialNode(ctx, node)
+	if err != nil {
+		return false, err
+	}
+	defer c.Close()
+
+	resp, err := c.do(ctx, "EVAL", redlockRenewScript, "1", key, token, strconv.FormatInt(ttlMS, 10))
+	if err != nil {
+		return false, err
+	}
+	if resp.kind != ':' {
+		return false, fmt.Errorf("unexpected redis renew response kind %q", resp.kind)
+	}
+	return resp.num == 1, nil
+}
+
+func (l *redlockLease) Key() string { return l.key }
+
+func (l *redlockLease) ExpiresAt() time.Time {
+	l.mu.Lock()
+	exp := l.expiresAt
+	l.mu.Unlock()
+	return exp
+}
+
+func (l *redlockLease) Renew(ctx context.Context, ttl time.Duration) error {
+	if ttl <= 0 {
+		ttl = defaultLockTTL
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	ttlMS := ttl.Milliseconds()
+	if ttlMS <= 0 {
+		ttlMS = 1
+	}
+	start := time.Now()
+	quorum := len(l.nodes)/2 + 1
+	results := make([]bool, len(l.nodes))
+	var wg sync.WaitGroup
+	for i, node := range l.nodes {
+		wg.Add(1)
+		go func(idx int, n RedisNodeConfig) {
+			defer wg.Done()
+			ok, err := l.redlock.renewNode(ctx, n, l.key, l.token, ttlMS)
+			if err == nil && ok {
+				results[idx] = true
+			}
+		}(i, node)
+	}
+	wg.Wait()
+
+	renewed := 0
+	for _, ok := range results {
+		if ok {
+			renewed++
+		}
+	}
+	elapsed := time.Since(start)
+	drift := time.Duration(float64(ttl)*0.01) + 2*time.Millisecond
+	validity := ttl - elapsed - drift
+	if renewed < quorum || validity <= 0 {
+		return ErrLeaseLost
+	}
+	l.mu.Lock()
+	l.expiresAt = time.Now().UTC().Add(validity)
+	l.mu.Unlock()
+	return nil
+}
 
 func (l *redlockLease) Release(ctx context.Context) error {
 	if ctx == nil {

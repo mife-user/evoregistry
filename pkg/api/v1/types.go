@@ -156,6 +156,7 @@ type EvolutionRun struct {
 	CandidateHashes   []string  `json:"candidate_hashes"`
 	ProcessedEventIDs []string  `json:"processed_event_ids,omitempty"`
 	LastFeedback      string    `json:"last_feedback,omitempty"`
+	Version           int64     `json:"version,omitempty"`
 	CreatedAt         time.Time `json:"created_at"`
 	UpdatedAt         time.Time `json:"updated_at"`
 }

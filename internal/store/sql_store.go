@@ -101,6 +101,9 @@ func (s *SQLStore) InitSchema(ctx context.Context) error {
 		if err := s.ensureSQLiteRouteVersionColumn(ctx); err != nil {
 			return err
 		}
+		if err := s.ensureSQLiteEvolutionRunVersionColumn(ctx); err != nil {
+			return err
+		}
 	}
 	if s.dialect == DialectPostgres {
 		if err := s.ensurePostgresOutboxColumns(ctx); err != nil {
@@ -109,8 +112,67 @@ func (s *SQLStore) InitSchema(ctx context.Context) error {
 		if err := s.ensurePostgresRouteVersionColumn(ctx); err != nil {
 			return err
 		}
+		if err := s.ensurePostgresEvolutionRunVersionColumn(ctx); err != nil {
+			return err
+		}
 	}
 	return nil
+}
+
+func (s *SQLStore) ensurePostgresEvolutionRunVersionColumn(ctx context.Context) error {
+	rows, err := s.db.QueryContext(ctx, `SELECT column_name FROM information_schema.columns WHERE table_schema = COALESCE(current_schema(), 'public') AND table_name = 'evolution_runs' AND column_name = 'version'`)
+	if err != nil {
+		return fmt.Errorf("check postgres evolution_runs version column: %w", err)
+	}
+	defer rows.Close()
+	hasVersion := false
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return err
+		}
+		if name == "version" {
+			hasVersion = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if !hasVersion {
+		if _, err := s.db.ExecContext(ctx, `ALTER TABLE evolution_runs ADD COLUMN IF NOT EXISTS version BIGINT NOT NULL DEFAULT 1`); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *SQLStore) ensureSQLiteEvolutionRunVersionColumn(ctx context.Context) error {
+	rows, err := s.db.QueryContext(ctx, `PRAGMA table_info(evolution_runs)`)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+	hasAnyCol := false
+	hasVersion := false
+	for rows.Next() {
+		hasAnyCol = true
+		var cid int
+		var name, colType string
+		var notNull int
+		var dflt sql.NullString
+		var pk int
+		if rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk) == nil && name == "version" {
+			hasVersion = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if !hasAnyCol || hasVersion {
+		return nil
+	}
+	_, err = s.db.ExecContext(ctx, `ALTER TABLE evolution_runs ADD COLUMN version INTEGER NOT NULL DEFAULT 1`)
+	return err
 }
 
 func (s *SQLStore) ensurePostgresRouteVersionColumn(ctx context.Context) error {
@@ -1032,8 +1094,8 @@ func (s *SQLStore) PutEvolutionRun(run v1.EvolutionRun) error {
 		return err
 	}
 	_, err = s.db.Exec(s.rebind(`INSERT INTO evolution_runs (
-		run_id, lock_key, tool_name, alias_uri, parent_hash, snapshot_id, state, attempt_count, candidate_hashes, processed_event_ids_json, last_feedback, created_at, updated_at
-	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		run_id, lock_key, tool_name, alias_uri, parent_hash, snapshot_id, state, attempt_count, candidate_hashes, processed_event_ids_json, last_feedback, version, created_at, updated_at
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
 	ON CONFLICT(run_id) DO UPDATE SET
 		lock_key = excluded.lock_key,
 		tool_name = excluded.tool_name,
@@ -1045,6 +1107,7 @@ func (s *SQLStore) PutEvolutionRun(run v1.EvolutionRun) error {
 		candidate_hashes = excluded.candidate_hashes,
 		processed_event_ids_json = excluded.processed_event_ids_json,
 		last_feedback = excluded.last_feedback,
+		version = evolution_runs.version + 1,
 		updated_at = excluded.updated_at`),
 		run.RunID, run.LockKey, run.ToolName, run.AliasURI, run.ParentHash, run.SnapshotID,
 		run.State, run.AttemptCount, string(candBytes), string(procBytes), run.LastFeedback, createdAt.UTC(), now,
@@ -1052,11 +1115,88 @@ func (s *SQLStore) PutEvolutionRun(run v1.EvolutionRun) error {
 	return err
 }
 
+func (s *SQLStore) PutEvolutionRunCAS(expectedVersion int64, run v1.EvolutionRun) (v1.EvolutionRun, error) {
+	return s.PutEvolutionRunCASContext(context.Background(), expectedVersion, run)
+}
+
+func (s *SQLStore) PutEvolutionRunCASContext(ctx context.Context, expectedVersion int64, run v1.EvolutionRun) (v1.EvolutionRun, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if strings.TrimSpace(run.RunID) == "" || strings.TrimSpace(run.ToolName) == "" || strings.TrimSpace(run.ParentHash) == "" {
+		return v1.EvolutionRun{}, errors.New("evolution run requires run_id, tool_name, and parent_hash")
+	}
+	if expectedVersion < 0 {
+		return v1.EvolutionRun{}, errors.New("expected evolution run version must be non-negative")
+	}
+	candBytes, err := json.Marshal(run.CandidateHashes)
+	if err != nil {
+		return v1.EvolutionRun{}, err
+	}
+	procBytes, err := json.Marshal(run.ProcessedEventIDs)
+	if err != nil {
+		return v1.EvolutionRun{}, err
+	}
+	now := time.Now().UTC()
+	createdAt := run.CreatedAt
+	if createdAt.IsZero() {
+		createdAt = now
+	}
+	var res sql.Result
+	var nextVer int64
+	if expectedVersion == 0 {
+		nextVer = 1
+		res, err = s.db.ExecContext(ctx, s.rebind(`INSERT INTO evolution_runs (
+			run_id, lock_key, tool_name, alias_uri, parent_hash, snapshot_id, state, attempt_count, candidate_hashes, processed_event_ids_json, last_feedback, version, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+		ON CONFLICT(run_id) DO NOTHING`),
+			run.RunID, run.LockKey, run.ToolName, run.AliasURI, run.ParentHash, run.SnapshotID,
+			run.State, run.AttemptCount, string(candBytes), string(procBytes), run.LastFeedback, createdAt.UTC(), now,
+		)
+	} else {
+		nextVer = expectedVersion + 1
+		res, err = s.db.ExecContext(ctx, s.rebind(`UPDATE evolution_runs SET
+			lock_key = ?,
+			tool_name = ?,
+			alias_uri = ?,
+			parent_hash = ?,
+			snapshot_id = ?,
+			state = ?,
+			attempt_count = ?,
+			candidate_hashes = ?,
+			processed_event_ids_json = ?,
+			last_feedback = ?,
+			version = ?,
+			updated_at = ?
+		WHERE run_id = ? AND version = ?`),
+			run.LockKey, run.ToolName, run.AliasURI, run.ParentHash, run.SnapshotID,
+			run.State, run.AttemptCount, string(candBytes), string(procBytes), run.LastFeedback,
+			nextVer, now, run.RunID, expectedVersion,
+		)
+	}
+	if err != nil {
+		return v1.EvolutionRun{}, err
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return v1.EvolutionRun{}, err
+	}
+	if affected == 0 {
+		return v1.EvolutionRun{}, ErrEvolutionRunConflict
+	}
+	out := cloneEvolutionRun(run)
+	out.Version = nextVer
+	out.CreatedAt = createdAt.UTC()
+	out.UpdatedAt = now
+	return out, nil
+}
+
 func scanEvolutionRun(scanner interface{ Scan(...any) error }) (v1.EvolutionRun, error) {
 	var r v1.EvolutionRun
 	var candJSON, procJSON, lastFeedback sql.NullString
+	var version int64
 	var createdAt, updatedAt time.Time
-	if err := scanner.Scan(&r.RunID, &r.LockKey, &r.ToolName, &r.AliasURI, &r.ParentHash, &r.SnapshotID, &r.State, &r.AttemptCount, &candJSON, &procJSON, &lastFeedback, &createdAt, &updatedAt); err != nil {
+	if err := scanner.Scan(&r.RunID, &r.LockKey, &r.ToolName, &r.AliasURI, &r.ParentHash, &r.SnapshotID, &r.State, &r.AttemptCount, &candJSON, &procJSON, &lastFeedback, &version, &createdAt, &updatedAt); err != nil {
 		return v1.EvolutionRun{}, err
 	}
 	r.LastFeedback = lastFeedback.String
@@ -1066,6 +1206,10 @@ func scanEvolutionRun(scanner interface{ Scan(...any) error }) (v1.EvolutionRun,
 	if procJSON.Valid && procJSON.String != "" && procJSON.String != "null" {
 		_ = json.Unmarshal([]byte(procJSON.String), &r.ProcessedEventIDs)
 	}
+	if version <= 0 {
+		version = 1
+	}
+	r.Version = version
 	r.CreatedAt = createdAt.UTC()
 	r.UpdatedAt = updatedAt.UTC()
 	return r, nil
@@ -1083,7 +1227,7 @@ func (s *SQLStore) GetEvolutionRunContext(ctx context.Context, runID string) (v1
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	row := s.db.QueryRowContext(ctx, s.rebind(`SELECT run_id, lock_key, tool_name, alias_uri, parent_hash, snapshot_id, state, attempt_count, candidate_hashes, processed_event_ids_json, last_feedback, created_at, updated_at FROM evolution_runs WHERE run_id = ?`), runID)
+	row := s.db.QueryRowContext(ctx, s.rebind(`SELECT run_id, lock_key, tool_name, alias_uri, parent_hash, snapshot_id, state, attempt_count, candidate_hashes, processed_event_ids_json, last_feedback, version, created_at, updated_at FROM evolution_runs WHERE run_id = ?`), runID)
 	r, err := scanEvolutionRun(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return v1.EvolutionRun{}, false, nil
@@ -1106,7 +1250,7 @@ func (s *SQLStore) ListEvolutionRunsContext(ctx context.Context) ([]v1.Evolution
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT run_id, lock_key, tool_name, alias_uri, parent_hash, snapshot_id, state, attempt_count, candidate_hashes, processed_event_ids_json, last_feedback, created_at, updated_at FROM evolution_runs ORDER BY created_at DESC`)
+	rows, err := s.db.QueryContext(ctx, `SELECT run_id, lock_key, tool_name, alias_uri, parent_hash, snapshot_id, state, attempt_count, candidate_hashes, processed_event_ids_json, last_feedback, version, created_at, updated_at FROM evolution_runs ORDER BY created_at DESC`)
 	if err != nil {
 		return nil, err
 	}

@@ -79,6 +79,7 @@ func SchemaStatements(dialect SQLDialect) []string {
     candidate_hashes         TEXT NOT NULL DEFAULT '[]',
     processed_event_ids_json TEXT NOT NULL DEFAULT '[]',
     last_feedback            TEXT,
+    version                  ` + verType + ` NOT NULL DEFAULT 1,
     created_at               ` + tsType + ` NOT NULL,
     updated_at               ` + tsType + ` NOT NULL
 )`,

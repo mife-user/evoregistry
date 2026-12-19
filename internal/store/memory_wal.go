@@ -780,12 +780,68 @@ func (s *MemoryWALStore) PutEvolutionRun(run v1.EvolutionRun) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	cp := cloneEvolutionRun(run)
+	if cur, ok := s.runs[cp.RunID]; ok {
+		curVer := cur.Version
+		if curVer <= 0 {
+			curVer = 1
+		}
+		cp.Version = curVer + 1
+	} else {
+		cp.Version = 1
+	}
 	cp.UpdatedAt = time.Now().UTC()
 	if err := s.appendWAL("run", cp); err != nil {
 		return err
 	}
 	s.runs[cp.RunID] = cp
 	return nil
+}
+
+func (s *MemoryWALStore) PutEvolutionRunCAS(expectedVersion int64, run v1.EvolutionRun) (v1.EvolutionRun, error) {
+	if strings.TrimSpace(run.RunID) == "" || strings.TrimSpace(run.ToolName) == "" || strings.TrimSpace(run.ParentHash) == "" {
+		return v1.EvolutionRun{}, errors.New("evolution run requires run_id, tool_name, and parent_hash")
+	}
+	if expectedVersion < 0 {
+		return v1.EvolutionRun{}, errors.New("expected evolution run version must be non-negative")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cur, exists := s.runs[run.RunID]
+	if expectedVersion == 0 {
+		if exists {
+			return v1.EvolutionRun{}, ErrEvolutionRunConflict
+		}
+	} else {
+		if !exists {
+			return v1.EvolutionRun{}, ErrEvolutionRunConflict
+		}
+		curVer := cur.Version
+		if curVer <= 0 {
+			curVer = 1
+		}
+		if curVer != expectedVersion {
+			return v1.EvolutionRun{}, ErrEvolutionRunConflict
+		}
+	}
+	cp := cloneEvolutionRun(run)
+	if expectedVersion == 0 {
+		cp.Version = 1
+	} else {
+		cp.Version = expectedVersion + 1
+	}
+	if cp.CreatedAt.IsZero() {
+		if exists && !cur.CreatedAt.IsZero() {
+			cp.CreatedAt = cur.CreatedAt
+		} else {
+			cp.CreatedAt = time.Now().UTC()
+		}
+	}
+	cp.UpdatedAt = time.Now().UTC()
+	if err := s.appendWAL("run", cp); err != nil {
+		return v1.EvolutionRun{}, err
+	}
+	s.runs[cp.RunID] = cp
+	return cloneEvolutionRun(cp), nil
 }
 
 func (s *MemoryWALStore) GetEvolutionRun(runID string) (v1.EvolutionRun, bool) {

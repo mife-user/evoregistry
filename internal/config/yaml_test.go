@@ -495,3 +495,85 @@ observability:
 		t.Fatalf("expected missing mode to default to standalone, got %q", noModeCfg.Mode)
 	}
 }
+
+func TestH305YAMLHardeningDepthBlockScalarQuotesEscapesAndDupKeys(t *testing.T) {
+	// 1. 深嵌套保护（>64 层块映射、块序列、流式嵌套）
+	var deepMap strings.Builder
+	for i := 0; i < 80; i++ {
+		deepMap.WriteString(strings.Repeat("  ", i))
+		deepMap.WriteString("k:\n")
+	}
+	deepMap.WriteString(strings.Repeat("  ", 80))
+	deepMap.WriteString("leaf\n")
+	if _, err := ParseYAML(deepMap.String()); err == nil || !strings.Contains(err.Error(), "depth") {
+		t.Fatalf("expected depth error on 80-level nested mapping, got %v", err)
+	}
+	deepFlow := "a: " + strings.Repeat("[", 80) + "1" + strings.Repeat("]", 80)
+	if _, err := ParseYAML(deepFlow); err == nil || !strings.Contains(err.Error(), "depth") {
+		t.Fatalf("expected depth error on 80-level nested flow array, got %v", err)
+	}
+
+	// 2. 块标量首行 '#' 与 Shebang 完整保留，块内前导 tab 不误报，顶层 tab 仍拒绝
+	scriptYAML := "script: |\n  #!/usr/bin/env python3\n  # header comment\n  def f():\n  \treturn 1\nnext: ok\n"
+	parsed, err := ParseYAML(scriptYAML)
+	if err != nil {
+		t.Fatalf("ParseYAML block scalar with shebang/tab failed: %v", err)
+	}
+	m := parsed.(map[string]any)
+	wantScript := "#!/usr/bin/env python3\n# header comment\ndef f():\n\treturn 1\n"
+	if m["script"] != wantScript || m["next"] != "ok" {
+		t.Fatalf("unexpected block scalar parse:\ngot:  %q (next=%v)\nwant: %q", m["script"], m["next"], wantScript)
+	}
+	if _, err := ParseYAML("\tbad: 1\n"); err == nil {
+		t.Fatal("expected top-level tab indentation rejected")
+	}
+
+	// 3. 普通标量内部撇号不得破坏注释剥离或流式逗号拆分
+	apostropheYAML := "note: It's ok # trailing comment\narr: [It's ok, don't stop]\n"
+	apParsed, err := ParseYAML(apostropheYAML)
+	if err != nil {
+		t.Fatalf("ParseYAML apostrophe failed: %v", err)
+	}
+	am := apParsed.(map[string]any)
+	if am["note"] != "It's ok" {
+		t.Fatalf("expected apostrophe note comment stripped, got %q", am["note"])
+	}
+	arr := am["arr"].([]any)
+	if len(arr) != 2 || arr[0] != "It's ok" || arr[1] != "don't stop" {
+		t.Fatalf("unexpected flow array with apostrophes: %+v", arr)
+	}
+
+	// 4. 非法转义与代理区 Unicode 必须拒绝，合法 YAML 1.2 转义正常解析
+	for _, bad := range []string{
+		`path: "C:\data"`,
+		`bad: "hello\q"`,
+		`sur: "\uD800"`,
+		`badx: "\xZZ"`,
+	} {
+		if _, err := ParseYAML(bad); err == nil {
+			t.Errorf("expected ParseYAML to reject %q", bad)
+		}
+	}
+	goodEsc, err := ParseYAML(`ok: "\n\t\\\"\x41\u4e2d"`)
+	if err != nil || goodEsc.(map[string]any)["ok"] != "\n\t\\\"A中" {
+		t.Fatalf("expected valid escapes parsed, err=%v got=%#v", err, goodEsc)
+	}
+
+	// 5. 重复键（块映射、序列内联映射、流式映射）必须拒绝
+	for _, dup := range []string{
+		"admin_token: a\nadmin_token: b\n",
+		"items:\n  - name: x\n    name: y\n",
+		"m: {a: 1, a: 2}\n",
+	} {
+		if _, err := ParseYAML(dup); err == nil || !strings.Contains(err.Error(), "duplicate") {
+			t.Errorf("expected duplicate key error for %q, got %v", dup, err)
+		}
+	}
+
+	// 6. ExpandEnvVars 对超深人工嵌套结构不栈溢出
+	var deepObj any = "${HOME}"
+	for i := 0; i < 100; i++ {
+		deepObj = map[string]any{"n": deepObj}
+	}
+	_ = ExpandEnvVars(deepObj)
+}

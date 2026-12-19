@@ -404,11 +404,42 @@ func (c *stubConn) ExecContext(_ context.Context, query string, args []driver.Na
 		c.state.snapshots[snap.IncidentID] = stubSnapshotRow{snap: snap, nullEx: snap.HTTPExchange == nil}
 		return driver.RowsAffected(1), nil
 	case strings.HasPrefix(q, "INSERT INTO evolution_runs"):
+		runID := args[0].Value.(string)
+		if existing, ok := c.state.runs[runID]; ok {
+			if strings.Contains(q, "DO NOTHING") {
+				return driver.RowsAffected(0), nil
+			}
+			var cand, proc []string
+			_ = json.Unmarshal([]byte(args[8].Value.(string)), &cand)
+			_ = json.Unmarshal([]byte(args[9].Value.(string)), &proc)
+			nextVer := existing.run.Version
+			if nextVer <= 0 {
+				nextVer = 1
+			}
+			run := v1.EvolutionRun{
+				RunID:             runID,
+				LockKey:           args[1].Value.(string),
+				ToolName:          args[2].Value.(string),
+				AliasURI:          args[3].Value.(string),
+				ParentHash:        args[4].Value.(string),
+				SnapshotID:        args[5].Value.(string),
+				State:             args[6].Value.(string),
+				AttemptCount:      int(args[7].Value.(int64)),
+				CandidateHashes:   cand,
+				ProcessedEventIDs: proc,
+				LastFeedback:      args[10].Value.(string),
+				Version:           nextVer + 1,
+				CreatedAt:         existing.run.CreatedAt,
+				UpdatedAt:         args[12].Value.(time.Time),
+			}
+			c.state.runs[run.RunID] = stubRunRow{run: run, nullFeedback: run.LastFeedback == ""}
+			return driver.RowsAffected(1), nil
+		}
 		var cand, proc []string
 		_ = json.Unmarshal([]byte(args[8].Value.(string)), &cand)
 		_ = json.Unmarshal([]byte(args[9].Value.(string)), &proc)
 		run := v1.EvolutionRun{
-			RunID:             args[0].Value.(string),
+			RunID:             runID,
 			LockKey:           args[1].Value.(string),
 			ToolName:          args[2].Value.(string),
 			AliasURI:          args[3].Value.(string),
@@ -419,8 +450,44 @@ func (c *stubConn) ExecContext(_ context.Context, query string, args []driver.Na
 			CandidateHashes:   cand,
 			ProcessedEventIDs: proc,
 			LastFeedback:      args[10].Value.(string),
+			Version:           1,
 			CreatedAt:         args[11].Value.(time.Time),
 			UpdatedAt:         args[12].Value.(time.Time),
+		}
+		c.state.runs[run.RunID] = stubRunRow{run: run, nullFeedback: run.LastFeedback == ""}
+		return driver.RowsAffected(1), nil
+	case strings.HasPrefix(q, "UPDATE evolution_runs SET"):
+		runID := args[12].Value.(string)
+		expectedVer := args[13].Value.(int64)
+		existing, ok := c.state.runs[runID]
+		if !ok {
+			return driver.RowsAffected(0), nil
+		}
+		curVer := existing.run.Version
+		if curVer <= 0 {
+			curVer = 1
+		}
+		if curVer != expectedVer {
+			return driver.RowsAffected(0), nil
+		}
+		var cand, proc []string
+		_ = json.Unmarshal([]byte(args[7].Value.(string)), &cand)
+		_ = json.Unmarshal([]byte(args[8].Value.(string)), &proc)
+		run := v1.EvolutionRun{
+			RunID:             runID,
+			LockKey:           args[0].Value.(string),
+			ToolName:          args[1].Value.(string),
+			AliasURI:          args[2].Value.(string),
+			ParentHash:        args[3].Value.(string),
+			SnapshotID:        args[4].Value.(string),
+			State:             args[5].Value.(string),
+			AttemptCount:      int(args[6].Value.(int64)),
+			CandidateHashes:   cand,
+			ProcessedEventIDs: proc,
+			LastFeedback:      args[9].Value.(string),
+			Version:           args[10].Value.(int64),
+			CreatedAt:         existing.run.CreatedAt,
+			UpdatedAt:         args[11].Value.(time.Time),
 		}
 		c.state.runs[run.RunID] = stubRunRow{run: run, nullFeedback: run.LastFeedback == ""}
 		return driver.RowsAffected(1), nil
@@ -454,7 +521,7 @@ func (c *stubConn) QueryContext(_ context.Context, query string, args []driver.N
 		}
 		var rows [][]driver.Value
 		if c.state.pgColsPresent {
-			if strings.Contains(q, "alias_routes") {
+			if strings.Contains(q, "alias_routes") || strings.Contains(q, "evolution_runs") {
 				rows = append(rows, []driver.Value{"version"})
 			} else {
 				rows = append(rows, []driver.Value{"claimed_until"}, []driver.Value{"claimed_by"})
@@ -519,7 +586,7 @@ func (c *stubConn) QueryContext(_ context.Context, query string, args []driver.N
 			rows = append(rows, []driver.Value{s.IncidentID, s.ToolName, s.FailedHash, s.ErrorSignature, string(inB), s.ErrorType, nil, exV, s.CapturedAt})
 		}
 		return &stubRows{cols: []string{"incident_id", "tool_name", "failed_hash", "error_signature", "redacted_input_json", "error_type", "stack_trace", "http_exchange_json", "captured_at"}, rows: rows}, nil
-	case strings.HasPrefix(q, "SELECT run_id, lock_key, tool_name, alias_uri, parent_hash, snapshot_id, state, attempt_count, candidate_hashes, processed_event_ids_json, last_feedback, created_at, updated_at FROM evolution_runs"):
+	case strings.HasPrefix(q, "SELECT run_id, lock_key, tool_name, alias_uri, parent_hash, snapshot_id, state, attempt_count, candidate_hashes, processed_event_ids_json, last_feedback, version, created_at, updated_at FROM evolution_runs"):
 		var rows [][]driver.Value
 		for _, row := range c.state.runs {
 			r := row.run
@@ -532,9 +599,13 @@ func (c *stubConn) QueryContext(_ context.Context, query string, args []driver.N
 			if !row.nullFeedback {
 				fbV = r.LastFeedback
 			}
-			rows = append(rows, []driver.Value{r.RunID, r.LockKey, r.ToolName, r.AliasURI, r.ParentHash, r.SnapshotID, r.State, int64(r.AttemptCount), string(candB), string(procB), fbV, r.CreatedAt, r.UpdatedAt})
+			ver := r.Version
+			if ver <= 0 {
+				ver = 1
+			}
+			rows = append(rows, []driver.Value{r.RunID, r.LockKey, r.ToolName, r.AliasURI, r.ParentHash, r.SnapshotID, r.State, int64(r.AttemptCount), string(candB), string(procB), fbV, ver, r.CreatedAt, r.UpdatedAt})
 		}
-		return &stubRows{cols: []string{"run_id", "lock_key", "tool_name", "alias_uri", "parent_hash", "snapshot_id", "state", "attempt_count", "candidate_hashes", "processed_event_ids_json", "last_feedback", "created_at", "updated_at"}, rows: rows}, nil
+		return &stubRows{cols: []string{"run_id", "lock_key", "tool_name", "alias_uri", "parent_hash", "snapshot_id", "state", "attempt_count", "candidate_hashes", "processed_event_ids_json", "last_feedback", "version", "created_at", "updated_at"}, rows: rows}, nil
 	case strings.HasPrefix(q, "SELECT id, content_hash, stage, verdict, summary, details_json, issued_by, issued_at FROM attestations"):
 		h := args[0].Value.(string)
 		var rows [][]driver.Value
@@ -1174,5 +1245,45 @@ func TestH207SQLStoreContextCASAttestationAndPGMigration(t *testing.T) {
 	}
 	if _, ok := pgStore.GetOutbox(delEvt.ID); !ok {
 		t.Fatal("expected delete outbox event persisted")
+	}
+
+	// 6. H3-06: PutEvolutionRunCAS 覆盖 SQLStore / MemoryWALStore / EmbeddedStore
+	baseRun := v1.EvolutionRun{
+		RunID:      "run-cas-1",
+		LockKey:    "k",
+		ToolName:   "tool:cas",
+		ParentHash: "h1",
+		State:      "open",
+		CreatedAt:  time.Now().UTC(),
+	}
+	memSt, err := NewMemoryWALStore("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	embSt, err := NewEmbeddedStore(EmbeddedConfig{DataDir: t.TempDir(), DisableFsync: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer embSt.Close()
+	for name, casSt := range map[string]EvolutionRunCASStore{
+		"sql":      pgStore,
+		"memory":   memSt,
+		"embedded": embSt,
+	} {
+		r1, err := casSt.PutEvolutionRunCAS(0, baseRun)
+		if err != nil || r1.Version != 1 {
+			t.Fatalf("%s: insert CAS failed: r=%+v err=%v", name, r1, err)
+		}
+		if _, err := casSt.PutEvolutionRunCAS(0, baseRun); !errors.Is(err, ErrEvolutionRunConflict) {
+			t.Fatalf("%s: expected conflict on duplicate insert CAS, got %v", name, err)
+		}
+		r1.State = "mutating"
+		r2, err := casSt.PutEvolutionRunCAS(1, r1)
+		if err != nil || r2.Version != 2 {
+			t.Fatalf("%s: update v1->v2 CAS failed: r=%+v err=%v", name, r2, err)
+		}
+		if _, err := casSt.PutEvolutionRunCAS(1, r1); !errors.Is(err, ErrEvolutionRunConflict) {
+			t.Fatalf("%s: expected conflict on stale version 1 CAS, got %v", name, err)
+		}
 	}
 }

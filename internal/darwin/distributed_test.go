@@ -521,12 +521,20 @@ func TestBudgetGuardAndWorkerEnforcement(t *testing.T) {
 }
 
 func TestRedisRedlockHardeningH302(t *testing.T) {
-	// 1. 拒绝重复节点配置 (addr+db)
-	if _, err := NewRedisRedlock([]RedisNodeConfig{
-		{Addr: "127.0.0.1:6379", DB: 0},
-		{Addr: " 127.0.0.1:6379 ", DB: 0},
-	}); err == nil {
-		t.Fatal("expected duplicate redis redlock node rejected")
+	// 1. 拒绝重复节点配置（含负数 DB、等价 localhost/127.0.0.1、IPv4-mapped IPv6）
+	for _, pair := range [][]RedisNodeConfig{
+		{{Addr: "127.0.0.1:6379", DB: 0}, {Addr: " 127.0.0.1:6379 ", DB: 0}},
+		{{Addr: "127.0.0.1:6379", DB: -1}},
+		{{Addr: "127.0.0.1:6379", DB: 0}, {Addr: "localhost:6379", DB: 0}},
+		{{Addr: "127.0.0.1:6379", DB: 0}, {Addr: "[::ffff:127.0.0.1]:6379", DB: 0}},
+		{{Addr: "127.0.0.1:6379", DB: 0}, {Addr: "127.0.0.1:6379", DB: 1}},
+	} {
+		if _, err := NewRedisRedlock(pair); err == nil {
+			t.Fatalf("expected invalid/duplicate redis redlock config rejected: %+v", pair)
+		}
+	}
+	if _, err := readRESPValue(bufio.NewReader(strings.NewReader("$-2\r\n"))); err == nil {
+		t.Fatal("expected invalid bulk string length $-2 rejected")
 	}
 
 	// 2. readRESPLineBounded 限制行长与严格 CRLF

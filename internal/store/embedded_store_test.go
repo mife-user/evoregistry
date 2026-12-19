@@ -579,6 +579,29 @@ func TestEmbeddedStoreLockNonMonotonicSeqAndDeadLetterMonotonicity(t *testing.T)
 	if _, ok := stFO.GetOutbox(delEvt.ID); !ok {
 		t.Fatal("expected delete outbox event persisted")
 	}
+
+	// H3-01 审查回归：存量无 version 路由回放默认补为 1、旧 PutRoute 禁回退、删除不存在路由不发 outbox
+	legacyRaw := json.RawMessage(`{"alias_uri":"tool:elegacy@stable","tool_name":"tool:elegacy","primary_hash":"h1","mode":"direct"}`)
+	stFO.applyEntryLocked(walEntry{Kind: "route", Data: legacyRaw})
+	if leg, ok := stFO.GetRoute("tool:elegacy@stable"); !ok || leg.Version != 1 {
+		t.Fatalf("expected legacy route version normalized to 1, ok=%v rt=%+v", ok, leg)
+	}
+	if _, err := stFO.PutRouteCAS(1, v1.AliasRoute{AliasURI: "tool:elegacy@stable", ToolName: "tool:elegacy", PrimaryHash: "h2", Mode: "direct"}, nil, "", 0); err != nil {
+		t.Fatalf("expected CAS update on legacy route after normalization, got %v", err)
+	}
+	if err := stFO.PutRoute(v1.AliasRoute{AliasURI: "tool:elegacy@stable", ToolName: "tool:elegacy", PrimaryHash: "h3", Mode: "direct", Version: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if afterPut, _ := stFO.GetRoute("tool:elegacy@stable"); afterPut.Version != 3 {
+		t.Fatalf("expected PutRoute to increment version to 3 instead of regressing, got %d", afterPut.Version)
+	}
+	ghostEvt := cloudevents.NewEvent(cloudevents.EventRouteRolledBack, "router", "tool:eghost@stable", nil)
+	if err := stFO.DeleteRouteWithOutbox("tool:eghost@stable", &ghostEvt, "g", time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := stFO.GetOutbox(ghostEvt.ID); ok {
+		t.Fatal("expected deleting non-existent route not to emit outbox event")
+	}
 }
 
 func mustJSON(v any) json.RawMessage {

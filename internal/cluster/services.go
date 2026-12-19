@@ -513,7 +513,7 @@ func (s *CoreService) Handler() http.Handler {
 			status := http.StatusInternalServerError
 			if errors.Is(err, store.ErrRouteConflict) {
 				status = http.StatusConflict
-			} else if strings.Contains(err.Error(), "required") || strings.Contains(err.Error(), "non-negative") || strings.Contains(err.Error(), "already exists") {
+			} else if strings.Contains(err.Error(), "required") || strings.Contains(err.Error(), "non-negative") || strings.Contains(err.Error(), "already exists") || strings.Contains(err.Error(), "duplicate key") {
 				status = http.StatusBadRequest
 			}
 			writeJSON(w, status, map[string]any{"error": err.Error()})
@@ -528,6 +528,10 @@ func (s *CoreService) Handler() http.Handler {
 		}
 		var req deleteRouteOutboxReq
 		if !decodeInternalJSON(w, r, &req) {
+			return
+		}
+		if strings.TrimSpace(req.AliasURI) == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "route alias_uri is required"})
 			return
 		}
 		if req.ClaimTTLMS < 0 {
@@ -556,6 +560,17 @@ func (s *CoreService) Handler() http.Handler {
 	})
 	mux.HandleFunc("GET /v1/internal/store/routes", func(w http.ResponseWriter, r *http.Request) {
 		if !authorizeBearer(w, r, s.cfg.InternalToken, s.cfg.AllowInsecureNoAuth) {
+			return
+		}
+		if rs, ok := s.Store.(interface {
+			ListRoutesErr() ([]v1.AliasRoute, error)
+		}); ok {
+			routes, err := rs.ListRoutesErr()
+			if err != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"routes": routes})
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"routes": s.Store.ListRoutes()})

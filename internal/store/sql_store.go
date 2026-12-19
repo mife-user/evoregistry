@@ -783,8 +783,16 @@ func (s *SQLStore) DeleteRouteWithOutboxContext(ctx context.Context, aliasURI st
 		return err
 	}
 	defer tx.Rollback()
-	if _, err := tx.ExecContext(ctx, s.rebind(`DELETE FROM alias_routes WHERE alias_uri = ?`), aliasURI); err != nil {
+	res, err := tx.ExecContext(ctx, s.rebind(`DELETE FROM alias_routes WHERE alias_uri = ?`), aliasURI)
+	if err != nil {
 		return err
+	}
+	aff, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("check delete route rows affected: %w", err)
+	}
+	if aff == 0 {
+		return nil
 	}
 	if outbox != nil {
 		if err := s.insertOutboxTx(ctx, tx, *outbox, time.Now().UTC(), ownerToken, ttl); err != nil {

@@ -605,7 +605,7 @@ func TestNATSBusHardeningH302(t *testing.T) {
 		closeCtx:      context.Background(),
 		dispatchCh:    make(chan natsIncoming, 1),
 	}
-	for _, bad := range []string{"", "*", "a.*.b", "a.>", "a..b", ".a", "a.", "a b"} {
+	for _, bad := range []string{"", "*", "a.*.b", "a.>", "a..b", ".a", "a.", "a b", "a\vb", "a\fb", "a\u00a0b", "a\x00b"} {
 		if _, err := bus.publishSubjectForEvent(bad); err == nil {
 			t.Fatalf("expected publishSubjectForEvent(%q) rejected", bad)
 		}

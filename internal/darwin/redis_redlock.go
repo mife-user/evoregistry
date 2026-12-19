@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"strconv"
 	"strings"
 	"sync"
@@ -36,6 +37,27 @@ type RedisRedlock struct {
 	dialTimeout time.Duration
 }
 
+func canonicalRedisNodeKey(addr string) (string, error) {
+	host, portStr, err := net.SplitHostPort(addr)
+	if err != nil {
+		return "", fmt.Errorf("invalid redis node addr %q: %w", addr, err)
+	}
+	host = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	if host == "" {
+		return "", fmt.Errorf("invalid redis node addr %q: empty host", addr)
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port <= 0 || port > 65535 {
+		return "", fmt.Errorf("invalid redis node port %q in %q", portStr, addr)
+	}
+	if ip, err := netip.ParseAddr(host); err == nil {
+		host = ip.Unmap().String()
+	} else if host == "localhost" {
+		host = "127.0.0.1"
+	}
+	return net.JoinHostPort(host, strconv.Itoa(port)), nil
+}
+
 // NewRedisRedlock 创建多节点 Redlock 客户端。
 func NewRedisRedlock(nodes []RedisNodeConfig) (*RedisRedlock, error) {
 	if len(nodes) == 0 {
@@ -48,9 +70,15 @@ func NewRedisRedlock(nodes []RedisNodeConfig) (*RedisRedlock, error) {
 		if addr == "" {
 			return nil, errors.New("redis node addr cannot be empty")
 		}
-		key := fmt.Sprintf("%s#%d", strings.ToLower(addr), n.DB)
+		if n.DB < 0 {
+			return nil, fmt.Errorf("redis node db must be non-negative, got %d", n.DB)
+		}
+		key, err := canonicalRedisNodeKey(addr)
+		if err != nil {
+			return nil, err
+		}
 		if _, dup := seen[key]; dup {
-			return nil, fmt.Errorf("duplicate redis redlock node %s (db=%d)", addr, n.DB)
+			return nil, fmt.Errorf("duplicate redis redlock node %s", addr)
 		}
 		seen[key] = struct{}{}
 		n.Addr = addr
@@ -170,11 +198,20 @@ func (r *RedisRedlock) unlockNode(ctx context.Context, node RedisNodeConfig, key
 	}
 	defer c.Close()
 
-	_, err = c.do(ctx, "EVAL", redlockUnlockScript, "1", key, token)
-	return err
+	resp, err := c.do(ctx, "EVAL", redlockUnlockScript, "1", key, token)
+	if err != nil {
+		return err
+	}
+	if resp.kind != ':' {
+		return fmt.Errorf("unexpected redis unlock response kind %q", resp.kind)
+	}
+	return nil
 }
 
 func (r *RedisRedlock) dialNode(ctx context.Context, node RedisNodeConfig) (*respConn, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	dialFn := node.DialContext
 	if dialFn == nil {
 		d := &net.Dialer{Timeout: r.dialTimeout}
@@ -226,14 +263,13 @@ func (l *redlockLease) Release(ctx context.Context) error {
 		ctx = context.Background()
 	}
 	l.mu.Lock()
-	defer l.mu.Unlock()
-
 	var pending []int
 	for i := range l.nodes {
 		if !l.released[i] {
 			pending = append(pending, i)
 		}
 	}
+	l.mu.Unlock()
 	if len(pending) == 0 {
 		return nil
 	}
@@ -250,6 +286,7 @@ func (l *redlockLease) Release(ctx context.Context) error {
 	wg.Wait()
 
 	var joined []error
+	l.mu.Lock()
 	for pos, idx := range pending {
 		if errs[pos] == nil {
 			l.released[idx] = true
@@ -257,6 +294,7 @@ func (l *redlockLease) Release(ctx context.Context) error {
 			joined = append(joined, errs[pos])
 		}
 	}
+	l.mu.Unlock()
 	return errors.Join(joined...)
 }
 
@@ -276,6 +314,9 @@ type respValue struct {
 }
 
 func (c *respConn) do(ctx context.Context, args ...string) (respValue, error) {
+	if err := ctx.Err(); err != nil {
+		return respValue{}, err
+	}
 	dl := time.Now().Add(defaultRedisTimeout)
 	if ctxDL, ok := ctx.Deadline(); ok && ctxDL.Before(dl) {
 		dl = ctxDL
@@ -343,8 +384,11 @@ func readRESPValue(r *bufio.Reader) (respValue, error) {
 		if err != nil {
 			return respValue{}, err
 		}
-		if n < 0 {
+		if n == -1 {
 			return respValue{kind: '$', isNull: true}, nil
+		}
+		if n < -1 {
+			return respValue{}, fmt.Errorf("invalid resp bulk string length %d", n)
 		}
 		if n > maxRESPBulkBytes {
 			return respValue{}, fmt.Errorf("resp bulk string length %d exceeds limit %d", n, maxRESPBulkBytes)

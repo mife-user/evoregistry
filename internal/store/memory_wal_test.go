@@ -642,4 +642,27 @@ func TestMemoryWALFencedOutboxAndCloneHardening(t *testing.T) {
 	if _, ok := st.GetOutbox(delEvt.ID); !ok {
 		t.Fatal("expected delete outbox event persisted")
 	}
+
+	// H3-01 审查回归：存量无 version 路由回放默认补为 1、旧 PutRoute 禁回退、删除不存在路由不发 outbox
+	legacyRaw := json.RawMessage(`{"alias_uri":"tool:legacy@stable","tool_name":"tool:legacy","primary_hash":"h1","mode":"direct"}`)
+	st.applyWALEntryLocked(walEntry{Kind: "route", Data: legacyRaw}, map[string]bool{})
+	if leg, ok := st.GetRoute("tool:legacy@stable"); !ok || leg.Version != 1 {
+		t.Fatalf("expected legacy route version normalized to 1, ok=%v rt=%+v", ok, leg)
+	}
+	if _, err := st.PutRouteCAS(1, v1.AliasRoute{AliasURI: "tool:legacy@stable", ToolName: "tool:legacy", PrimaryHash: "h2", Mode: "direct"}, nil, "", 0); err != nil {
+		t.Fatalf("expected CAS update on legacy route after normalization, got %v", err)
+	}
+	if err := st.PutRoute(v1.AliasRoute{AliasURI: "tool:legacy@stable", ToolName: "tool:legacy", PrimaryHash: "h3", Mode: "direct", Version: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if afterPut, _ := st.GetRoute("tool:legacy@stable"); afterPut.Version != 3 {
+		t.Fatalf("expected PutRoute to increment version to 3 instead of regressing, got %d", afterPut.Version)
+	}
+	ghostEvt := cloudevents.NewEvent(cloudevents.EventRouteRolledBack, "router", "tool:ghost@stable", nil)
+	if err := st.DeleteRouteWithOutbox("tool:ghost@stable", &ghostEvt, "g", time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := st.GetOutbox(ghostEvt.ID); ok {
+		t.Fatal("expected deleting non-existent route not to emit outbox event")
+	}
 }

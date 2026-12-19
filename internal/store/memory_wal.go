@@ -362,6 +362,9 @@ func (s *MemoryWALStore) applyWALEntryLocked(e walEntry, seenAttestations map[st
 	case "route":
 		var r v1.AliasRoute
 		if json.Unmarshal(e.Data, &r) == nil && r.AliasURI != "" {
+			if r.Version <= 0 {
+				r.Version = 1
+			}
 			s.routes[r.AliasURI] = r
 		}
 	case "snapshot":
@@ -595,9 +598,7 @@ func (s *MemoryWALStore) PutRoute(route v1.AliasRoute) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if cur, exists := s.routes[route.AliasURI]; exists {
-		if route.Version <= 0 {
-			route.Version = cur.Version + 1
-		}
+		route.Version = cur.Version + 1
 	} else if route.Version <= 0 {
 		route.Version = 1
 	}
@@ -667,6 +668,9 @@ func (s *MemoryWALStore) DeleteRouteWithOutbox(aliasURI string, outbox *cloudeve
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if _, exists := s.routes[aliasURI]; !exists {
+		return nil
+	}
 	now := time.Now().UTC()
 	batch := []walRecord{{kind: "route_delete", payload: aliasURI}}
 	var ob *OutboxRecord

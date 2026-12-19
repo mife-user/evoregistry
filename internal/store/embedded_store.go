@@ -191,6 +191,12 @@ func (s *EmbeddedStore) recover() error {
 			s.attestations = payload.Attestations
 		}
 		if payload.Routes != nil {
+			for k, rt := range payload.Routes {
+				if rt.Version <= 0 {
+					rt.Version = 1
+					payload.Routes[k] = rt
+				}
+			}
 			s.routes = payload.Routes
 		}
 		if payload.Snapshots != nil {
@@ -410,6 +416,9 @@ func (s *EmbeddedStore) applyEntryLocked(e walEntry) {
 	case "route":
 		var rt v1.AliasRoute
 		if json.Unmarshal(e.Data, &rt) == nil && rt.AliasURI != "" {
+			if rt.Version <= 0 {
+				rt.Version = 1
+			}
 			s.routes[rt.AliasURI] = rt
 		}
 	case "snapshot":
@@ -878,9 +887,7 @@ func (s *EmbeddedStore) PutRoute(route v1.AliasRoute) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if cur, exists := s.routes[route.AliasURI]; exists {
-		if route.Version <= 0 {
-			route.Version = cur.Version + 1
-		}
+		route.Version = cur.Version + 1
 	} else if route.Version <= 0 {
 		route.Version = 1
 	}
@@ -952,6 +959,9 @@ func (s *EmbeddedStore) DeleteRouteWithOutbox(aliasURI string, outbox *cloudeven
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if _, exists := s.routes[aliasURI]; !exists {
+		return nil
+	}
 	now := time.Now().UTC()
 	batch := []walRecord{{kind: "route_delete", payload: aliasURI}}
 	var ob *OutboxRecord

@@ -19,6 +19,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 
 	"github.com/evoregistry/evoregistry/pkg/cloudevents"
 )
@@ -140,8 +141,8 @@ func NewNATSBus(cfg NATSConfig) (*NATSBus, error) {
 	if !isValidNATSLiteralSubject(prefix) {
 		return nil, errors.New("invalid nats subject_prefix")
 	}
-	if strings.ContainsAny(cfg.QueueGroup, " \t\r\n") {
-		return nil, errors.New("invalid nats queue_group: whitespace not allowed")
+	if hasNATSControlOrSpace(cfg.QueueGroup) {
+		return nil, errors.New("invalid nats queue_group: whitespace or control chars not allowed")
 	}
 	if cfg.MaxKeep <= 0 {
 		cfg.MaxKeep = 200
@@ -180,6 +181,7 @@ func NewNATSBus(cfg NATSConfig) (*NATSBus, error) {
 
 	nc, br, bw, err := b.dialAndHandshake(context.Background())
 	if err != nil {
+		closeCancel()
 		return nil, err
 	}
 	b.connMu.Lock()
@@ -270,12 +272,12 @@ func (b *NATSBus) dialAndHandshake(ctx context.Context) (net.Conn, *bufio.Reader
 		cleanup()
 		return nil, nil, nil, fmt.Errorf("nats read INFO: %w", err)
 	}
-	if !strings.HasPrefix(line, "INFO ") {
+	if !strings.HasSuffix(line, "\r\n") || !strings.HasPrefix(line, "INFO ") {
 		cleanup()
-		return nil, nil, nil, fmt.Errorf("nats expected INFO, got %q", strings.TrimSpace(line))
+		return nil, nil, nil, fmt.Errorf("nats expected INFO CRLF, got %q", strings.TrimSpace(line))
 	}
 	var info natsServerInfo
-	if err := json.Unmarshal([]byte(strings.TrimSpace(strings.TrimPrefix(line, "INFO "))), &info); err != nil {
+	if err := json.Unmarshal([]byte(strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(line, "INFO "), "\r\n"))), &info); err != nil {
 		cleanup()
 		return nil, nil, nil, fmt.Errorf("nats parse INFO: %w", err)
 	}
@@ -331,7 +333,11 @@ func (b *NATSBus) dialAndHandshake(ctx context.Context) (net.Conn, *bufio.Reader
 			cleanup()
 			return nil, nil, nil, fmt.Errorf("nats handshake wait PONG: %w", err)
 		}
-		trimmed := strings.TrimSpace(resp)
+		if !strings.HasSuffix(resp, "\r\n") {
+			cleanup()
+			return nil, nil, nil, errors.New("nats handshake control line missing CRLF")
+		}
+		trimmed := strings.TrimSuffix(resp, "\r\n")
 		if trimmed == "PONG" {
 			break
 		}
@@ -348,7 +354,7 @@ func (b *NATSBus) dialAndHandshake(ctx context.Context) (net.Conn, *bufio.Reader
 
 func (b *NATSBus) ensureStream(ctx context.Context) error {
 	streamName := strings.TrimSpace(b.cfg.Stream)
-	if streamName == "" || strings.ContainsAny(streamName, " \t\r\n.*>") {
+	if streamName == "" || hasNATSControlOrSpace(streamName) || strings.ContainsAny(streamName, ".*>") {
 		return fmt.Errorf("invalid jetstream name %q", b.cfg.Stream)
 	}
 	reqBody, _ := json.Marshal(map[string]any{
@@ -371,8 +377,17 @@ func (b *NATSBus) ensureStream(ctx context.Context) error {
 	return nil
 }
 
+func hasNATSControlOrSpace(s string) bool {
+	for _, r := range s {
+		if r <= 0x20 || r == 0x7f || unicode.IsSpace(r) {
+			return true
+		}
+	}
+	return false
+}
+
 func isValidNATSLiteralSubject(s string) bool {
-	if s == "" || strings.ContainsAny(s, " \t\r\n*>") {
+	if s == "" || hasNATSControlOrSpace(s) || strings.ContainsAny(s, "*>") {
 		return false
 	}
 	if strings.HasPrefix(s, ".") || strings.HasSuffix(s, ".") || strings.Contains(s, "..") {
@@ -405,6 +420,7 @@ func (b *NATSBus) Subscribe(eventType string, handler HandlerFunc) {
 	}
 	subj, err := b.subscribeSubjectForEvent(eventType)
 	if err != nil {
+		slog.Warn("nats subscribe rejected invalid event type", "event_type", eventType, "error", err)
 		return
 	}
 	sid := strconv.FormatInt(b.nextSID.Add(1), 10)
@@ -525,7 +541,10 @@ func (b *NATSBus) requestRaw(ctx context.Context, subject string, payload []byte
 }
 
 func (b *NATSBus) requestWithHeaders(ctx context.Context, subject, hdr string, payload []byte) ([]byte, error) {
-	inbox := newInboxSubject()
+	inbox, err := newInboxSubject()
+	if err != nil {
+		return nil, err
+	}
 	sid := "inbox-" + strconv.FormatInt(b.nextSID.Add(1), 10)
 	ch := make(chan []byte, 1)
 
@@ -542,15 +561,17 @@ func (b *NATSBus) requestWithHeaders(ctx context.Context, subject, hdr string, p
 		delete(b.inboxes, inbox)
 		b.mu.Unlock()
 		b.connMu.Lock()
-		_ = b.writeWithTimeoutLocked(func(bw *bufio.Writer) error {
-			_, err := fmt.Fprintf(bw, "UNSUB %s\r\n", sid)
-			return err
-		})
+		if b.bw != nil {
+			_ = b.writeWithTimeoutLocked(func(bw *bufio.Writer) error {
+				_, wErr := fmt.Fprintf(bw, "UNSUB %s\r\n", sid)
+				return wErr
+			})
+		}
 		b.connMu.Unlock()
 	}()
 
 	b.connMu.Lock()
-	err := b.writeWithTimeoutLocked(func(bw *bufio.Writer) error {
+	err = b.writeWithTimeoutLocked(func(bw *bufio.Writer) error {
 		_, wErr := fmt.Fprintf(bw, "SUB %s %s\r\n", inbox, sid)
 		return wErr
 	})
@@ -683,7 +704,10 @@ func (b *NATSBus) readLoop(br *bufio.Reader) error {
 		if err != nil {
 			return err
 		}
-		trimmed := strings.TrimRight(line, "\r\n")
+		if !strings.HasSuffix(line, "\r\n") {
+			return errors.New("nats protocol line missing CRLF")
+		}
+		trimmed := strings.TrimSuffix(line, "\r\n")
 		switch {
 		case trimmed == "PING":
 			b.connMu.Lock()
@@ -850,10 +874,10 @@ func (b *NATSBus) Close() error {
 	return nil
 }
 
-func newInboxSubject() string {
+func newInboxSubject() (string, error) {
 	var raw [16]byte
 	if _, err := rand.Read(raw[:]); err != nil {
-		return fmt.Sprintf("_INBOX.%d", time.Now().UnixNano())
+		return "", fmt.Errorf("generate nats inbox subject: %w", err)
 	}
-	return "_INBOX." + hex.EncodeToString(raw[:])
+	return "_INBOX." + hex.EncodeToString(raw[:]), nil
 }

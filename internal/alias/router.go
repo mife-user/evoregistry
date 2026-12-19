@@ -125,12 +125,12 @@ func (r *Router) RegisterSubscriptions(bus events.EventBus) {
 	bus.Subscribe(cloudevents.EventRouteUnquarantined, syncHandler)
 }
 
-func newRouteLeaseOwner() string {
+func newRouteLeaseOwner() (string, error) {
 	var raw [16]byte
 	if _, err := rand.Read(raw[:]); err != nil {
-		return fmt.Sprintf("router-%d", time.Now().UnixNano())
+		return "", fmt.Errorf("generate route lease owner token: %w", err)
 	}
-	return "router-" + hex.EncodeToString(raw[:])
+	return "router-" + hex.EncodeToString(raw[:]), nil
 }
 
 func (r *Router) storeSnapshotLocked(route v1.AliasRoute) {
@@ -148,7 +148,11 @@ func (r *Router) commitCASLocked(expectedVersion int64, route v1.AliasRoute, evt
 		var owner string
 		var outboxEvt *cloudevents.Event
 		if evt != nil && r.bus != nil {
-			owner = newRouteLeaseOwner()
+			var oErr error
+			owner, oErr = newRouteLeaseOwner()
+			if oErr != nil {
+				return v1.AliasRoute{}, "", false, oErr
+			}
 			outboxEvt = evt
 		} else if evt != nil {
 			outboxEvt = evt
@@ -161,11 +165,7 @@ func (r *Router) commitCASLocked(expectedVersion int64, route v1.AliasRoute, evt
 		return persisted, owner, outboxEvt != nil, nil
 	}
 	route.UpdatedAt = time.Now().UTC()
-	if route.Version <= 0 {
-		route.Version = expectedVersion + 1
-	} else {
-		route.Version = expectedVersion + 1
-	}
+	route.Version = expectedVersion + 1
 	if err := r.store.PutRoute(route); err != nil {
 		return v1.AliasRoute{}, "", false, err
 	}
@@ -577,7 +577,14 @@ func (r *Router) DeleteRoute(ctx context.Context, aliasURI string) error {
 	var owner string
 	inOutbox := false
 	if casStore, ok := r.store.(store.RouteCASStore); ok {
-		owner = newRouteLeaseOwner()
+		if r.bus != nil {
+			var oErr error
+			owner, oErr = newRouteLeaseOwner()
+			if oErr != nil {
+				r.mu.Unlock()
+				return oErr
+			}
+		}
 		if err := casStore.DeleteRouteWithOutbox(aliasURI, &evt, owner, defaultRouteOutboxClaimTTL); err != nil {
 			r.mu.Unlock()
 			return err

@@ -170,6 +170,43 @@ func (s *MemoryWALStore) replayWAL() error {
 			if json.Unmarshal(e.Data, &key) == nil && key != "" {
 				delete(s.vcr, key)
 			}
+		case "artifact_delete":
+			var h string
+			if json.Unmarshal(e.Data, &h) == nil && h != "" {
+				delete(s.artifacts, h)
+				delete(s.attestations, h)
+			}
+		case "route_delete":
+			var uri string
+			if json.Unmarshal(e.Data, &uri) == nil && uri != "" {
+				delete(s.routes, uri)
+			}
+		case "skill_delete":
+			var name string
+			if json.Unmarshal(e.Data, &name) == nil && name != "" {
+				delete(s.skills, name)
+			}
+		case "snapshot_delete":
+			var id string
+			if json.Unmarshal(e.Data, &id) == nil && id != "" {
+				delete(s.snapshots, id)
+			}
+		case "run_delete":
+			var id string
+			if json.Unmarshal(e.Data, &id) == nil && id != "" {
+				delete(s.runs, id)
+			}
+		case "approval_delete":
+			var id string
+			if json.Unmarshal(e.Data, &id) == nil && id != "" {
+				delete(s.approvals, id)
+			}
+		case "outbox_delete":
+			var id string
+			if json.Unmarshal(e.Data, &id) == nil && id != "" {
+				delete(s.outbox, id)
+				delete(s.outboxLeases, id)
+			}
 		case "approval":
 			var ap v1.ApprovalRequest
 			if json.Unmarshal(e.Data, &ap) == nil && ap.ID != "" {
@@ -710,5 +747,98 @@ func (s *MemoryWALStore) ListApprovals() []v1.ApprovalRequest {
 		return out[i].CreatedAt.After(out[j].CreatedAt)
 	})
 	return out
+}
+
+func (s *MemoryWALStore) DeleteArtifact(contentHash string) error {
+	if strings.TrimSpace(contentHash) == "" {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.appendWAL("artifact_delete", contentHash); err != nil {
+		return err
+	}
+	delete(s.artifacts, contentHash)
+	delete(s.attestations, contentHash)
+	return nil
+}
+
+func (s *MemoryWALStore) DeleteRoute(aliasURI string) error {
+	if strings.TrimSpace(aliasURI) == "" {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.appendWAL("route_delete", aliasURI); err != nil {
+		return err
+	}
+	delete(s.routes, aliasURI)
+	return nil
+}
+
+func (s *MemoryWALStore) DeleteSkill(name string) error {
+	if strings.TrimSpace(name) == "" {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.appendWAL("skill_delete", name); err != nil {
+		return err
+	}
+	delete(s.skills, name)
+	return nil
+}
+
+func (s *MemoryWALStore) DeleteSnapshot(incidentID string) error {
+	if strings.TrimSpace(incidentID) == "" {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.appendWAL("snapshot_delete", incidentID); err != nil {
+		return err
+	}
+	delete(s.snapshots, incidentID)
+	return nil
+}
+
+func (s *MemoryWALStore) DeleteEvolutionRun(runID string) error {
+	if strings.TrimSpace(runID) == "" {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.appendWAL("run_delete", runID); err != nil {
+		return err
+	}
+	delete(s.runs, runID)
+	return nil
+}
+
+func (s *MemoryWALStore) DeleteApproval(id string) error {
+	if strings.TrimSpace(id) == "" {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.appendWAL("approval_delete", id); err != nil {
+		return err
+	}
+	delete(s.approvals, id)
+	return nil
+}
+
+func (s *MemoryWALStore) DeleteOutbox(eventID string) error {
+	if strings.TrimSpace(eventID) == "" {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.appendWAL("outbox_delete", eventID); err != nil {
+		return err
+	}
+	delete(s.outbox, eventID)
+	delete(s.outboxLeases, eventID)
+	return nil
 }
 

@@ -449,6 +449,109 @@ func (r *Router) Unquarantine(ctx context.Context, aliasURI, targetHash, approve
 	return rt, nil
 }
 
+// DeleteRoute 原子删除语义别名路由并刷新无锁快照。
+func (r *Router) DeleteRoute(ctx context.Context, aliasURI string) error {
+	if strings.TrimSpace(aliasURI) == "" {
+		return errors.New("alias_uri is required")
+	}
+	r.mu.Lock()
+	if err := r.store.DeleteRoute(aliasURI); err != nil {
+		r.mu.Unlock()
+		return err
+	}
+	oldMap := *r.snapshot.Load()
+	newMap := make(map[string]v1.AliasRoute, len(oldMap))
+	for k, v := range oldMap {
+		if k == aliasURI {
+			continue
+		}
+		newMap[k] = v
+	}
+	r.snapshot.Store(&newMap)
+	r.mu.Unlock()
+
+	if r.bus != nil {
+		_ = r.bus.Publish(ctx, cloudevents.NewEvent(
+			cloudevents.EventRouteRolledBack,
+			"evoregistry://core/router",
+			aliasURI,
+			map[string]any{
+				"alias_uri": aliasURI,
+				"deleted":   true,
+			},
+		))
+	}
+	return nil
+}
+
+// UpdateRoutePolicy 直接更新指定语义别名的路由模式、灰度权重及可选候选哈希。
+// 当 candidateHashPtr 为 nil 时保留既有 candidate_hash；传入非空字符串时校验制品存在且归属同一工具。
+func (r *Router) UpdateRoutePolicy(ctx context.Context, aliasURI, mode string, canaryWeight int, candidateHashPtr *string) (v1.AliasRoute, error) {
+	if strings.TrimSpace(aliasURI) == "" {
+		return v1.AliasRoute{}, errors.New("alias_uri is required")
+	}
+	switch model.RouteMode(mode) {
+	case model.RouteModeDirect, model.RouteModeShadowMirror, model.RouteModeCanarySplit, model.RouteModeProbation, model.RouteModeQuarantinedOpen:
+	default:
+		return v1.AliasRoute{}, fmt.Errorf("unsupported route mode %q", mode)
+	}
+	if canaryWeight < 0 {
+		canaryWeight = 0
+	}
+	if canaryWeight > 100 {
+		canaryWeight = 100
+	}
+
+	r.mu.Lock()
+	rt, ok, err := r.getLatestRouteLocked(aliasURI)
+	if err != nil {
+		r.mu.Unlock()
+		return v1.AliasRoute{}, err
+	}
+	if !ok {
+		r.mu.Unlock()
+		return v1.AliasRoute{}, fmt.Errorf("alias %q not found", aliasURI)
+	}
+	if candidateHashPtr != nil {
+		cand := strings.TrimSpace(*candidateHashPtr)
+		if cand != "" {
+			artRec, exists := r.store.GetArtifact(cand)
+			if !exists {
+				r.mu.Unlock()
+				return v1.AliasRoute{}, fmt.Errorf("candidate artifact %s not found", cand)
+			}
+			if artRec.Artifact.Name != rt.ToolName {
+				r.mu.Unlock()
+				return v1.AliasRoute{}, fmt.Errorf("candidate artifact %s belongs to %q, expected %q", cand, artRec.Artifact.Name, rt.ToolName)
+			}
+		}
+		rt.CandidateHash = cand
+	}
+	rt.Mode = mode
+	rt.CanaryWeight = canaryWeight
+	if err := r.commitLocked(rt); err != nil {
+		r.mu.Unlock()
+		return v1.AliasRoute{}, err
+	}
+	r.mu.Unlock()
+
+	if r.bus != nil {
+		_ = r.bus.Publish(ctx, cloudevents.NewEvent(
+			cloudevents.EventRouteBound,
+			"evoregistry://core/router",
+			aliasURI,
+			map[string]any{
+				"alias_uri":     aliasURI,
+				"tool_name":     rt.ToolName,
+				"primary_hash":  rt.PrimaryHash,
+				"mode":          rt.Mode,
+				"canary_weight": rt.CanaryWeight,
+			},
+		))
+	}
+	return rt, nil
+}
+
 // FindAliasByTool 查找指定工具对应的主稳定别名。
 func (r *Router) FindAliasByTool(toolName string) (v1.AliasRoute, bool) {
 	m := *r.snapshot.Load()

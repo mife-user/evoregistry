@@ -233,6 +233,37 @@ func (c *stubConn) ExecContext(_ context.Context, query string, args []driver.Na
 	case strings.HasPrefix(q, "DELETE FROM vcr_cassettes"):
 		delete(c.state.vcr, args[0].Value.(string))
 		return driver.RowsAffected(1), nil
+	case strings.HasPrefix(q, "DELETE FROM attestations"):
+		h := args[0].Value.(string)
+		filtered := c.state.attestations[:0]
+		for _, a := range c.state.attestations {
+			if a.att.ContentHash != h {
+				filtered = append(filtered, a)
+			}
+		}
+		c.state.attestations = filtered
+		return driver.RowsAffected(1), nil
+	case strings.HasPrefix(q, "DELETE FROM artifacts"):
+		delete(c.state.artifacts, args[0].Value.(string))
+		return driver.RowsAffected(1), nil
+	case strings.HasPrefix(q, "DELETE FROM alias_routes"):
+		delete(c.state.routes, args[0].Value.(string))
+		return driver.RowsAffected(1), nil
+	case strings.HasPrefix(q, "DELETE FROM skills"):
+		delete(c.state.skills, args[0].Value.(string))
+		return driver.RowsAffected(1), nil
+	case strings.HasPrefix(q, "DELETE FROM forensic_snapshots"):
+		delete(c.state.snapshots, args[0].Value.(string))
+		return driver.RowsAffected(1), nil
+	case strings.HasPrefix(q, "DELETE FROM evolution_runs"):
+		delete(c.state.runs, args[0].Value.(string))
+		return driver.RowsAffected(1), nil
+	case strings.HasPrefix(q, "DELETE FROM approvals"):
+		delete(c.state.approvals, args[0].Value.(string))
+		return driver.RowsAffected(1), nil
+	case strings.HasPrefix(q, "DELETE FROM outbox_events"):
+		delete(c.state.outbox, args[0].Value.(string))
+		return driver.RowsAffected(1), nil
 	case strings.HasPrefix(q, "INSERT INTO approvals"):
 		var ap v1.ApprovalRequest
 		_ = json.Unmarshal([]byte(args[6].Value.(string)), &ap)
@@ -662,6 +693,41 @@ func TestSQLStoreSchemaPlaceholdersAndTransactions(t *testing.T) {
 	}
 	if gotAp, ok := st.GetApproval("apr-1"); !ok || gotAp.Status != "approved" || gotAp.ReviewedBy != "human:alice" {
 		t.Fatalf("expected updated approval, got ok=%v ap=%+v", ok, gotAp)
+	}
+
+	// 验证新增的 7 个 Delete* 方法
+	if err := st.DeleteApproval("apr-1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := st.GetApproval("apr-1"); ok {
+		t.Fatal("expected approval deleted")
+	}
+	if err := st.DeleteSkill("skill:sql"); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := st.GetSkill("skill:sql"); ok {
+		t.Fatal("expected skill deleted")
+	}
+	if err := st.DeleteOutbox(evt.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := st.GetOutbox(evt.ID); ok {
+		t.Fatal("expected outbox deleted")
+	}
+	if err := st.DeleteRoute("tool:sql_demo@stable"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.DeleteSnapshot("inc-sql"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.DeleteEvolutionRun("run-sql"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.DeleteArtifact("sha256:sql1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := st.GetArtifact("sha256:sql1"); ok {
+		t.Fatal("expected artifact deleted")
 	}
 
 	// PostgreSQL 方言占位符 $1,$2 转换校验（引号字面量中的 ? 保持不变）

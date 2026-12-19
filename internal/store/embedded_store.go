@@ -359,6 +359,43 @@ func (s *EmbeddedStore) applyEntryLocked(e walEntry) {
 		if json.Unmarshal(e.Data, &key) == nil && key != "" {
 			delete(s.vcr, key)
 		}
+	case "artifact_delete":
+		var h string
+		if json.Unmarshal(e.Data, &h) == nil && h != "" {
+			delete(s.artifacts, h)
+			delete(s.attestations, h)
+		}
+	case "route_delete":
+		var uri string
+		if json.Unmarshal(e.Data, &uri) == nil && uri != "" {
+			delete(s.routes, uri)
+		}
+	case "skill_delete":
+		var name string
+		if json.Unmarshal(e.Data, &name) == nil && name != "" {
+			delete(s.skills, name)
+		}
+	case "snapshot_delete":
+		var id string
+		if json.Unmarshal(e.Data, &id) == nil && id != "" {
+			delete(s.snapshots, id)
+		}
+	case "run_delete":
+		var id string
+		if json.Unmarshal(e.Data, &id) == nil && id != "" {
+			delete(s.runs, id)
+		}
+	case "approval_delete":
+		var id string
+		if json.Unmarshal(e.Data, &id) == nil && id != "" {
+			delete(s.approvals, id)
+		}
+	case "outbox_delete":
+		var id string
+		if json.Unmarshal(e.Data, &id) == nil && id != "" {
+			delete(s.outbox, id)
+			delete(s.outboxLeases, id)
+		}
 	case "approval":
 		var ap v1.ApprovalRequest
 		if json.Unmarshal(e.Data, &ap) == nil && ap.ID != "" {
@@ -1099,4 +1136,104 @@ func (s *EmbeddedStore) ListApprovals() []v1.ApprovalRequest {
 		return out[i].CreatedAt.After(out[j].CreatedAt)
 	})
 	return out
+}
+
+func (s *EmbeddedStore) DeleteArtifact(contentHash string) error {
+	if strings.TrimSpace(contentHash) == "" {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.commitDeltaLocked(walRecord{kind: "artifact_delete", payload: contentHash}); err != nil {
+		return err
+	}
+	delete(s.artifacts, contentHash)
+	delete(s.attestations, contentHash)
+	s.maybeAutoCompactLocked()
+	return nil
+}
+
+func (s *EmbeddedStore) DeleteRoute(aliasURI string) error {
+	if strings.TrimSpace(aliasURI) == "" {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.commitDeltaLocked(walRecord{kind: "route_delete", payload: aliasURI}); err != nil {
+		return err
+	}
+	delete(s.routes, aliasURI)
+	s.maybeAutoCompactLocked()
+	return nil
+}
+
+func (s *EmbeddedStore) DeleteSkill(name string) error {
+	if strings.TrimSpace(name) == "" {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.commitDeltaLocked(walRecord{kind: "skill_delete", payload: name}); err != nil {
+		return err
+	}
+	delete(s.skills, name)
+	s.maybeAutoCompactLocked()
+	return nil
+}
+
+func (s *EmbeddedStore) DeleteSnapshot(incidentID string) error {
+	if strings.TrimSpace(incidentID) == "" {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.commitDeltaLocked(walRecord{kind: "snapshot_delete", payload: incidentID}); err != nil {
+		return err
+	}
+	delete(s.snapshots, incidentID)
+	s.maybeAutoCompactLocked()
+	return nil
+}
+
+func (s *EmbeddedStore) DeleteEvolutionRun(runID string) error {
+	if strings.TrimSpace(runID) == "" {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.commitDeltaLocked(walRecord{kind: "run_delete", payload: runID}); err != nil {
+		return err
+	}
+	delete(s.runs, runID)
+	s.maybeAutoCompactLocked()
+	return nil
+}
+
+func (s *EmbeddedStore) DeleteApproval(id string) error {
+	if strings.TrimSpace(id) == "" {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.commitDeltaLocked(walRecord{kind: "approval_delete", payload: id}); err != nil {
+		return err
+	}
+	delete(s.approvals, id)
+	s.maybeAutoCompactLocked()
+	return nil
+}
+
+func (s *EmbeddedStore) DeleteOutbox(eventID string) error {
+	if strings.TrimSpace(eventID) == "" {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.commitDeltaLocked(walRecord{kind: "outbox_delete", payload: eventID}); err != nil {
+		return err
+	}
+	delete(s.outbox, eventID)
+	delete(s.outboxLeases, eventID)
+	s.maybeAutoCompactLocked()
+	return nil
 }

@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/evoregistry/evoregistry/internal/alias"
@@ -75,21 +76,22 @@ func (w *windowStats) successRate() float64 {
 
 // Collector 是“监工与法医”，负责脱敏采集崩溃现场、计算滑动窗口 SLA、执行观察期极敏熔断与自动晋升。
 type Collector struct {
-	mu       sync.Mutex
-	cfg      Config
-	redactor *Redactor
-	store    store.Store
-	ledger   *ledger.Service
-	router   *alias.Router
-	bus      events.EventBus
-	windows  map[string]*windowStats
+	mu           sync.Mutex
+	cfg          Config
+	redactor     *Redactor
+	store        store.Store
+	ledger       *ledger.Service
+	router       *alias.Router
+	bus          events.EventBus
+	windows      map[string]*windowStats
+	piiDisabled  atomic.Bool
 }
 
 func NewCollector(cfg Config, st store.Store, led *ledger.Service, rt *alias.Router, bus events.EventBus) *Collector {
 	if cfg.WindowSize <= 0 {
 		cfg = DefaultConfig()
 	}
-	return &Collector{
+	c := &Collector{
 		cfg:      cfg,
 		redactor: NewRedactor(),
 		store:    st,
@@ -98,6 +100,18 @@ func NewCollector(cfg Config, st store.Store, led *ledger.Service, rt *alias.Rou
 		bus:      bus,
 		windows:  make(map[string]*windowStats),
 	}
+	c.piiDisabled.Store(cfg.DisablePIIRedaction)
+	return c
+}
+
+// SetPIIRedactionEnabled 运行时热切换遥测 PII 与凭证递归脱敏开关。
+func (c *Collector) SetPIIRedactionEnabled(enabled bool) {
+	c.piiDisabled.Store(!enabled)
+}
+
+// PIIRedactionEnabled 返回当前是否启用 PII 递归脱敏。
+func (c *Collector) PIIRedactionEnabled() bool {
+	return !c.piiDisabled.Load()
 }
 
 // RecordExecution 接收每次工具调用结果，驱动脱敏落盘、SLA 降级或灰度/观察期晋升与秒崩回滚。
@@ -116,7 +130,7 @@ func (c *Collector) RecordExecution(
 		inPayload := input
 		stack := res.StackTrace
 		ex := res.HTTPExchange
-		if !c.cfg.DisablePIIRedaction {
+		if c.PIIRedactionEnabled() {
 			inPayload = c.redactor.RedactMap(input)
 			stack = c.redactor.RedactString(res.StackTrace)
 			ex = c.redactor.RedactHTTPExchange(res.HTTPExchange)

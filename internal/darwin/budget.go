@@ -18,7 +18,7 @@ type BudgetConfig struct {
 	MaxCostUSDPerDay        float64
 	CostPer1KPromptUSD      float64
 	CostPer1KCompletionUSD  float64
-	Now                     func() time.Time
+	Now                     func() time.Time `json:"-"`
 }
 
 // TokenUsage 记录单次 LLM 修复请求的 Token 消耗与估算成本。

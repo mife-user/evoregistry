@@ -294,3 +294,55 @@ func TestMemoryWALFailureDoesNotPolluteMemoryState(t *testing.T) {
 		t.Fatal("memory outbox polluted after WAL write failure")
 	}
 }
+
+func TestMemoryWALDeleteAndReplay(t *testing.T) {
+	walPath := filepath.Join(t.TempDir(), "del.wal")
+	st, err := NewMemoryWALStore(walPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	evt := cloudevents.NewEvent(cloudevents.EventArtifactDraftCreated, "test", "sha256:d1", nil)
+	if err := st.PutArtifact(ArtifactRecord{
+		Artifact: v1.ToolArtifact{ContentHash: "sha256:d1", Name: "tool:del", CreatedAt: time.Now().UTC()},
+		State:    model.ArtifactPendingAudit,
+	}, &evt); err != nil {
+		t.Fatal(err)
+	}
+	_ = st.PutRoute(v1.AliasRoute{AliasURI: "tool:del@stable", ToolName: "tool:del", PrimaryHash: "sha256:d1", Mode: "direct"})
+	_ = st.PutSkill(v1.SkillSpec{Name: "skill:del", ContentHash: "sha256:sk1", Nodes: []v1.SkillNode{{ID: "n1", ToolRef: "tool:del@stable"}}})
+	_ = st.PutSnapshot(v1.ForensicSnapshot{IncidentID: "inc-del", ToolName: "tool:del", FailedHash: "sha256:d1"})
+	_ = st.PutEvolutionRun(v1.EvolutionRun{RunID: "run-del", ToolName: "tool:del", SnapshotID: "inc-del", State: "open"})
+	_ = st.PutApproval(v1.ApprovalRequest{ID: "apr-del", ToolName: "tool:del", Status: "pending"})
+
+	if err := st.DeleteArtifact("sha256:d1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.DeleteRoute("tool:del@stable"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.DeleteSkill("skill:del"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.DeleteSnapshot("inc-del"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.DeleteEvolutionRun("run-del"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.DeleteApproval("apr-del"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.DeleteOutbox(evt.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	reloaded, err := NewMemoryWALStore(walPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(reloaded.ListArtifacts()) != 0 || len(reloaded.ListRoutes()) != 0 || len(reloaded.ListSkills()) != 0 ||
+		len(reloaded.ListSnapshots()) != 0 || len(reloaded.ListEvolutionRuns()) != 0 || len(reloaded.ListApprovals()) != 0 ||
+		len(reloaded.ListOutbox()) != 0 {
+		t.Fatalf("expected all deleted records absent after WAL replay")
+	}
+}

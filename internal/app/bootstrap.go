@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/evoregistry/evoregistry/internal/alias"
@@ -76,7 +77,106 @@ type Application struct {
 	mirrorClosed   *bool
 	mirrorWG       *sync.WaitGroup
 	approvalMu     sync.Mutex
+	readOnlyMode   atomic.Bool
 	baseCancel     context.CancelFunc
+}
+
+// ReadOnlyMode 返回全局只读维护模式是否开启。
+func (a *Application) ReadOnlyMode() bool {
+	return a.readOnlyMode.Load()
+}
+
+// SetReadOnlyMode 切换全局只读维护模式。
+func (a *Application) SetReadOnlyMode(enabled bool) {
+	a.readOnlyMode.Store(enabled)
+}
+
+func (a *Application) rejectIfReadOnly(w http.ResponseWriter) bool {
+	if a.ReadOnlyMode() {
+		writeJSON(w, http.StatusLocked, map[string]any{
+			"error": "read_only_mode is enabled; disable it via /v1/runtime/modes before mutating state",
+		})
+		return true
+	}
+	return false
+}
+
+func (a *Application) runtimeModesSnapshot() map[string]any {
+	egressAddr := ""
+	egressStatus := "disabled"
+	if a.EgressProxy != nil {
+		egressAddr = a.EgressProxy.Addr()
+		egressStatus = "ready (" + egressAddr + ")"
+	}
+	outboxRunning := a.OutboxRelay != nil && a.OutboxRelay.Running()
+	outboxStatus := "stopped"
+	if outboxRunning {
+		outboxStatus = "ready"
+	}
+	autoHeal := true
+	if a.Darwin != nil {
+		autoHeal = a.Darwin.AutoHealEnabled()
+	}
+	piiRedaction := true
+	if a.Telemetry != nil {
+		piiRedaction = a.Telemetry.PIIRedactionEnabled()
+	}
+	policyLive := false
+	if a.Policy != nil {
+		policyLive = a.Policy.LiveDeliveryEnabled()
+	}
+	demoV2 := false
+	if a.Runner != nil {
+		demoV2 = a.Runner.UpstreamSchemaV2Mode()
+	}
+	demoUnsafe := false
+	if a.Provider != nil {
+		demoUnsafe = a.Provider.ForceUnsafe()
+	}
+	var budget any
+	if a.Darwin != nil {
+		budget = a.Darwin.BudgetSnapshot()
+	}
+	return map[string]any{
+		"modes": map[string]bool{
+			"auto_heal":            autoHeal,
+			"pii_redaction":        piiRedaction,
+			"read_only_mode":       a.ReadOnlyMode(),
+			"outbox_relay":         outboxRunning,
+			"egress_proxy":         a.EgressProxy != nil,
+			"policy_live_delivery": policyLive,
+			"demo_upstream_v2":     demoV2,
+			"demo_force_unsafe":    demoUnsafe,
+		},
+		"capabilities": map[string]bool{
+			"egress_proxy_toggleable": false,
+			"demo_runner_available":   a.Runner != nil,
+			"demo_provider_available": a.Provider != nil,
+		},
+		"engine": map[string]any{
+			"mode":               a.Config.Mode,
+			"version":            Version,
+			"storage_driver":     a.Config.StorageDriver,
+			"event_bus_driver":   a.Config.EventBusDriver,
+			"executor_mode":      a.Config.ExecutorMode,
+			"llm_provider":       a.Config.LLMProvider,
+			"darwin_lock_driver": a.Config.DarwinLockDriver,
+			"egress_proxy_addr":  egressAddr,
+		},
+		"budget": budget,
+		"components": map[string]string{
+			"ledger_core":      "ready",
+			"outbox_relay":     outboxStatus,
+			"alias_router":     "ready",
+			"mcp_gateway":      "ready",
+			"egress_proxy":     egressStatus,
+			"security_gateway": "ready",
+			"sandbox_runner":   "ready",
+			"skill_engine":     "ready",
+			"telemetry":        "ready",
+			"darwin_worker":    "ready",
+		},
+	}
 }
 
 type proxyEgressHook struct {
@@ -701,11 +801,14 @@ func (a *Application) Handler() http.Handler {
 			outboxStatus = "ready"
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
-			"status":        "ok",
-			"mode":          a.Config.Mode,
-			"executor_mode": a.Config.ExecutorMode,
-			"llm_provider":  a.Config.LLMProvider,
-			"version":       Version,
+			"status":           "ok",
+			"mode":             a.Config.Mode,
+			"storage_driver":   a.Config.StorageDriver,
+			"event_bus_driver": a.Config.EventBusDriver,
+			"executor_mode":    a.Config.ExecutorMode,
+			"llm_provider":     a.Config.LLMProvider,
+			"read_only_mode":   a.ReadOnlyMode(),
+			"version":          Version,
 			"components": map[string]string{
 				"ledger_core":      "ready",
 				"outbox_relay":     outboxStatus,
@@ -765,7 +868,80 @@ func (a *Application) Handler() http.Handler {
 		writeJSON(w, http.StatusOK, map[string]any{"artifacts": all})
 	})
 
+	mux.HandleFunc("GET /v1/runtime/modes", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, a.runtimeModesSnapshot())
+	})
+
+	mux.HandleFunc("POST /v1/runtime/modes", func(w http.ResponseWriter, r *http.Request) {
+		if !a.authorizeAdmin(w, r) {
+			return
+		}
+		var req struct {
+			AutoHeal           *bool `json:"auto_heal"`
+			PIIRedaction       *bool `json:"pii_redaction"`
+			ReadOnlyMode       *bool `json:"read_only_mode"`
+			OutboxRelay        *bool `json:"outbox_relay"`
+			EgressProxy        *bool `json:"egress_proxy"`
+			PolicyLiveDelivery *bool `json:"policy_live_delivery"`
+			DemoUpstreamV2     *bool `json:"demo_upstream_v2"`
+			DemoForceUnsafe    *bool `json:"demo_force_unsafe"`
+		}
+		if !decodeStrictJSON(w, r, 64<<10, &req, false) {
+			return
+		}
+		if req.EgressProxy != nil && *req.EgressProxy != (a.EgressProxy != nil) {
+			writeJSON(w, http.StatusBadRequest, map[string]any{
+				"error": "egress_proxy cannot be toggled at runtime; configure enable_egress_proxy / executor_mode at startup",
+			})
+			return
+		}
+		changed := map[string]bool{}
+		if req.AutoHeal != nil && a.Darwin != nil {
+			a.Darwin.SetAutoHealEnabled(*req.AutoHeal)
+			changed["auto_heal"] = *req.AutoHeal
+		}
+		if req.PIIRedaction != nil && a.Telemetry != nil {
+			a.Telemetry.SetPIIRedactionEnabled(*req.PIIRedaction)
+			changed["pii_redaction"] = *req.PIIRedaction
+		}
+		if req.ReadOnlyMode != nil {
+			a.SetReadOnlyMode(*req.ReadOnlyMode)
+			changed["read_only_mode"] = *req.ReadOnlyMode
+		}
+		if req.OutboxRelay != nil && a.OutboxRelay != nil {
+			if *req.OutboxRelay {
+				a.OutboxRelay.Start(context.Background())
+			} else {
+				stopCtx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+				_ = a.OutboxRelay.Stop(stopCtx)
+				cancel()
+			}
+			changed["outbox_relay"] = a.OutboxRelay.Running()
+		}
+		if req.PolicyLiveDelivery != nil && a.Policy != nil {
+			a.Policy.SetLiveDeliveryEnabled(*req.PolicyLiveDelivery)
+			changed["policy_live_delivery"] = *req.PolicyLiveDelivery
+		}
+		if req.DemoUpstreamV2 != nil && a.Runner != nil {
+			a.Runner.SetUpstreamSchemaV2Mode(*req.DemoUpstreamV2)
+			changed["demo_upstream_v2"] = *req.DemoUpstreamV2
+		}
+		if req.DemoForceUnsafe != nil && a.Provider != nil {
+			a.Provider.SetForceUnsafe(*req.DemoForceUnsafe)
+			changed["demo_force_unsafe"] = *req.DemoForceUnsafe
+		}
+		details := map[string]any{}
+		for k, v := range changed {
+			details[k] = v
+		}
+		a.recordAudit(authz.Principal{ID: "admin"}, authz.DefaultNamespace, "runtime.modes.update", "runtime_modes", "allowed", details)
+		writeJSON(w, http.StatusOK, a.runtimeModesSnapshot())
+	})
+
 	mux.HandleFunc("POST /v1/tools", func(w http.ResponseWriter, r *http.Request) {
+		if a.rejectIfReadOnly(w) {
+			return
+		}
 		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 		var art v1.ToolArtifact
 		if err := json.NewDecoder(r.Body).Decode(&art); err != nil {
@@ -873,6 +1049,64 @@ func (a *Application) Handler() http.Handler {
 		})
 	})
 
+	mux.HandleFunc("POST /v1/tools/{hash}/deprecate", func(w http.ResponseWriter, r *http.Request) {
+		if !a.authorizeAdmin(w, r) {
+			return
+		}
+		if a.rejectIfReadOnly(w) {
+			return
+		}
+		h := r.PathValue("hash")
+		rec, ok := a.Ledger.GetArtifact(h)
+		if !ok {
+			writeJSON(w, http.StatusNotFound, map[string]any{"error": "artifact not found"})
+			return
+		}
+		if rec.State == model.ArtifactDeprecated {
+			writeJSON(w, http.StatusOK, rec)
+			return
+		}
+		updated, err := a.Store.UpdateArtifactState(h, model.ArtifactDeprecated, nil, nil)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		a.recordAudit(authz.Principal{ID: "admin"}, authz.ExtractNamespace(rec.Artifact.Name), "artifact.deprecate", h, "allowed", nil)
+		writeJSON(w, http.StatusOK, updated)
+	})
+
+	mux.HandleFunc("DELETE /v1/tools/{hash}", func(w http.ResponseWriter, r *http.Request) {
+		if !a.authorizeAdmin(w, r) {
+			return
+		}
+		if a.rejectIfReadOnly(w) {
+			return
+		}
+		h := r.PathValue("hash")
+		rec, ok := a.Ledger.GetArtifact(h)
+		if !ok {
+			writeJSON(w, http.StatusNotFound, map[string]any{"error": "artifact not found"})
+			return
+		}
+		for _, rt := range a.Router.ListRoutes() {
+			if rt.PrimaryHash == h || rt.CandidateHash == h || rt.FallbackHash == h {
+				writeJSON(w, http.StatusConflict, map[string]any{
+					"error":     fmt.Sprintf("artifact %s is still referenced by route %s", h, rt.AliasURI),
+					"alias_uri": rt.AliasURI,
+				})
+				return
+			}
+		}
+		if err := a.Store.DeleteArtifact(h); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		a.recordAudit(authz.Principal{ID: "admin"}, authz.ExtractNamespace(rec.Artifact.Name), "artifact.delete", h, "allowed", map[string]any{
+			"tool_name": rec.Artifact.Name,
+		})
+		writeJSON(w, http.StatusOK, map[string]any{"status": "deleted", "content_hash": h})
+	})
+
 	mux.HandleFunc("GET /v1/routes", func(w http.ResponseWriter, r *http.Request) {
 		routes := a.Router.ListRoutes()
 		if a.Authz != nil && a.Authz.Enabled() {
@@ -900,12 +1134,133 @@ func (a *Application) Handler() http.Handler {
 		writeJSON(w, http.StatusOK, map[string]any{"routes": routes})
 	})
 
+	mux.HandleFunc("POST /v1/routes", func(w http.ResponseWriter, r *http.Request) {
+		if !a.authorizeAdmin(w, r) {
+			return
+		}
+		if a.rejectIfReadOnly(w) {
+			return
+		}
+		var req struct {
+			AliasURI      string             `json:"alias_uri"`
+			ToolName      string             `json:"tool_name"`
+			PrimaryHash   string             `json:"primary_hash"`
+			CandidateHash string             `json:"candidate_hash"`
+			Mode          string             `json:"mode"`
+			CanaryWeight  int                `json:"canary_weight"`
+			SideEffect    v1.SideEffectLevel `json:"side_effect_level"`
+		}
+		if !decodeStrictJSON(w, r, 1<<20, &req, false) {
+			return
+		}
+		aliasURI := strings.TrimSpace(req.AliasURI)
+		primaryHash := strings.TrimSpace(req.PrimaryHash)
+		if aliasURI == "" || primaryHash == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "alias_uri and primary_hash are required"})
+			return
+		}
+		artRec, ok := a.Store.GetArtifact(primaryHash)
+		if !ok {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": fmt.Sprintf("primary_hash %s not found", primaryHash)})
+			return
+		}
+		toolName := strings.TrimSpace(req.ToolName)
+		if toolName == "" {
+			toolName = artRec.Artifact.Name
+		}
+		sideEffect := req.SideEffect
+		if sideEffect == "" {
+			sideEffect = artRec.Artifact.SideEffectLevel
+		}
+		rt, err := a.Router.BindDirect(aliasURI, toolName, primaryHash, sideEffect)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		if mode := strings.TrimSpace(req.Mode); (mode != "" && mode != string(model.RouteModeDirect)) || req.CanaryWeight != 0 || strings.TrimSpace(req.CandidateHash) != "" {
+			if mode == "" {
+				mode = string(model.RouteModeDirect)
+			}
+			var candPtr *string
+			if strings.TrimSpace(req.CandidateHash) != "" {
+				c := strings.TrimSpace(req.CandidateHash)
+				candPtr = &c
+			}
+			rt, err = a.Router.UpdateRoutePolicy(r.Context(), aliasURI, mode, req.CanaryWeight, candPtr)
+			if err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+				return
+			}
+		}
+		a.recordAudit(authz.Principal{ID: "admin"}, authz.ExtractNamespace(toolName), "route.create", aliasURI, "allowed", map[string]any{
+			"primary_hash": primaryHash,
+			"mode":         rt.Mode,
+		})
+		writeJSON(w, http.StatusCreated, rt)
+	})
+
+	mux.HandleFunc("PATCH /v1/routes", func(w http.ResponseWriter, r *http.Request) {
+		if !a.authorizeAdmin(w, r) {
+			return
+		}
+		if a.rejectIfReadOnly(w) {
+			return
+		}
+		var req struct {
+			AliasURI      string  `json:"alias_uri"`
+			Mode          string  `json:"mode"`
+			CanaryWeight  int     `json:"canary_weight"`
+			CandidateHash *string `json:"candidate_hash"`
+		}
+		if !decodeStrictJSON(w, r, 1<<20, &req, false) {
+			return
+		}
+		rt, err := a.Router.UpdateRoutePolicy(r.Context(), strings.TrimSpace(req.AliasURI), strings.TrimSpace(req.Mode), req.CanaryWeight, req.CandidateHash)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		a.recordAudit(authz.Principal{ID: "admin"}, authz.ExtractNamespace(rt.ToolName), "route.update", rt.AliasURI, "allowed", map[string]any{
+			"mode":          rt.Mode,
+			"canary_weight": rt.CanaryWeight,
+		})
+		writeJSON(w, http.StatusOK, rt)
+	})
+
+	mux.HandleFunc("DELETE /v1/routes", func(w http.ResponseWriter, r *http.Request) {
+		if !a.authorizeAdmin(w, r) {
+			return
+		}
+		if a.rejectIfReadOnly(w) {
+			return
+		}
+		aliasURI := strings.TrimSpace(r.URL.Query().Get("alias_uri"))
+		if aliasURI == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "query parameter alias_uri is required"})
+			return
+		}
+		cur, exists := a.Store.GetRoute(aliasURI)
+		if !exists {
+			writeJSON(w, http.StatusNotFound, map[string]any{"error": "route not found"})
+			return
+		}
+		if err := a.Router.DeleteRoute(r.Context(), aliasURI); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		a.recordAudit(authz.Principal{ID: "admin"}, authz.ExtractNamespace(cur.ToolName), "route.delete", aliasURI, "allowed", nil)
+		writeJSON(w, http.StatusOK, map[string]any{"status": "deleted", "alias_uri": aliasURI})
+	})
+
 	mux.HandleFunc("GET /v1/skills", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"skills": a.Store.ListSkills()})
 	})
 
 	mux.HandleFunc("POST /v1/skills", func(w http.ResponseWriter, r *http.Request) {
 		if !a.authorizeAdmin(w, r) {
+			return
+		}
+		if a.rejectIfReadOnly(w) {
 			return
 		}
 		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
@@ -938,6 +1293,26 @@ func (a *Application) Handler() http.Handler {
 			return
 		}
 		writeJSON(w, http.StatusCreated, sk)
+	})
+
+	mux.HandleFunc("DELETE /v1/skills/{name}", func(w http.ResponseWriter, r *http.Request) {
+		if !a.authorizeAdmin(w, r) {
+			return
+		}
+		if a.rejectIfReadOnly(w) {
+			return
+		}
+		name := r.PathValue("name")
+		if _, ok := a.Store.GetSkill(name); !ok {
+			writeJSON(w, http.StatusNotFound, map[string]any{"error": "skill not found"})
+			return
+		}
+		if err := a.Store.DeleteSkill(name); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		a.recordAudit(authz.Principal{ID: "admin"}, authz.DefaultNamespace, "skill.delete", name, "allowed", nil)
+		writeJSON(w, http.StatusOK, map[string]any{"status": "deleted", "name": name})
 	})
 
 	mux.HandleFunc("POST /v1/skills/{name}/execute", func(w http.ResponseWriter, r *http.Request) {
@@ -983,6 +1358,9 @@ func (a *Application) Handler() http.Handler {
 		if !a.authorizeAdmin(w, r) {
 			return
 		}
+		if a.rejectIfReadOnly(w) {
+			return
+		}
 		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 		var req struct {
 			AliasURI string `json:"alias_uri"`
@@ -1001,6 +1379,9 @@ func (a *Application) Handler() http.Handler {
 
 	mux.HandleFunc("POST /v1/routes/rollback", func(w http.ResponseWriter, r *http.Request) {
 		if !a.authorizeAdmin(w, r) {
+			return
+		}
+		if a.rejectIfReadOnly(w) {
 			return
 		}
 		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
@@ -1036,6 +1417,51 @@ func (a *Application) Handler() http.Handler {
 			"policy_logs":    a.Policy.Logs(),
 			"policy_stats":   a.Policy.Stats(),
 		})
+	})
+
+	mux.HandleFunc("DELETE /v1/incidents/runs/{id}", func(w http.ResponseWriter, r *http.Request) {
+		if !a.authorizeAdmin(w, r) {
+			return
+		}
+		if a.rejectIfReadOnly(w) {
+			return
+		}
+		id := r.PathValue("id")
+		run, ok := a.Store.GetEvolutionRun(id)
+		if !ok {
+			writeJSON(w, http.StatusNotFound, map[string]any{"error": "evolution run not found"})
+			return
+		}
+		if err := a.Store.DeleteEvolutionRun(id); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		if strings.EqualFold(r.URL.Query().Get("delete_snapshot"), "true") && run.SnapshotID != "" {
+			_ = a.Store.DeleteSnapshot(run.SnapshotID)
+		}
+		a.recordAudit(authz.Principal{ID: "admin"}, authz.ExtractNamespace(run.ToolName), "incident.run.delete", id, "allowed", nil)
+		writeJSON(w, http.StatusOK, map[string]any{"status": "deleted", "run_id": id})
+	})
+
+	mux.HandleFunc("DELETE /v1/incidents/snapshots/{id}", func(w http.ResponseWriter, r *http.Request) {
+		if !a.authorizeAdmin(w, r) {
+			return
+		}
+		if a.rejectIfReadOnly(w) {
+			return
+		}
+		id := r.PathValue("id")
+		snap, ok := a.Store.GetSnapshot(id)
+		if !ok {
+			writeJSON(w, http.StatusNotFound, map[string]any{"error": "snapshot not found"})
+			return
+		}
+		if err := a.Store.DeleteSnapshot(id); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		a.recordAudit(authz.Principal{ID: "admin"}, authz.ExtractNamespace(snap.ToolName), "incident.snapshot.delete", id, "allowed", nil)
+		writeJSON(w, http.StatusOK, map[string]any{"status": "deleted", "incident_id": id})
 	})
 
 	mux.HandleFunc("POST /v1/policy/callback", a.Policy.ServeCallbackHTTP)
@@ -1209,6 +1635,9 @@ func (a *Application) Handler() http.Handler {
 		if !a.authorizeAdmin(w, r) {
 			return
 		}
+		if a.rejectIfReadOnly(w) {
+			return
+		}
 		var c v1.VCRCassette
 		if !decodeStrictJSON(w, r, 2<<20, &c, false) {
 			return
@@ -1270,6 +1699,9 @@ func (a *Application) Handler() http.Handler {
 		if !a.authorizeAdmin(w, r) {
 			return
 		}
+		if a.rejectIfReadOnly(w) {
+			return
+		}
 		key := strings.TrimSpace(r.URL.Query().Get("key"))
 		if key == "" {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "query parameter key is required"})
@@ -1312,6 +1744,9 @@ func (a *Application) Handler() http.Handler {
 	})
 
 	mux.HandleFunc("POST /v1/approvals/{id}/approve", func(w http.ResponseWriter, r *http.Request) {
+		if a.rejectIfReadOnly(w) {
+			return
+		}
 		var req struct {
 			ReviewedBy string `json:"reviewed_by"`
 			Comment    string `json:"comment"`
@@ -1416,6 +1851,9 @@ func (a *Application) Handler() http.Handler {
 	})
 
 	mux.HandleFunc("POST /v1/approvals/{id}/reject", func(w http.ResponseWriter, r *http.Request) {
+		if a.rejectIfReadOnly(w) {
+			return
+		}
 		var req struct {
 			ReviewedBy string `json:"reviewed_by"`
 			Comment    string `json:"comment"`
@@ -1480,7 +1918,31 @@ func (a *Application) Handler() http.Handler {
 		writeJSON(w, http.StatusOK, map[string]any{"approval": ap})
 	})
 
+	mux.HandleFunc("DELETE /v1/approvals/{id}", func(w http.ResponseWriter, r *http.Request) {
+		if !a.authorizeAdmin(w, r) {
+			return
+		}
+		if a.rejectIfReadOnly(w) {
+			return
+		}
+		id := r.PathValue("id")
+		ap, ok := a.Store.GetApproval(id)
+		if !ok {
+			writeJSON(w, http.StatusNotFound, map[string]any{"error": "approval not found"})
+			return
+		}
+		if err := a.Store.DeleteApproval(id); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		a.recordAudit(authz.Principal{ID: "admin"}, authz.ExtractNamespace(ap.ToolName), "approval.delete", id, "allowed", nil)
+		writeJSON(w, http.StatusOK, map[string]any{"status": "deleted", "id": id})
+	})
+
 	mux.HandleFunc("POST /v1/routes/unquarantine", func(w http.ResponseWriter, r *http.Request) {
+		if a.rejectIfReadOnly(w) {
+			return
+		}
 		var req struct {
 			AliasURI   string `json:"alias_uri"`
 			TargetHash string `json:"target_hash"`
@@ -1563,6 +2025,9 @@ func (a *Application) Handler() http.Handler {
 		if !a.authorizeAdmin(w, r) {
 			return
 		}
+		if a.rejectIfReadOnly(w) {
+			return
+		}
 		id := r.PathValue("id")
 		cur, ok := a.Store.GetOutbox(id)
 		if !ok {
@@ -1592,8 +2057,31 @@ func (a *Application) Handler() http.Handler {
 		writeJSON(w, http.StatusOK, rec)
 	})
 
+	mux.HandleFunc("DELETE /v1/outbox/{id}", func(w http.ResponseWriter, r *http.Request) {
+		if !a.authorizeAdmin(w, r) {
+			return
+		}
+		if a.rejectIfReadOnly(w) {
+			return
+		}
+		id := r.PathValue("id")
+		if _, ok := a.Store.GetOutbox(id); !ok {
+			writeJSON(w, http.StatusNotFound, map[string]any{"error": "outbox event not found"})
+			return
+		}
+		if err := a.Store.DeleteOutbox(id); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		a.recordAudit(authz.Principal{ID: "admin"}, authz.DefaultNamespace, "outbox.delete", id, "allowed", nil)
+		writeJSON(w, http.StatusOK, map[string]any{"status": "deleted", "event_id": id})
+	})
+
 	mux.HandleFunc("POST /v1/demo/trigger-evolution", func(w http.ResponseWriter, r *http.Request) {
 		if !a.authorizeAdmin(w, r) {
+			return
+		}
+		if a.rejectIfReadOnly(w) {
 			return
 		}
 		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)

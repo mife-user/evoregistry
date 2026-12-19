@@ -668,6 +668,76 @@ func (s *CoreService) Handler() http.Handler {
 		}
 		writeJSON(w, http.StatusOK, ap)
 	})
+	mux.HandleFunc("DELETE /v1/internal/store/artifacts/{hash}", func(w http.ResponseWriter, r *http.Request) {
+		if !authorizeBearer(w, r, s.cfg.InternalToken, s.cfg.AllowInsecureNoAuth) {
+			return
+		}
+		if err := s.Store.DeleteArtifact(r.PathValue("hash")); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"status": "deleted"})
+	})
+	mux.HandleFunc("DELETE /v1/internal/store/routes/by-uri", func(w http.ResponseWriter, r *http.Request) {
+		if !authorizeBearer(w, r, s.cfg.InternalToken, s.cfg.AllowInsecureNoAuth) {
+			return
+		}
+		if err := s.Store.DeleteRoute(r.URL.Query().Get("alias_uri")); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"status": "deleted"})
+	})
+	mux.HandleFunc("DELETE /v1/internal/store/skills/{name}", func(w http.ResponseWriter, r *http.Request) {
+		if !authorizeBearer(w, r, s.cfg.InternalToken, s.cfg.AllowInsecureNoAuth) {
+			return
+		}
+		if err := s.Store.DeleteSkill(r.PathValue("name")); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"status": "deleted"})
+	})
+	mux.HandleFunc("DELETE /v1/internal/store/snapshots/{id}", func(w http.ResponseWriter, r *http.Request) {
+		if !authorizeBearer(w, r, s.cfg.InternalToken, s.cfg.AllowInsecureNoAuth) {
+			return
+		}
+		if err := s.Store.DeleteSnapshot(r.PathValue("id")); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"status": "deleted"})
+	})
+	mux.HandleFunc("DELETE /v1/internal/store/runs/{id}", func(w http.ResponseWriter, r *http.Request) {
+		if !authorizeBearer(w, r, s.cfg.InternalToken, s.cfg.AllowInsecureNoAuth) {
+			return
+		}
+		if err := s.Store.DeleteEvolutionRun(r.PathValue("id")); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"status": "deleted"})
+	})
+	mux.HandleFunc("DELETE /v1/internal/store/approvals/{id}", func(w http.ResponseWriter, r *http.Request) {
+		if !authorizeBearer(w, r, s.cfg.InternalToken, s.cfg.AllowInsecureNoAuth) {
+			return
+		}
+		if err := s.Store.DeleteApproval(r.PathValue("id")); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"status": "deleted"})
+	})
+	mux.HandleFunc("DELETE /v1/internal/store/outbox/{id}", func(w http.ResponseWriter, r *http.Request) {
+		if !authorizeBearer(w, r, s.cfg.InternalToken, s.cfg.AllowInsecureNoAuth) {
+			return
+		}
+		if err := s.Store.DeleteOutbox(r.PathValue("id")); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"status": "deleted"})
+	})
 
 	mux.HandleFunc("POST /v1/internal/events/publish", func(w http.ResponseWriter, r *http.Request) {
 		if !authorizeBearer(w, r, s.cfg.InternalToken, s.cfg.AllowInsecureNoAuth) {

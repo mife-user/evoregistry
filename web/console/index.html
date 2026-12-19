@@ -3,391 +3,1425 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>EvoRegistry v4.0 — 智体工具舱控制台</title>
+  <title>EvoRegistry Manager</title>
   <style>
     :root {
-      --bg: #0b1020;
-      --panel: #12192e;
-      --panel-alt: #17213b;
-      --border: #253256;
-      --text: #e6ecf8;
-      --muted: #8ea0c6;
-      --accent: #38bdf8;
-      --green: #22c55e;
-      --amber: #f59e0b;
-      --red: #ef4444;
-      --purple: #a78bfa;
-      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      --bg-app: #f0f2f5;
+      --bg-panel: #ffffff;
+      --bg-header: #f6f7f9;
+      --bg-toolbar: #f7f8fa;
+      --bg-sidebar: #f5f6f8;
+      --bg-hover: #f2f5f9;
+      --bg-selected: #e7f1fc;
+      --bg-input: #ffffff;
+      --bg-code: #fafafa;
+      --bg-status: #e8ecf1;
+      --border: #d4d8df;
+      --border-soft: #e3e6ec;
+      --text: #1f2329;
+      --text-secondary: #5c6573;
+      --text-muted: #848e9c;
+      --accent: #1664c0;
+      --accent-hover: #1252a0;
+      --accent-soft: #e7f1fc;
+      --green: #16803c;
+      --green-bg: #eaf6ee;
+      --green-border: #b7e1c4;
+      --amber: #a15c07;
+      --amber-bg: #fef6e6;
+      --amber-border: #f3d69c;
+      --red: #b42318;
+      --red-bg: #fdeceb;
+      --red-border: #f4c2be;
+      --gray-bg: #f0f2f5;
+      --gray-border: #d4d8df;
+      --diff-add-bg: #e6f4ea;
+      --diff-add-fg: #137333;
+      --diff-del-bg: #fce8e6;
+      --diff-del-fg: #a50e0e;
+      --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", "PingFang SC", sans-serif;
+      --font-mono: Consolas, "SFMono-Regular", Menlo, Monaco, "Courier New", monospace;
     }
+
+    html[data-theme="dark"] {
+      --bg-app: #1e1e1e;
+      --bg-panel: #252526;
+      --bg-header: #2d2d30;
+      --bg-toolbar: #2b2b2b;
+      --bg-sidebar: #252526;
+      --bg-hover: #2f3136;
+      --bg-selected: #094771;
+      --bg-input: #1e1e1e;
+      --bg-code: #1e1e1e;
+      --bg-status: #2d2d30;
+      --border: #3c3f41;
+      --border-soft: #333638;
+      --text: #d4d4d4;
+      --text-secondary: #a6acb5;
+      --text-muted: #7f8791;
+      --accent: #4c9be8;
+      --accent-hover: #6ab0f3;
+      --accent-soft: #1d3c59;
+      --green: #6cc685;
+      --green-bg: #1e3526;
+      --green-border: #2f5b3d;
+      --amber: #e2b45d;
+      --amber-bg: #3a3019;
+      --amber-border: #665022;
+      --red: #f07b72;
+      --red-bg: #3d2222;
+      --red-border: #6e3535;
+      --gray-bg: #323437;
+      --gray-border: #46494e;
+      --diff-add-bg: #1e3326;
+      --diff-add-fg: #81c995;
+      --diff-del-bg: #3d2020;
+      --diff-del-fg: #f28b82;
+    }
+
     * { box-sizing: border-box; margin: 0; padding: 0; }
-    body {
-      background: radial-gradient(circle at 15% 0%, #162244 0%, var(--bg) 45%);
+
+    html, body {
+      height: 100%;
+      overflow: hidden;
+      font-family: var(--font-sans);
+      font-size: 12px;
       color: var(--text);
-      font-family: var(--sans);
-      min-height: 100vh;
-      line-height: 1.5;
+      background: var(--bg-app);
     }
-    header {
+
+    button, input, select, textarea {
+      font-family: inherit;
+      font-size: 12px;
+      color: var(--text);
+    }
+
+    .app-shell {
       display: flex;
-      justify-content: space-between;
-      align-items: center;
-      padding: 14px 24px;
-      border-bottom: 1px solid var(--border);
-      background: rgba(11, 16, 32, 0.9);
-      backdrop-filter: blur(8px);
-      position: sticky;
-      top: 0;
-      z-index: 20;
-      flex-wrap: wrap;
-      gap: 12px;
-    }
-    .brand { display: flex; align-items: center; gap: 12px; }
-    .brand-icon {
-      width: 36px; height: 36px; border-radius: 10px;
-      background: linear-gradient(135deg, #38bdf8, #6366f1);
-      display: grid; place-items: center; font-weight: 800; color: #061020;
-    }
-    .brand h1 { font-size: 18px; letter-spacing: 0.3px; }
-    .brand p { font-size: 12px; color: var(--muted); }
-    .toolbar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-    .mode-pill {
-      font-size: 12px; padding: 5px 10px; border-radius: 999px;
-      border: 1px solid var(--border); background: var(--panel); color: var(--accent);
-      font-family: var(--mono);
-    }
-    input, select, textarea {
-      background: #080d1a;
-      border: 1px solid var(--border);
-      color: var(--text);
-      border-radius: 8px;
-      padding: 6px 10px;
-      font-size: 12px;
-      font-family: var(--mono);
-    }
-    input:focus, select:focus, textarea:focus { outline: none; border-color: var(--accent); }
-    button {
-      border: 1px solid var(--border);
-      background: var(--panel-alt);
-      color: var(--text);
-      padding: 7px 12px;
-      border-radius: 8px;
-      cursor: pointer;
-      font-size: 12px;
-      font-weight: 600;
-      transition: all 0.15s ease;
-    }
-    button:hover { border-color: var(--accent); transform: translateY(-1px); }
-    button.primary { background: linear-gradient(135deg, #0284c7, #4f46e5); border-color: transparent; }
-    button.danger { background: rgba(239, 68, 68, 0.16); border-color: rgba(239, 68, 68, 0.5); color: #fca5a5; }
-    button.success { background: rgba(34, 197, 94, 0.16); border-color: rgba(34, 197, 94, 0.5); color: #86efac; }
-    button.warn { background: rgba(245, 158, 11, 0.16); border-color: rgba(245, 158, 11, 0.5); color: #fcd34d; }
-
-    main { max-width: 1420px; margin: 0 auto; padding: 18px 24px 48px; display: grid; gap: 18px; }
-    .status-banner {
-      display: none;
-      padding: 9px 14px;
-      border-radius: 8px;
-      font-size: 12px;
-      font-family: var(--mono);
-      border: 1px solid var(--border);
-      background: var(--panel-alt);
-    }
-    .status-banner.show { display: flex; justify-content: space-between; align-items: center; }
-    .status-banner.err { border-color: rgba(239, 68, 68, 0.6); color: #fca5a5; background: rgba(239, 68, 68, 0.12); }
-    .status-banner.ok { border-color: rgba(34, 197, 94, 0.6); color: #86efac; background: rgba(34, 197, 94, 0.12); }
-
-    .planes {
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
-      gap: 14px;
-    }
-    .plane-card {
-      background: var(--panel);
-      border: 1px solid var(--border);
-      border-radius: 12px;
-      padding: 14px 16px;
-      position: relative;
+      flex-direction: column;
+      height: 100vh;
+      width: 100vw;
       overflow: hidden;
     }
-    .plane-card::before {
-      content: ""; position: absolute; top: 0; left: 0; right: 0; height: 3px;
-      background: var(--bar-color, var(--accent));
+
+    .topbar {
+      height: 40px;
+      min-height: 40px;
+      background: var(--bg-toolbar);
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 10px;
+      gap: 10px;
+      user-select: none;
     }
-    .plane-title { font-size: 12px; text-transform: uppercase; letter-spacing: 0.8px; color: var(--muted); }
-    .plane-name { font-size: 15px; font-weight: 700; margin: 4px 0 6px; display: flex; justify-content: space-between; align-items: center; }
-    .plane-desc { font-size: 12px; color: var(--muted); }
-    .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--green); display: inline-block; box-shadow: 0 0 8px var(--green); }
+    .topbar-left, .topbar-right {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      min-width: 0;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      font-weight: 700;
+      font-size: 13px;
+      white-space: nowrap;
+    }
+    .brand-mark {
+      width: 18px;
+      height: 18px;
+      background: var(--accent);
+      color: #fff;
+      font-family: var(--font-mono);
+      font-size: 10px;
+      font-weight: 700;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      border-radius: 2px;
+    }
+    .mode-badge {
+      font-size: 11px;
+      font-weight: 500;
+      padding: 1px 6px;
+      border: 1px solid var(--green-border);
+      background: var(--green-bg);
+      color: var(--green);
+      border-radius: 2px;
+      white-space: nowrap;
+      font-family: var(--font-mono);
+    }
+    .mode-badge.offline {
+      border-color: var(--amber-border);
+      background: var(--amber-bg);
+      color: var(--amber);
+    }
+    .v-sep {
+      width: 1px;
+      height: 18px;
+      background: var(--border);
+      margin: 0 2px;
+    }
+    .conn-info {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--text-secondary);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .conn-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--green);
+      display: inline-block;
+      flex-shrink: 0;
+    }
+    .conn-dot.ro { background: var(--red); }
 
-    .grid-2 { display: grid; grid-template-columns: 1.2fr 1fr; gap: 18px; }
-    @media (max-width: 1020px) { .grid-2 { grid-template-columns: 1fr; } }
-
-    .panel {
-      background: var(--panel);
+    .lang-switch {
+      display: inline-flex;
       border: 1px solid var(--border);
-      border-radius: 12px;
-      padding: 16px 18px;
-      overflow-x: auto;
+      border-radius: 2px;
+      overflow: hidden;
+      height: 26px;
+      background: var(--bg-panel);
     }
-    .panel-head {
-      display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px;
-      margin-bottom: 14px; padding-bottom: 10px; border-bottom: 1px solid rgba(37, 50, 86, 0.7);
+    .lang-btn {
+      border: none;
+      background: transparent;
+      padding: 0 8px;
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--text-secondary);
+      cursor: pointer;
+      height: 100%;
     }
-    .panel-head h2 { font-size: 15px; font-weight: 700; }
-    .panel-head span { font-size: 12px; color: var(--muted); font-family: var(--mono); }
+    .lang-btn + .lang-btn { border-left: 1px solid var(--border); }
+    .lang-btn:hover:not(.active) { background: var(--bg-hover); }
+    .lang-btn.active { background: var(--accent); color: #fff; }
 
-    table { width: 100%; border-collapse: collapse; font-size: 13px; }
-    th, td { text-align: left; padding: 9px 8px; border-bottom: 1px solid rgba(37, 50, 86, 0.55); vertical-align: middle; }
-    th { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: 0.5px; }
-    .mono { font-family: var(--mono); font-size: 12px; }
-
-    .badge {
-      display: inline-block; padding: 2px 8px; border-radius: 999px;
-      font-size: 11px; font-weight: 700; font-family: var(--mono);
-    }
-    .b-active, .b-direct, .b-promoted, .b-approved { background: rgba(34, 197, 94, 0.16); color: #86efac; border: 1px solid rgba(34, 197, 94, 0.4); }
-    .b-probation, .b-canary_split, .b-shadow_mirror, .b-testing, .b-mutating, .b-verifying, .b-pending {
-      background: rgba(245, 158, 11, 0.16); color: #fcd34d; border: 1px solid rgba(245, 158, 11, 0.4);
-    }
-    .b-deprecated, .b-audit_rejected, .b-test_failed, .b-quarantined, .b-quarantined_open, .b-rejected {
-      background: rgba(239, 68, 68, 0.16); color: #fca5a5; border: 1px solid rgba(239, 68, 68, 0.4);
-    }
-    .b-lock { background: rgba(167, 139, 250, 0.16); color: #ddd6fe; border: 1px solid rgba(167, 139, 250, 0.4); }
-
-    .traffic-bar {
-      width: 120px; height: 8px; background: #1e293b; border-radius: 99px; overflow: hidden; display: flex;
-    }
-    .traffic-primary { background: var(--accent); height: 100%; }
-    .traffic-cand { background: var(--amber); height: 100%; }
-
-    .code-box {
-      background: #080d1a;
+    .ctrl-input, .ctrl-select {
+      height: 26px;
+      padding: 0 7px;
+      background: var(--bg-input);
       border: 1px solid var(--border);
-      border-radius: 8px;
-      padding: 12px;
-      font-family: var(--mono);
+      border-radius: 2px;
+      outline: none;
+    }
+    .ctrl-input:focus, .ctrl-select:focus, .ctrl-textarea:focus { border-color: var(--accent); }
+    .ctrl-textarea {
+      width: 100%;
+      padding: 6px 8px;
+      background: var(--bg-input);
+      border: 1px solid var(--border);
+      border-radius: 2px;
+      font-family: var(--font-mono);
       font-size: 12px;
-      color: #cbd5e1;
-      overflow-x: auto;
-      white-space: pre-wrap;
-      max-height: 240px;
+      outline: none;
+      resize: vertical;
+    }
+    .btn {
+      height: 26px;
+      padding: 0 9px;
+      background: var(--bg-panel);
+      border: 1px solid var(--border);
+      border-radius: 2px;
+      cursor: pointer;
+      white-space: nowrap;
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+    }
+    .btn:hover:not(:disabled) { background: var(--bg-hover); border-color: #aeb6c2; }
+    html[data-theme="dark"] .btn:hover:not(:disabled) { border-color: #5c636b; }
+    .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+    .btn-primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+    .btn-primary:hover:not(:disabled) { background: var(--accent-hover); border-color: var(--accent-hover); }
+    .btn-danger { color: var(--red); border-color: var(--red-border); background: var(--red-bg); }
+    .btn-danger:hover:not(:disabled) { border-color: var(--red); }
+    .btn-sm { height: 21px; padding: 0 6px; font-size: 11px; }
+    .btn-link {
+      border: none;
+      background: transparent;
+      color: var(--accent);
+      cursor: pointer;
+      padding: 1px 4px;
+      font-size: 11px;
+      border-radius: 2px;
+    }
+    .btn-link:hover:not(:disabled) { background: var(--accent-soft); text-decoration: underline; }
+    .btn-link.danger { color: var(--red); }
+    .btn-link.danger:hover:not(:disabled) { background: var(--red-bg); }
+    .btn-link:disabled { color: var(--text-muted); cursor: not-allowed; }
+
+    .workspace {
+      flex: 1;
+      display: flex;
+      min-height: 0;
+      overflow: hidden;
+    }
+
+    .sidebar {
+      width: 245px;
+      min-width: 245px;
+      background: var(--bg-sidebar);
+      border-right: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+      user-select: none;
+    }
+    .sidebar.collapsed { display: none; }
+    .sidebar-header {
+      height: 30px;
+      min-height: 30px;
+      padding: 0 6px 0 10px;
+      border-bottom: 1px solid var(--border-soft);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 11px;
+      font-weight: 700;
+      color: var(--text-secondary);
+      letter-spacing: 0.3px;
+    }
+    .sidebar-scroll {
+      flex: 1;
       overflow-y: auto;
+      padding: 4px 0;
     }
-    .diff-box {
-      background: #080d1a;
-      border: 1px solid var(--border);
-      border-radius: 8px;
-      font-family: var(--mono);
+    .nav-group-header {
+      height: 26px;
+      padding: 0 8px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 10.5px;
+      font-weight: 700;
+      color: var(--text-secondary);
+      letter-spacing: 0.3px;
+      text-transform: uppercase;
+      cursor: pointer;
+      border-top: 1px solid transparent;
+      border-bottom: 1px solid var(--border-soft);
+      background: var(--bg-sidebar);
+    }
+    .nav-group-header:hover { background: var(--bg-hover); }
+    .nav-group-header-left {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      min-width: 0;
+    }
+    .caret {
+      font-family: var(--font-mono);
+      font-size: 10px;
+      width: 12px;
+      display: inline-block;
+      text-align: center;
+      color: var(--text-muted);
+      flex-shrink: 0;
+    }
+    .nav-item {
+      height: 27px;
+      padding: 0 10px 0 14px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      cursor: pointer;
+      border-left: 3px solid transparent;
+      gap: 6px;
+    }
+    .nav-item:hover { background: var(--bg-hover); }
+    .nav-item.active {
+      background: var(--bg-selected);
+      border-left-color: var(--accent);
+      color: var(--accent);
+      font-weight: 600;
+    }
+    html[data-theme="dark"] .nav-item.active { color: #ffffff; }
+    .nav-item-label {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .nav-table-name { font-family: var(--font-mono); font-size: 11.5px; }
+    .nav-sub { color: var(--text-muted); font-size: 11px; font-weight: 400; }
+    .nav-item.active .nav-sub { color: var(--text-secondary); }
+    html[data-theme="dark"] .nav-item.active .nav-sub { color: #b8d7f5; }
+    .nav-count {
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      color: var(--text-muted);
+      background: var(--bg-app);
+      border: 1px solid var(--border-soft);
+      padding: 0 5px;
+      border-radius: 2px;
+      min-width: 20px;
+      text-align: center;
+      flex-shrink: 0;
+    }
+    .nav-count.warn {
+      color: var(--red);
+      background: var(--red-bg);
+      border-color: var(--red-border);
+    }
+    .sidebar-summary-wrap {
+      border-top: 1px solid var(--border);
+      background: var(--bg-header);
+    }
+    .sidebar-summary-head {
+      height: 26px;
+      padding: 0 8px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      cursor: pointer;
+      font-size: 10.5px;
+      font-weight: 700;
+      color: var(--text-secondary);
+    }
+    .sidebar-summary-head:hover { background: var(--bg-hover); }
+    .sidebar-summary {
+      border-top: 1px solid var(--border-soft);
+      padding: 6px 10px;
+      font-size: 11px;
+      display: grid;
+      grid-template-columns: 1fr auto;
+      gap: 3px 8px;
+      color: var(--text-secondary);
+    }
+    .sidebar-summary strong {
+      font-family: var(--font-mono);
+      color: var(--text);
+      text-align: right;
+    }
+    .sidebar-summary strong.danger { color: var(--red); }
+
+    .main-area {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+      min-height: 0;
+      background: var(--bg-panel);
+      overflow: hidden;
+    }
+
+    .ro-strip {
+      display: none;
+      padding: 4px 10px;
+      background: var(--red-bg);
+      border-bottom: 1px solid var(--red-border);
+      color: var(--red);
+      font-size: 11.5px;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .ro-strip.show { display: flex; }
+
+    .view-toolbar {
+      min-height: 36px;
+      padding: 5px 10px;
+      background: var(--bg-header);
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .view-title-group {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+    }
+    .view-title { font-family: var(--font-mono); font-size: 13px; font-weight: 700; }
+    .view-desc { color: var(--text-secondary); font-size: 11.5px; white-space: nowrap; }
+    .view-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+
+    .grid-wrap {
+      flex: 1;
+      min-height: 120px;
+      overflow: auto;
+      background: var(--bg-panel);
+    }
+    table.data-grid {
+      width: 100%;
+      border-collapse: collapse;
+      table-layout: auto;
       font-size: 12px;
-      max-height: 280px;
+    }
+    table.data-grid thead th {
+      position: sticky;
+      top: 0;
+      z-index: 2;
+      background: var(--bg-header);
+      border-bottom: 1px solid var(--border);
+      border-right: 1px solid var(--border-soft);
+      text-align: left;
+      padding: 0 8px;
+      height: 28px;
+      font-weight: 600;
+      color: var(--text-secondary);
+      white-space: nowrap;
+      font-size: 11.5px;
+      user-select: none;
+    }
+    table.data-grid thead th:last-child { border-right: none; }
+    table.data-grid tbody tr {
+      height: 30px;
+      border-bottom: 1px solid var(--border-soft);
+      cursor: default;
+    }
+    table.data-grid tbody tr:hover { background: var(--bg-hover); }
+    table.data-grid tbody tr.selected { background: var(--bg-selected); }
+    table.data-grid tbody td {
+      padding: 0 8px;
+      height: 30px;
+      border-right: 1px solid var(--border-soft);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      max-width: 280px;
+      vertical-align: middle;
+    }
+    table.data-grid tbody td:last-child { border-right: none; }
+    table.data-grid td.chk-col, table.data-grid th.chk-col {
+      width: 30px;
+      min-width: 30px;
+      text-align: center;
+      padding: 0 4px;
+    }
+    table.data-grid td.ops-col { white-space: nowrap; max-width: none; }
+    .mono { font-family: var(--font-mono); font-size: 11.5px; }
+    .empty-row td {
+      text-align: center;
+      color: var(--text-muted);
+      padding: 24px 10px !important;
+    }
+
+    .tag {
+      display: inline-block;
+      padding: 1px 6px;
+      border-radius: 2px;
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      font-weight: 600;
+      border: 1px solid var(--gray-border);
+      background: var(--gray-bg);
+      color: var(--text-secondary);
+      line-height: 15px;
+    }
+    .tag-ok { color: var(--green); background: var(--green-bg); border-color: var(--green-border); }
+    .tag-warn { color: var(--amber); background: var(--amber-bg); border-color: var(--amber-border); }
+    .tag-err { color: var(--red); background: var(--red-bg); border-color: var(--red-border); }
+    .tag-info { color: var(--accent); background: var(--accent-soft); border-color: #a9cdf2; }
+    html[data-theme="dark"] .tag-info { border-color: #2f5f8f; }
+
+    .section-box { border: 1px solid var(--border); background: var(--bg-panel); }
+    .section-head {
+      height: 30px;
+      min-height: 30px;
+      padding: 0 10px;
+      background: var(--bg-header);
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-weight: 700;
+      font-size: 12px;
+      gap: 8px;
+      user-select: none;
+    }
+    .section-head.collapsible { cursor: pointer; }
+    .section-head.collapsible:hover { background: var(--bg-hover); }
+    .section-head-left { display: flex; align-items: center; gap: 6px; min-width: 0; }
+    .section-head-right {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-weight: 400;
+      color: var(--text-muted);
+      font-family: var(--font-mono);
+      font-size: 11px;
+      white-space: nowrap;
+    }
+    .section-box.collapsed > .section-head { border-bottom: none; }
+    .section-box.collapsed > .section-body { display: none; }
+    .section-body { overflow: auto; }
+
+    .inspector {
+      height: 270px;
+      min-height: 270px;
+      border-top: 2px solid var(--border);
+      background: var(--bg-panel);
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+    .inspector.collapsed { height: 29px; min-height: 29px; }
+    .inspector-bar {
+      height: 28px;
+      min-height: 28px;
+      background: var(--bg-header);
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding-right: 6px;
+      user-select: none;
+    }
+    .inspector-tabs { display: flex; align-items: stretch; height: 100%; }
+    .insp-tab {
+      border: none;
+      border-right: 1px solid var(--border-soft);
+      border-bottom: 2px solid transparent;
+      background: transparent;
+      padding: 0 12px;
+      font-size: 11.5px;
+      color: var(--text-secondary);
+      cursor: pointer;
+    }
+    .insp-tab:hover { background: var(--bg-hover); }
+    .insp-tab.active {
+      background: var(--bg-panel);
+      color: var(--text);
+      font-weight: 600;
+      border-bottom-color: var(--accent);
+    }
+    .inspector-meta {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--text-muted);
+    }
+    .inspector-body {
+      flex: 1;
+      overflow: auto;
+      padding: 10px;
+      background: var(--bg-panel);
+    }
+    .inspector.collapsed .inspector-body { display: none; }
+
+    .kv-grid {
+      display: grid;
+      grid-template-columns: 170px 1fr;
+      border: 1px solid var(--border-soft);
+    }
+    .kv-k, .kv-v {
+      padding: 5px 8px;
+      border-bottom: 1px solid var(--border-soft);
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      word-break: break-all;
+    }
+    .kv-k {
+      background: var(--bg-header);
+      color: var(--text-secondary);
+      border-right: 1px solid var(--border-soft);
+    }
+    .inline-edit-box {
+      margin-top: 10px;
+      padding: 8px 10px;
+      background: var(--bg-header);
+      border: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .inline-edit-box label {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 11.5px;
+      color: var(--text-secondary);
+    }
+
+    .code-pane {
+      background: var(--bg-code);
+      border: 1px solid var(--border);
+      padding: 8px 10px;
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      line-height: 1.5;
+      white-space: pre-wrap;
+      word-break: break-all;
       overflow: auto;
     }
-    .diff-line { display: flex; gap: 10px; padding: 2px 10px; white-space: pre-wrap; word-break: break-all; border-left: 3px solid transparent; }
-    .diff-lno { min-width: 64px; color: #64748b; user-select: none; text-align: right; flex-shrink: 0; }
-    .diff-txt { flex: 1; }
-    .diff-add { background: rgba(34, 197, 94, 0.12); color: #86efac; border-left-color: var(--green); }
-    .diff-del { background: rgba(239, 68, 68, 0.12); color: #fca5a5; border-left-color: var(--red); }
-    .diff-ctx { color: #94a3b8; }
-    .diff-meta { font-size: 12px; font-family: var(--mono); color: var(--muted); margin-bottom: 8px; }
-    .dag-warn { padding: 6px 10px; font-size: 11px; font-family: var(--mono); background: rgba(245, 158, 11, 0.14); color: #fcd34d; border-bottom: 1px solid rgba(245, 158, 11, 0.35); }
-
-    .dag-wrap {
-      background: #080d1a;
+    .diff-toolbar {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      margin-bottom: 8px;
+      flex-wrap: wrap;
+    }
+    .diff-meta {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--text-secondary);
+      margin-bottom: 6px;
+    }
+    .diff-view {
+      background: var(--bg-code);
       border: 1px solid var(--border);
-      border-radius: 8px;
+      font-family: var(--font-mono);
+      font-size: 11.5px;
       overflow: auto;
-      min-height: 210px;
     }
-    .dag-node { cursor: pointer; }
-    .dag-node rect { transition: stroke 0.15s ease; }
-    .dag-node:hover rect { stroke: var(--accent); stroke-width: 2; }
+    .diff-row { display: flex; padding: 1px 8px; white-space: pre-wrap; word-break: break-all; }
+    .diff-ln {
+      width: 58px;
+      min-width: 58px;
+      color: var(--text-muted);
+      text-align: right;
+      padding-right: 10px;
+      user-select: none;
+    }
+    .diff-add { background: var(--diff-add-bg); color: var(--diff-add-fg); }
+    .diff-del { background: var(--diff-del-bg); color: var(--diff-del-fg); }
 
-    .controls-row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 10px; }
-    .event-list { display: flex; flex-direction: column; gap: 8px; max-height: 280px; overflow-y: auto; }
-    .event-item {
-      background: var(--panel-alt);
-      border: 1px solid rgba(37, 50, 86, 0.8);
-      border-radius: 8px;
-      padding: 9px 12px;
-      font-size: 12px;
+    .dag-box { background: var(--bg-code); padding: 8px; overflow: auto; }
+    .dag-warn {
+      padding: 5px 8px;
+      font-size: 11px;
+      font-family: var(--font-mono);
+      background: var(--amber-bg);
+      color: var(--amber);
+      border-bottom: 1px solid var(--amber-border);
     }
-    .event-top { display: flex; justify-content: space-between; gap: 8px; margin-bottom: 4px; }
-    .event-type { font-family: var(--mono); color: var(--accent); font-weight: 700; }
-    .event-time { font-family: var(--mono); color: var(--muted); font-size: 11px; }
-    .event-body { color: var(--muted); font-family: var(--mono); word-break: break-all; }
-    .hint { font-size: 12px; color: var(--muted); margin-top: 8px; }
+
+    .page-scroll {
+      flex: 1;
+      overflow: auto;
+      padding: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .switch {
+      position: relative;
+      display: inline-block;
+      width: 34px;
+      height: 18px;
+      vertical-align: middle;
+    }
+    .switch input { opacity: 0; width: 0; height: 0; }
+    .slider {
+      position: absolute;
+      cursor: pointer;
+      inset: 0;
+      background: #b8c0cc;
+      border: 1px solid #9aa3b2;
+      border-radius: 2px;
+      transition: background 0.15s;
+    }
+    html[data-theme="dark"] .slider { background: #444950; border-color: #5c636b; }
+    .slider::before {
+      content: "";
+      position: absolute;
+      height: 12px;
+      width: 12px;
+      left: 2px;
+      top: 2px;
+      background: #fff;
+      border-radius: 1px;
+      transition: transform 0.15s;
+    }
+    .switch input:checked + .slider { background: var(--accent); border-color: var(--accent); }
+    .switch input:checked + .slider::before { transform: translateX(16px); }
+    .switch input:disabled + .slider { opacity: 0.5; cursor: not-allowed; }
+
+    .console-layout {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+      padding: 10px;
+      gap: 10px;
+      overflow: auto;
+    }
+    .console-res-box { display: flex; flex-direction: column; flex: 1; min-height: 160px; }
+    .console-res-box.collapsed { flex: 0 0 auto; min-height: 0; }
+    .console-res-box .section-body { flex: 1; display: flex; flex-direction: column; }
+
+    .statusbar {
+      height: 24px;
+      min-height: 24px;
+      background: var(--bg-status);
+      border-top: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 10px;
+      font-size: 11px;
+      color: var(--text-secondary);
+      gap: 12px;
+      user-select: none;
+    }
+    .status-left {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      font-family: var(--font-mono);
+    }
+    .status-left.ok { color: var(--green); }
+    .status-left.err { color: var(--red); }
+    .status-right {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      white-space: nowrap;
+      font-family: var(--font-mono);
+    }
+    .status-sep { color: var(--border); }
+    .mode-on { color: var(--green); font-weight: 700; }
+    .mode-off { color: var(--text-muted); }
+    .mode-ro { color: var(--red); font-weight: 700; }
+
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(15, 20, 28, 0.42);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      z-index: 50;
+    }
+    .modal-backdrop.open { display: flex; }
+    .modal {
+      width: 500px;
+      max-width: 92vw;
+      background: var(--bg-panel);
+      border: 1px solid var(--border);
+      border-radius: 3px;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+    .modal-head {
+      height: 34px;
+      padding: 0 12px;
+      background: var(--bg-header);
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-weight: 700;
+      font-size: 12.5px;
+    }
+    .modal-body {
+      padding: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      max-height: 70vh;
+      overflow: auto;
+    }
+    .form-row {
+      display: grid;
+      grid-template-columns: 120px 1fr;
+      align-items: center;
+      gap: 8px;
+    }
+    .form-row label {
+      color: var(--text-secondary);
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      text-align: right;
+    }
+    .modal-foot {
+      padding: 8px 12px;
+      background: var(--bg-header);
+      border-top: 1px solid var(--border);
+      display: flex;
+      justify-content: flex-end;
+      gap: 8px;
+    }
+    .hint-text { font-size: 11px; color: var(--text-muted); line-height: 1.45; }
   </style>
 </head>
 <body>
-  <header>
-    <div class="brand">
-      <div class="brand-icon">ER</div>
-      <div>
-        <h1>EvoRegistry v4.0 智体工具舱控制台</h1>
-        <p>双层寻址账本 · 双锁零信任网关 · Skill DAG 编排 · 人工审批与有界自愈</p>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="topbar-left">
+        <button id="sidebarRestoreBtn" class="btn btn-sm" style="display:none;" onclick="toggleCollapse('sidebar')"></button>
+        <div class="brand">
+          <span class="brand-mark">ER</span>
+          <span>EvoRegistry Manager</span>
+        </div>
+        <span id="connModeBadge" class="mode-badge"></span>
+        <div class="v-sep"></div>
+        <div class="conn-info" id="connInfo">
+          <span class="conn-dot" id="connDot"></span>
+          <span id="connInfoText">detecting...</span>
+        </div>
+      </div>
+      <div class="topbar-right">
+        <input id="adminTokenInput" class="ctrl-input" type="password" style="width:140px" onchange="refreshAll()" />
+        <button id="refreshBtn" class="btn" onclick="refreshAll()"></button>
+        <select id="autoRefreshSelect" class="ctrl-select" onchange="setAutoRefresh(this.value)"></select>
+        <div class="lang-switch" role="group" aria-label="Language">
+          <button id="langBtnZh" class="lang-btn" onclick="setLang('zh')">中</button>
+          <button id="langBtnEn" class="lang-btn" onclick="setLang('en')">EN</button>
+        </div>
+        <button id="themeBtn" class="btn" onclick="toggleTheme()"></button>
+      </div>
+    </header>
+
+    <div class="workspace">
+      <aside id="sidebarEl" class="sidebar">
+        <div class="sidebar-header">
+          <span id="sidebarTitle"></span>
+          <button id="sidebarCollapseBtn" class="btn btn-sm" onclick="toggleCollapse('sidebar')">«</button>
+        </div>
+        <div class="sidebar-scroll" id="sidebarNav"></div>
+        <div class="sidebar-summary-wrap" id="sidebarSummaryWrap"></div>
+      </aside>
+
+      <main class="main-area">
+        <div id="readonlyStrip" class="ro-strip">
+          <span id="readonlyStripText"></span>
+          <button id="readonlyStripBtn" class="btn btn-sm" onclick="switchView('runtime_modes')"></button>
+        </div>
+
+        <div id="tableView" style="display:flex;flex-direction:column;flex:1;min-height:0;overflow:hidden;">
+          <div class="view-toolbar">
+            <div class="view-title-group">
+              <span class="view-title" id="tableTitle">alias_routes</span>
+              <span class="view-desc" id="tableDesc"></span>
+            </div>
+            <div class="view-actions">
+              <input id="searchInput" class="ctrl-input" type="text" style="width:165px" oninput="onFilterChange()" />
+              <select id="statusFilter" class="ctrl-select" onchange="onFilterChange()"></select>
+              <button id="btnVerifyAudit" class="btn" style="display:none;" onclick="verifyAuditChain()"></button>
+              <button id="btnExportAuditNDJSON" class="btn" style="display:none;" onclick="exportAuditFile('ndjson')">NDJSON</button>
+              <button id="btnExportAuditCSV" class="btn" style="display:none;" onclick="exportAuditFile('csv')">CSV</button>
+              <button id="btnAddRecord" class="btn btn-primary" onclick="openAddModal()"></button>
+              <button id="btnDeleteSelected" class="btn btn-danger" onclick="deleteSelected()" disabled></button>
+              <button id="btnExportJSON" class="btn" onclick="exportCurrentJSON()"></button>
+            </div>
+          </div>
+
+          <div class="grid-wrap">
+            <table class="data-grid">
+              <thead id="gridHead"></thead>
+              <tbody id="gridBody"></tbody>
+            </table>
+          </div>
+
+          <section id="inspector" class="inspector">
+            <div class="inspector-bar">
+              <div class="inspector-tabs" id="inspectorTabs"></div>
+              <div class="inspector-meta">
+                <span id="inspectorMetaText"></span>
+                <button class="btn btn-sm" id="inspectorToggleBtn" onclick="toggleInspector()"></button>
+              </div>
+            </div>
+            <div class="inspector-body" id="inspectorBody"></div>
+          </section>
+        </div>
+
+        <div id="modesView" style="display:none;flex:1;min-height:0;overflow:hidden;flex-direction:column;">
+          <div class="view-toolbar">
+            <div class="view-title-group">
+              <span class="view-title" id="modesViewTitle"></span>
+              <span class="view-desc" id="modesViewDesc"></span>
+            </div>
+            <div class="view-actions">
+              <button id="btnExpandAllModes" class="btn" onclick="setAllModeCards(false)"></button>
+              <button id="btnCollapseAllModes" class="btn" onclick="setAllModeCards(true)"></button>
+            </div>
+          </div>
+          <div class="page-scroll" id="modesContent"></div>
+        </div>
+
+        <div id="consoleView" style="display:none;flex:1;min-height:0;overflow:hidden;flex-direction:column;">
+          <div class="view-toolbar">
+            <div class="view-title-group">
+              <span class="view-title" id="consoleViewTitle"></span>
+              <span class="view-desc" id="consoleViewDesc"></span>
+            </div>
+            <div class="view-actions">
+              <select id="presetSelect" class="ctrl-select" onchange="loadConsolePreset(this.value)"></select>
+              <button id="btnRunConsole" class="btn btn-primary" onclick="runConsoleCommand()"></button>
+              <button id="btnClearConsole" class="btn" onclick="clearConsoleOutput()"></button>
+            </div>
+          </div>
+          <div class="console-layout" id="consoleContent"></div>
+        </div>
+      </main>
+    </div>
+
+    <footer class="statusbar">
+      <div class="status-left" id="statusMessage"></div>
+      <div class="status-right" id="statusMetrics"></div>
+    </footer>
+  </div>
+
+  <div id="confirmModal" class="modal-backdrop">
+    <div class="modal" style="width:430px;">
+      <div class="modal-head">
+        <span id="confirmTitle"></span>
+        <button class="btn btn-sm" onclick="closeModal('confirmModal')">×</button>
+      </div>
+      <div class="modal-body">
+        <p id="confirmMessage" style="line-height:1.55;"></p>
+        <p class="hint-text" id="confirmSub"></p>
+      </div>
+      <div class="modal-foot">
+        <button id="confirmCancelBtn" class="btn" onclick="closeModal('confirmModal')"></button>
+        <button id="confirmOkBtn" class="btn btn-danger" onclick="executeConfirm()"></button>
       </div>
     </div>
-    <div class="toolbar">
-      <span id="connMode" class="mode-pill">MODE: DETECTING...</span>
-      <input id="adminTokenInput" type="password" placeholder="可选 Admin Bearer Token" style="width:185px" onchange="refreshAll()" />
-      <button class="primary" onclick="triggerHeal()">模拟上游变更并触发自愈闭环</button>
-      <button class="danger" onclick="triggerQuarantine()">模拟 3 次违规触发刚性熔断</button>
-      <button class="success" onclick="refreshAll()">刷新状态</button>
+  </div>
+
+  <div id="addModal" class="modal-backdrop">
+    <div class="modal">
+      <div class="modal-head">
+        <span id="addModalTitle"></span>
+        <button class="btn btn-sm" onclick="closeModal('addModal')">×</button>
+      </div>
+      <div class="modal-body" id="addModalBody"></div>
+      <div class="modal-foot">
+        <button id="addCancelBtn" class="btn" onclick="closeModal('addModal')"></button>
+        <button id="addSaveBtn" class="btn btn-primary" onclick="submitAddModal()"></button>
+      </div>
     </div>
-  </header>
-
-  <main>
-    <div id="statusBanner" class="status-banner">
-      <span id="statusBannerText"></span>
-      <button style="padding:2px 8px;font-size:11px" onclick="hideStatus()">关闭</button>
-    </div>
-
-    <section class="planes">
-      <div class="plane-card" style="--bar-color: #38bdf8;">
-        <div class="plane-title">Plane 1 · Control Plane</div>
-        <div class="plane-name">账本与无锁路由器 <span class="dot"></span></div>
-        <div class="plane-desc">不可变 SHA-256 制品库 · 签名 Attestation · atomic.Pointer O(1) 路由 · Outbox 发件箱</div>
-      </div>
-      <div class="plane-card" style="--bar-color: #22c55e;">
-        <div class="plane-title">Plane 2 · Data Plane</div>
-        <div class="plane-name">MCP 网关与受控出向代理 <span class="dot"></span></div>
-        <div class="plane-desc">原生 MCP JSON-RPC/SSE · Runtime 执行池 &amp; Skill DAG · 持久化脱敏 VCR</div>
-      </div>
-      <div class="plane-card" style="--bar-color: #a78bfa;">
-        <div class="plane-title">Plane 3 · Verification Plane</div>
-        <div class="plane-name">双锁安检门与回放沙盒 <span class="dot"></span></div>
-        <div class="plane-desc">权限与契约双锁（严禁 Darwin 篡改安全清单）· 写操作人工审批门禁</div>
-      </div>
-      <div class="plane-card" style="--bar-color: #f59e0b;">
-        <div class="plane-title">Plane 4 · Autonomy Plane</div>
-        <div class="plane-name">遥测法医与达尔文引擎 <span class="dot"></span></div>
-        <div class="plane-desc">分布式互斥锁 · Token 预算守卫 · 滑动窗口 SLA · 有界 3 次重试闭环</div>
-      </div>
-    </section>
-
-    <section class="panel">
-      <div class="panel-head">
-        <h2>语义别名无锁路由表 (Alias Routing Table)</h2>
-        <span>P99 &lt; 1ms · 支持 direct / shadow_mirror / canary_split / probation / quarantined_open</span>
-      </div>
-      <table>
-        <thead>
-          <tr>
-            <th>语义别名 (Alias URI)</th>
-            <th>主目标哈希 (Primary)</th>
-            <th>候选哈希 (Candidate)</th>
-            <th>回退哈希 (Fallback)</th>
-            <th>路由策略 (Mode)</th>
-            <th>流量分布</th>
-            <th>操作</th>
-          </tr>
-        </thead>
-        <tbody id="routesBody"></tbody>
-      </table>
-    </section>
-
-    <section class="grid-2">
-      <div class="panel">
-        <div class="panel-head">
-          <h2>不可变制品血缘账本 (Artifact Lineage &amp; Dual-Lock)</h2>
-          <span id="artifactCount">0 artifacts</span>
-        </div>
-        <table>
-          <thead>
-            <tr>
-              <th>哈希指纹</th>
-              <th>工具名称</th>
-              <th>提交角色</th>
-              <th>副作用等级</th>
-              <th>状态</th>
-              <th>双锁校验 / Diff</th>
-            </tr>
-          </thead>
-          <tbody id="artifactsBody"></tbody>
-        </table>
-        <p class="hint">注：Darwin 角色提交的候选版本强制绑定安全清单与 Schema 双锁，仅允许重写 payload.source_code。</p>
-      </div>
-
-      <div class="panel">
-        <div class="panel-head">
-          <h2>脱敏案发现场快照 (Redacted Forensic Snapshot)</h2>
-          <span id="runSummary">0 runs</span>
-        </div>
-        <div id="snapshotBox" class="code-box">暂无崩溃现场，点击顶部“模拟上游变更并触发自愈闭环”实时观测脱敏抓包与自愈全链路。</div>
-      </div>
-    </section>
-
-    <!-- P3-05 新增模块 1：制品代码行级 Diff 对比视图 -->
-    <section id="diffSection" class="panel">
-      <div class="panel-head">
-        <h2>制品代码 Diff 对比视图 (Artifact Source &amp; Dual-Lock Diff)</h2>
-        <span>纯原生 LCS 行级对比 · 支持对比任意版本与父版本</span>
-      </div>
-      <div class="controls-row">
-        <label class="mono">基线版本:</label>
-        <select id="diffBaseSelect" onchange="renderDiffView()"></select>
-        <label class="mono">目标版本:</label>
-        <select id="diffTargetSelect" onchange="renderDiffView()"></select>
-        <button onclick="renderDiffView()">重新对比</button>
-      </div>
-      <div id="diffMeta" class="diff-meta"></div>
-      <div id="diffContainer" class="diff-box"></div>
-    </section>
-
-    <!-- P3-05 新增模块 2：Skill DAG 拓扑可视化与人工审批解封中心 -->
-    <section class="grid-2">
-      <div id="dagSection" class="panel">
-        <div class="panel-head">
-          <h2>Skill DAG 拓扑编排可视化 (SVG Topology)</h2>
-          <span id="skillCount">0 skills</span>
-        </div>
-        <div class="controls-row">
-          <select id="skillSelect" onchange="renderSkillDAG()"></select>
-          <input id="skillInputJSON" type="text" value='{"ticker":"NVDA","year":2025}' style="flex:1;min-width:180px" />
-          <button class="primary" onclick="executeSelectedSkill()">执行 Skill DAG</button>
-        </div>
-        <div id="dagCanvas" class="dag-wrap"></div>
-        <div id="dagDetailBox" class="code-box" style="margin-top:10px;max-height:150px">点击上方拓扑图任意节点查看 InputMapping / FallbackOutput 与执行结果。</div>
-      </div>
-
-      <div id="approvalSection" class="panel">
-        <div class="panel-head">
-          <h2>人工审批与熔断解封中心 (Human Approval Queue)</h2>
-          <span id="approvalCount">0 pending</span>
-        </div>
-        <div class="controls-row">
-          <input id="reviewerInput" type="text" value="human:operator" placeholder="审批人 (reviewed_by)" style="width:150px" />
-          <input id="reviewCommentInput" type="text" value="verified in sandbox & VCR" placeholder="审批/解封备注" style="flex:1;min-width:160px" />
-        </div>
-        <table>
-          <thead>
-            <tr>
-              <th>工单 ID</th>
-              <th>工具 / 别名</th>
-              <th>动作</th>
-              <th>状态</th>
-              <th>审批操作</th>
-            </tr>
-          </thead>
-          <tbody id="approvalsBody"></tbody>
-        </table>
-        <p class="hint">注：non_idempotent 写工具通过沙盒后将进入本队列等待人工放行；quarantined_open 路由可在路由表一键解封。</p>
-      </div>
-    </section>
-
-    <section class="panel">
-      <div class="panel-head">
-        <h2>CloudEvents v1.0 实时事件审计流</h2>
-        <span>io.evoregistry.&lt;domain&gt;.&lt;event&gt;.v1</span>
-      </div>
-      <div id="eventsList" class="event-list"></div>
-    </section>
-  </main>
+  </div>
 
   <script>
-    const isFileMode = window.location.protocol === "file:";
+    const isFileMode = Boolean(window && window.location && window.location.protocol === "file:");
+    const ROUTE_MODES = ["direct", "shadow_mirror", "canary_split", "probation", "quarantined_open"];
 
-    let offlineState = {
+    const I18N = {
+      zh: {
+        page_title: "EvoRegistry Manager",
+        badge_live: "LIVE",
+        badge_offline: "离线演示 (file://)",
+        auth_placeholder: "Admin Token (可选)",
+        refresh: "刷新",
+        auto_off: "自动刷新: 关闭",
+        auto_5s: "自动刷新: 5s",
+        auto_15s: "自动刷新: 15s",
+        theme_dark: "深色主题",
+        theme_light: "浅色主题",
+        explorer_title: "对象浏览器 (EXPLORER)",
+        explorer_show: "☰ 对象浏览器",
+        explorer_hide_tip: "收起对象浏览器",
+        group_records: "数据记录 (RECORDS)",
+        group_runtime: "运行控制 (RUNTIME)",
+        summary_title: "状态摘要",
+        summary_total: "总记录数",
+        summary_quar: "隔离路由",
+        summary_pend: "待审批工单",
+        nav_modes: "模式与开关",
+        nav_console: "调试控制台",
+        ro_strip_html: "<strong>只读维护模式已开启</strong> — 所有新增、修改、晋升、审批与删除操作均已锁定。",
+        ro_strip_btn: "前往关闭",
+        search_placeholder: "搜索关键词...",
+        status_all: "状态: 全部",
+        btn_add: "+ 新增记录",
+        btn_del_selected: "删除选中 ({n})",
+        btn_export: "导出 JSON",
+        btn_verify_audit: "校验审计链",
+        col_actions: "操作",
+        empty_rows: "无匹配记录",
+        op_promote: "晋升",
+        op_unquarantine: "解封",
+        op_rollback: "回滚",
+        op_deprecate: "废弃",
+        op_approve: "批准",
+        op_reject: "驳回",
+        op_replay: "重放",
+        op_run: "试跑",
+        op_delete: "删除",
+        insp_fields: "字段详情",
+        insp_json: "原始 JSON",
+        insp_diff: "源码 & Diff",
+        insp_dag: "节点与拓扑",
+        insp_att: "签名证明",
+        insp_none: "未选中记录",
+        insp_hint: "点击表格中任意一行查看详情。",
+        btn_collapse: "收起",
+        btn_expand: "展开",
+        btn_expand_all: "全部展开",
+        btn_collapse_all: "全部折叠",
+        btn_copy_json: "复制 JSON",
+        route_edit_title: "路由模式编辑:",
+        btn_save: "保存变更",
+        diff_base: "基线版本:",
+        diff_current: "当前",
+        skill_nodes_card: "节点明细表",
+        skill_dag_card: "DAG 拓扑图",
+        skill_nodes_unit: "{n} 个节点",
+        modes_title: "模式与开关",
+        modes_desc: "运行时模式控制与引擎状态 (Variables / SHOW STATUS)",
+        modes_core_card: "核心运行模式开关 (Core Runtime Flags)",
+        modes_demo_card: "测试与演练开关 (Demo & Testing Flags)",
+        modes_status_card: "引擎与组件运行状态 (SHOW STATUS)",
+        startup_only_tip: "启动参数项",
+        col_variable: "变量名",
+        col_name: "名称",
+        col_state: "当前状态",
+        col_switch: "开关",
+        col_impact: "影响范围",
+        col_desc: "说明",
+        col_component: "组件 / 变量",
+        col_value: "当前值",
+        console_title: "调试控制台",
+        console_desc: "类 Query / CLI 执行面板",
+        preset_mcp_list: "MCP tools/list",
+        preset_mcp_call: "MCP tools/call",
+        preset_health: "健康检查 GET /v1/health",
+        preset_events: "事件流 GET /v1/events",
+        preset_demo_heal: "执行自愈演练 (demo: heal)",
+        preset_demo_quar: "执行熔断演练 (demo: quarantine)",
+        btn_execute: "执行",
+        btn_clear: "清空输出",
+        console_req_card: "请求参数 (JSON)",
+        console_res_card: "输出结果",
+        console_shortcut: "Ctrl + Enter 快速执行",
+        console_not_run: "尚未执行",
+        console_cleared: "已清空",
+        console_parse_err: "解析失败",
+        console_empty_hint: "选择预设命令并点击“执行”查看返回结果。",
+        btn_cancel: "取消",
+        btn_confirm_del: "确认删除",
+        add_modal_title: "新增 {table} 记录",
+        add_save: "保存",
+        del_single_title: "删除 {table} 记录",
+        del_single_msg: "确定删除主键为 “{pk}” 的记录吗？",
+        del_artifact_hint: "仅允许删除未被任何路由引用的制品；若被引用后端将返回 409 Conflict。",
+        del_incident_hint: "删除演化记录时将一并删除关联的脱敏快照（若有）。",
+        del_confirm_hint: "此操作将立即从持久化存储中删除该记录，请确认。",
+        del_batch_title: "批量删除 {table}",
+        del_batch_msg: "确定删除已选中的 {n} 条记录吗？",
+        del_batch_hint: "批量操作将逐条请求后端删除接口并汇总结果。",
+        sb_ready: "就绪",
+        sb_rows: "{table}: {shown}/{total} 行",
+        sb_selected: "已选: {n}",
+        sb_view_modes: "视图: 模式与开关",
+        sb_view_console: "视图: 调试控制台",
+        sb_heal: "自动自愈",
+        sb_pii: "PII脱敏",
+        sb_ro: "只读",
+        msg_ro_blocked: "操作被拒绝：当前处于只读维护模式",
+        msg_mode_toggled: "已切换 {label}: {val}",
+        msg_on: "开启",
+        msg_off: "关闭",
+        msg_route_updated: "已更新路由 {uri} -> mode={mode}, canary_weight={w}%",
+        msg_route_promoted: "已晋升候选版本至主路由: {uri}",
+        msg_route_rollback: "已回滚路由 {uri}",
+        msg_route_unq: "已人工解封路由 {uri}",
+        msg_art_deprecated: "已将制品 {hash} 标记为 deprecated",
+        msg_ap_resolved: "审批工单 {id} 已标记为 {status}",
+        msg_outbox_replayed: "已重放死信事件 {id}",
+        msg_deleted: "已删除 {n} 条 {table} 记录",
+        msg_deleted_partial: "删除完成：成功 {ok} 条，失败 {fail} 条 ({err})",
+        msg_added: "已新增 {table} 记录 {pk}",
+        msg_exported: "已导出 {n} 条 {table} 记录为 JSON",
+        msg_copied: "已复制原始 JSON 到剪贴板",
+        msg_copy_fail: "当前环境不支持自动复制，请手动选择复制",
+        msg_json_err: "调试命令参数 JSON 解析失败",
+        msg_exec_ok: "执行完成 ({ms} ms)",
+        msg_theme_switched: "已切换为{theme}",
+        msg_refreshed: "已刷新全部数据",
+        msg_refresh_err: "刷新失败: {err}",
+        msg_auto_on: "已开启自动刷新 ({s}s)",
+        msg_auto_off: "已关闭自动刷新",
+        msg_lang_switched: "界面语言已切换为中文",
+        msg_audit_ok: "审计链校验通过 (verified=true)",
+        msg_audit_bad: "审计链存在异常 (broken_at_seq={seq})",
+        msg_auth_required: "需要有效的 Admin Token 以读取 {res} (HTTP {code})",
+        tables: {
+          alias_routes: { label: "语义路由", desc: "别名到内容哈希的动态路由映射" },
+          tool_artifacts: { label: "工具制品", desc: "内容寻址不可变工具制品记录" },
+          skills: { label: "技能编排", desc: "复合 Skill DAG 编排定义" },
+          vcr_cassettes: { label: "VCR 录制桩", desc: "持久化外部 HTTP 回放录制记录" },
+          approvals: { label: "审批工单", desc: "写工具上线、安全清单变更与解封审批" },
+          incidents_runs: { label: "故障与自愈", desc: "脱敏案发现场与 Darwin 演化记录" },
+          outbox: { label: "事务发件箱", desc: "待投递、已投递与死信事件记录" },
+          audit_logs: { label: "审计日志", desc: "控制面访问与变更操作审计链（只读）" }
+        },
+        modes: {
+          auto_heal: { label: "Darwin 自动自愈模式", impact: "控制面自主演化", desc: "当工具 SLA 跌破阈值时自动创建演化任务并生成候选修复版本" },
+          pii_redaction: { label: "遥测 PII 自动脱敏", impact: "数据安全", desc: "抓取崩溃现场和 VCR 时递归脱敏 API Key、Token 与邮箱等字段" },
+          read_only_mode: { label: "只读维护模式", impact: "全局写保护", desc: "开启后锁定后端与控制台所有写入、修改、审批与删除操作 (423 Locked)" },
+          outbox_relay: { label: "Outbox 后台事件补偿协程", impact: "异步投递", desc: "启停 Outbox 后台定时扫描与重试投递协程" },
+          egress_proxy: { label: "受控出向透明代理", impact: "启动参数", desc: "由启动参数 --executor / enable_egress_proxy 控制，不支持运行时热切" },
+          policy_live_delivery: { label: "策略引擎 Webhook 实时投递", impact: "外部回调", desc: "是否向外部 BYO Webhook 地址发起真实 HTTP 出向请求" },
+          demo_upstream_v2: { label: "上游故障演练模式", impact: "测试演练", desc: "切换本地 Mock 运行时返回 Schema V2 字段以复现 KeyError" },
+          demo_force_unsafe: { label: "强制违规演练模式", impact: "测试演练", desc: "让本地修复器输出包含 eval() 的补丁以验证 3 次审计熔断" }
+        },
+        status_notes: {
+          storage_driver: "持久化存储引擎",
+          event_bus_driver: "CloudEvents v1.0 事件总线驱动",
+          executor_mode: "工具执行驱动模式",
+          llm_provider: "Darwin 代码修复模型提供方",
+          darwin_lock_driver: "Darwin 分布式演化互斥锁",
+          darwin_budget: "有界自愈 Token 与运行配额",
+          ledger_core: "不可变制品账本与签名 Attestation",
+          alias_router: "无锁语义别名路由器",
+          mcp_gateway: "MCP Streamable HTTP 网关",
+          outbox_relay: "事务性发件箱后台补偿协程",
+          egress_proxy: "受控出向透明代理",
+          security_gateway: "双锁静态安全网关",
+          sandbox_runner: "沙盒回放验证执行器",
+          skill_engine: "Skill DAG 并发编排引擎",
+          telemetry: "遥测与脱敏法医采集器",
+          darwin_worker: "达尔文有界自愈状态机"
+        }
+      },
+      en: {
+        page_title: "EvoRegistry Manager",
+        badge_live: "LIVE",
+        badge_offline: "Offline Demo (file://)",
+        auth_placeholder: "Admin Token (optional)",
+        refresh: "Refresh",
+        auto_off: "Auto-refresh: Off",
+        auto_5s: "Auto-refresh: 5s",
+        auto_15s: "Auto-refresh: 15s",
+        theme_dark: "Dark Theme",
+        theme_light: "Light Theme",
+        explorer_title: "OBJECT EXPLORER",
+        explorer_show: "☰ Explorer",
+        explorer_hide_tip: "Collapse Explorer",
+        group_records: "RECORDS",
+        group_runtime: "RUNTIME",
+        summary_title: "Summary",
+        summary_total: "Total Rows",
+        summary_quar: "Quarantined Routes",
+        summary_pend: "Pending Approvals",
+        nav_modes: "Modes & Flags",
+        nav_console: "Debug Console",
+        ro_strip_html: "<strong>Read-Only Mode Enabled</strong> — All create, edit, promote, approval, and delete actions are locked.",
+        ro_strip_btn: "Disable",
+        search_placeholder: "Filter rows...",
+        status_all: "Status: All",
+        btn_add: "+ Add Row",
+        btn_del_selected: "Delete Selected ({n})",
+        btn_export: "Export JSON",
+        btn_verify_audit: "Verify Chain",
+        col_actions: "Actions",
+        empty_rows: "No matching rows",
+        op_promote: "Promote",
+        op_unquarantine: "Unseal",
+        op_rollback: "Rollback",
+        op_deprecate: "Deprecate",
+        op_approve: "Approve",
+        op_reject: "Reject",
+        op_replay: "Replay",
+        op_run: "Run",
+        op_delete: "Delete",
+        insp_fields: "Fields",
+        insp_json: "Raw JSON",
+        insp_diff: "Source & Diff",
+        insp_dag: "Nodes & DAG",
+        insp_att: "Attestations",
+        insp_none: "No row selected",
+        insp_hint: "Select any row in the grid to inspect details.",
+        btn_collapse: "Collapse",
+        btn_expand: "Expand",
+        btn_expand_all: "Expand All",
+        btn_collapse_all: "Collapse All",
+        btn_copy_json: "Copy JSON",
+        route_edit_title: "Edit Route Mode:",
+        btn_save: "Save Changes",
+        diff_base: "Base:",
+        diff_current: "Current",
+        skill_nodes_card: "Node Table",
+        skill_dag_card: "DAG Topology",
+        skill_nodes_unit: "{n} nodes",
+        modes_title: "Modes & Flags",
+        modes_desc: "Runtime feature flags & engine status (Variables / SHOW STATUS)",
+        modes_core_card: "Core Runtime Flags",
+        modes_demo_card: "Demo & Testing Flags",
+        modes_status_card: "Engine & Component Status (SHOW STATUS)",
+        startup_only_tip: "Startup flag",
+        col_variable: "variable",
+        col_name: "Name",
+        col_state: "State",
+        col_switch: "Toggle",
+        col_impact: "Scope",
+        col_desc: "Description",
+        col_component: "component / variable",
+        col_value: "value",
+        console_title: "Debug Console",
+        console_desc: "Query / CLI panel",
+        preset_mcp_list: "MCP tools/list",
+        preset_mcp_call: "MCP tools/call",
+        preset_health: "Health GET /v1/health",
+        preset_events: "Events GET /v1/events",
+        preset_demo_heal: "Run Heal Demo (demo: heal)",
+        preset_demo_quar: "Run Quarantine Demo (demo: quarantine)",
+        btn_execute: "Execute",
+        btn_clear: "Clear",
+        console_req_card: "Request Payload (JSON)",
+        console_res_card: "Output",
+        console_shortcut: "Ctrl + Enter to run",
+        console_not_run: "Idle",
+        console_cleared: "Cleared",
+        console_parse_err: "Parse Error",
+        console_empty_hint: "Select a preset command and click Execute to view the response.",
+        btn_cancel: "Cancel",
+        btn_confirm_del: "Confirm Delete",
+        add_modal_title: "Add {table} Row",
+        add_save: "Save",
+        del_single_title: "Delete {table} Row",
+        del_single_msg: "Delete row with primary key “{pk}”?",
+        del_artifact_hint: "Only unreferenced artifacts can be deleted; referenced ones return 409 Conflict.",
+        del_incident_hint: "Deleting an evolution run also deletes its linked forensic snapshot (if any).",
+        del_confirm_hint: "This will permanently remove the record from the store.",
+        del_batch_title: "Batch Delete {table}",
+        del_batch_msg: "Delete {n} selected rows?",
+        del_batch_hint: "Selected rows will be deleted sequentially via backend API.",
+        sb_ready: "Ready",
+        sb_rows: "{table}: {shown}/{total} rows",
+        sb_selected: "Selected: {n}",
+        sb_view_modes: "View: Modes & Flags",
+        sb_view_console: "View: Debug Console",
+        sb_heal: "Auto-Heal",
+        sb_pii: "PII-Redact",
+        sb_ro: "Read-Only",
+        msg_ro_blocked: "Blocked: Read-Only Mode is enabled",
+        msg_mode_toggled: "Toggled {label}: {val}",
+        msg_on: "ON",
+        msg_off: "OFF",
+        msg_route_updated: "Updated route {uri} -> mode={mode}, canary_weight={w}%",
+        msg_route_promoted: "Promoted candidate to primary: {uri}",
+        msg_route_rollback: "Rolled back route {uri}",
+        msg_route_unq: "Unquarantined route {uri}",
+        msg_art_deprecated: "Marked artifact {hash} as deprecated",
+        msg_ap_resolved: "Approval {id} marked as {status}",
+        msg_outbox_replayed: "Replayed dead-letter event {id}",
+        msg_deleted: "Deleted {n} row(s) from {table}",
+        msg_deleted_partial: "Deleted {ok}, failed {fail} ({err})",
+        msg_added: "Added {table} row {pk}",
+        msg_exported: "Exported {n} {table} row(s) as JSON",
+        msg_copied: "Copied raw JSON to clipboard",
+        msg_copy_fail: "Clipboard unavailable; please copy manually",
+        msg_json_err: "Failed to parse command JSON payload",
+        msg_exec_ok: "Executed ({ms} ms)",
+        msg_theme_switched: "Switched to {theme}",
+        msg_refreshed: "Refreshed all views",
+        msg_refresh_err: "Refresh failed: {err}",
+        msg_auto_on: "Auto-refresh enabled ({s}s)",
+        msg_auto_off: "Auto-refresh disabled",
+        msg_lang_switched: "Language switched to English",
+        msg_audit_ok: "Audit chain verified (verified=true)",
+        msg_audit_bad: "Audit chain broken (broken_at_seq={seq})",
+        msg_auth_required: "Admin Token required to load {res} (HTTP {code})",
+        tables: {
+          alias_routes: { label: "Routes", desc: "Dynamic alias-to-hash routing table" },
+          tool_artifacts: { label: "Artifacts", desc: "Immutable content-addressed tool artifacts" },
+          skills: { label: "Skills", desc: "Composite Skill DAG orchestration specs" },
+          vcr_cassettes: { label: "VCR", desc: "Persistent recorded HTTP replay cassettes" },
+          approvals: { label: "Approvals", desc: "Write-tool, manifest & unseal review queue" },
+          incidents_runs: { label: "Incidents", desc: "Redacted snapshots & Darwin evolution runs" },
+          outbox: { label: "Outbox", desc: "Pending, dispatched & dead-letter events" },
+          audit_logs: { label: "Audit Logs", desc: "Tamper-evident control-plane audit chain (read-only)" }
+        },
+        modes: {
+          auto_heal: { label: "Darwin Auto-Heal", impact: "Autonomy", desc: "Automatically trigger bounded repair runs when tool SLA drops below threshold" },
+          pii_redaction: { label: "Telemetry PII Redaction", impact: "Security", desc: "Recursively mask API keys, tokens, and emails in snapshots and VCR records" },
+          read_only_mode: { label: "Read-Only Maintenance Mode", impact: "Write Guard", desc: "Lock all create, edit, approve, and delete operations on server & console (423 Locked)" },
+          outbox_relay: { label: "Outbox Relay Worker", impact: "Messaging", desc: "Start or stop the background outbox relay polling goroutine" },
+          egress_proxy: { label: "Egress Transparent Proxy", impact: "Startup", desc: "Controlled by startup flags (--executor / enable_egress_proxy); not hot-toggleable" },
+          policy_live_delivery: { label: "Policy Live Webhook Delivery", impact: "Callback", desc: "Send real outbound HTTP requests to configured BYO policy webhook endpoints" },
+          demo_upstream_v2: { label: "Upstream Fault Simulation", impact: "Testing", desc: "Switch local mock runtime to return Schema V2 payload to trigger KeyError" },
+          demo_force_unsafe: { label: "Force Unsafe Patch Simulation", impact: "Testing", desc: "Force local repairer to emit eval() to test the 3-strike quarantine breaker" }
+        },
+        status_notes: {
+          storage_driver: "Persistent storage driver",
+          event_bus_driver: "CloudEvents v1.0 event bus driver",
+          executor_mode: "Tool execution runtime mode",
+          llm_provider: "Darwin code repair LLM provider",
+          darwin_lock_driver: "Darwin distributed evolution lock driver",
+          darwin_budget: "Bounded auto-heal token & run quota",
+          ledger_core: "Immutable artifact ledger & attestations",
+          alias_router: "Lock-free semantic alias router",
+          mcp_gateway: "MCP Streamable HTTP gateway",
+          outbox_relay: "Transactional outbox background relay",
+          egress_proxy: "Controlled egress transparent proxy",
+          security_gateway: "Dual-lock static security gateway",
+          sandbox_runner: "Sandbox replay verification runner",
+          skill_engine: "Skill DAG concurrent orchestrator",
+          telemetry: "Telemetry & redacted forensic collector",
+          darwin_worker: "Darwin bounded auto-heal worker"
+        }
+      }
+    };
+
+    const TABLE_DEFS = [
+      { key: "alias_routes", pk: "alias_uri", canAdd: true, canDelete: true, statuses: ROUTE_MODES },
+      { key: "tool_artifacts", pk: "content_hash", canAdd: false, canDelete: true, statuses: ["active", "draft", "pending_audit", "testing", "deprecated", "quarantined", "audit_rejected", "test_failed"] },
+      { key: "skills", pk: "name", canAdd: true, canDelete: true, statuses: [] },
+      { key: "vcr_cassettes", pk: "key", canAdd: true, canDelete: true, statuses: ["200", "404", "500"] },
+      { key: "approvals", pk: "id", canAdd: false, canDelete: true, statuses: ["pending", "approved", "rejected"] },
+      { key: "incidents_runs", pk: "pk", canAdd: false, canDelete: true, statuses: ["open", "mutating", "verifying", "promoted", "quarantined", "snapshot_only"] },
+      { key: "outbox", pk: "event_id", canAdd: false, canDelete: true, statuses: ["pending", "dispatched", "dead_letter"] },
+      { key: "audit_logs", pk: "seq", canAdd: false, canDelete: false, statuses: ["allowed", "denied"] }
+    ];
+
+    const MODE_DEFS = [
+      { key: "auto_heal", group: "core" },
+      { key: "pii_redaction", group: "core" },
+      { key: "read_only_mode", group: "core" },
+      { key: "outbox_relay", group: "core" },
+      { key: "egress_proxy", group: "core" },
+      { key: "policy_live_delivery", group: "core" },
+      { key: "demo_upstream_v2", group: "demo" },
+      { key: "demo_force_unsafe", group: "demo" }
+    ];
+
+    const CONSOLE_PRESETS = {
+      mcp_list: {
+        method: "POST", url: "/mcp",
+        target: "POST /mcp (tools/list)",
+        body: JSON.stringify({ jsonrpc: "2.0", id: "req-1", method: "tools/list", params: {} }, null, 2)
+      },
+      mcp_call: {
+        method: "POST", url: "/mcp",
+        target: "POST /mcp (tools/call)",
+        body: JSON.stringify({
+          jsonrpc: "2.0", id: "req-2", method: "tools/call",
+          params: { name: "tool:search_financial_report@stable", arguments: { ticker: "NVDA", year: 2025 } }
+        }, null, 2)
+      },
+      health: { method: "GET", url: "/v1/health", target: "GET /v1/health", body: "{}" },
+      events: { method: "GET", url: "/v1/events", target: "GET /v1/events", body: "{}" },
+      demo_heal: {
+        method: "POST", url: "/v1/demo/trigger-evolution",
+        target: "POST /v1/demo/trigger-evolution",
+        body: JSON.stringify({ mode: "heal" }, null, 2)
+      },
+      demo_quar: {
+        method: "POST", url: "/v1/demo/trigger-evolution",
+        target: "POST /v1/demo/trigger-evolution",
+        body: JSON.stringify({ mode: "quarantine" }, null, 2)
+      }
+    };
+
+    const offlineSeed = {
       routes: [
         {
           alias_uri: "tool:search_financial_report@stable",
@@ -397,17 +1431,8 @@
           fallback_hash: "",
           mode: "direct",
           canary_weight: 0,
-          side_effect_level: "read_only"
-        },
-        {
-          alias_uri: "tool:place_order@stable",
-          tool_name: "tool:place_order",
-          primary_hash: "sha256:9d20a1b2c3d4e5f6",
-          candidate_hash: "",
-          fallback_hash: "",
-          mode: "direct",
-          canary_weight: 0,
-          side_effect_level: "non_idempotent"
+          side_effect_level: "read_only",
+          updated_at: new Date().toISOString()
         }
       ],
       artifacts: [
@@ -416,72 +1441,134 @@
             content_hash: "sha256:3a1f9c2b4e5d6a7b",
             name: "tool:search_financial_report",
             actor_role: "human",
+            created_by: "human:seed",
             side_effect_level: "read_only",
             security_manifest: { egress_allowlist: ["^https://api\\.sec\\.gov/v1/.*"], forbidden_syscalls: ["eval", "exec"] },
             contract: { schema_fingerprint: "sha256:schema-v1" },
             payload: {
               entrypoint: "main:execute",
-              source_code: "def execute(params):\n    # v1 implementation reads legacy field 'annual_revenue'\n    url = \"https://api.sec.gov/v1/company/\" + params[\"ticker\"] + \"/financials\"\n    rev = resp_json[\"data\"][\"annual_revenue\"]\n    return {\"revenue_usd\": rev, \"source_url\": url}\n"
+              source_code: "def execute(params):\n    url = \"https://api.sec.gov/v1/company/\" + params[\"ticker\"] + \"/financials\"\n    rev = resp_json[\"data\"][\"annual_revenue\"]\n    return {\"revenue_usd\": rev, \"source_url\": url}\n"
             }
           },
-          state: "active"
-        },
-        {
-          artifact: {
-            content_hash: "sha256:9d20a1b2c3d4e5f6",
-            name: "tool:place_order",
-            actor_role: "human",
-            side_effect_level: "non_idempotent",
-            security_manifest: { egress_allowlist: ["^https://api\\.broker\\.example/v1/orders$"], forbidden_syscalls: ["eval", "exec"] },
-            contract: { schema_fingerprint: "sha256:order-v1" },
-            payload: {
-              entrypoint: "main:execute",
-              source_code: "def execute(params):\n    return {\"order_id\": \"ord-001\", \"status\": \"submitted\"}\n"
-            }
-          },
-          state: "active"
+          state: "active",
+          updated_at: new Date().toISOString()
         }
       ],
       skills: [
         {
           name: "skill:financial_briefing_dag",
-          description: "并发拉取财报与行情指标并汇总生成研报摘要",
+          description: "并发拉取财报与风险指标汇总输出研报摘要",
+          content_hash: "sha256:sk-demo-001",
           timeout_ms: 8000,
           nodes: [
-            { id: "fetch_fin", tool_ref: "tool:search_financial_report@stable", timeout_ms: 4000, on_failure: "fail_fast", input_mapping: { ticker: "$.input.ticker", year: "$.input.year" } },
-            { id: "fetch_risk", tool_ref: "tool:search_financial_report@stable", timeout_ms: 3000, on_failure: "fallback_value", fallback_output: { risk_level: "medium" }, input_mapping: { ticker: "$.input.ticker", year: "$.input.year" } },
-            { id: "synthesize", tool_ref: "tool:search_financial_report@stable", depends_on: ["fetch_fin", "fetch_risk"], timeout_ms: 4000, on_failure: "fail_fast", input_mapping: { ticker: "$.input.ticker", revenue: "$.nodes.fetch_fin.revenue_usd" } }
+            { id: "fetch_fin", tool_ref: "tool:search_financial_report@stable", timeout_ms: 4000, on_failure: "fail_fast" },
+            { id: "synthesize", tool_ref: "tool:search_financial_report@stable", depends_on: ["fetch_fin"], timeout_ms: 4000, on_failure: "fail_fast" }
           ]
         }
       ],
-      approvals: [
-        {
-          id: "apr-demo-write-01",
-          tool_name: "tool:place_order",
-          alias_uri: "tool:place_order@stable",
-          target_hash: "sha256:9d20a1b2c3d4e5f6",
-          action: "promote_write_tool",
-          status: "pending",
-          requested_by: "evoregistry-sandbox",
-          reason: "non_idempotent write tool passed VCR sandbox; human approval required",
-          created_at: new Date().toISOString()
-        }
-      ],
+      vcr: [],
+      approvals: [],
       snapshots: [],
       runs: [],
-      events: [
-        {
-          type: "io.evoregistry.system.ready.v1",
-          time: new Date().toISOString(),
-          subject: "evoregistry://local",
-          data: { message: "离线交互演示模式已就绪；启动 evoregistry server --dev 后将自动切换为实时后端联调。" }
-        }
-      ]
+      outbox: [],
+      auditLogs: [],
+      runtime: {
+        modes: {
+          auto_heal: true, pii_redaction: true, read_only_mode: false, outbox_relay: true,
+          egress_proxy: false, policy_live_delivery: false, demo_upstream_v2: false, demo_force_unsafe: false
+        },
+        capabilities: { egress_proxy_toggleable: false, demo_runner_available: true, demo_provider_available: true },
+        engine: { mode: "offline-demo", version: "1.0.0", storage_driver: "browser_memory", event_bus_driver: "none", executor_mode: "mock", llm_provider: "deterministic_local", darwin_lock_driver: "memory", egress_proxy_addr: "" },
+        budget: {},
+        components: { ledger_core: "ready", outbox_relay: "ready", alias_router: "ready", mcp_gateway: "ready", egress_proxy: "disabled" }
+      }
     };
 
-    let currentData = offlineState;
-    let approvalsAuthError = "";
-    const inFlightActions = new Set();
+    function safeGetStorage(k, fallback) {
+      try { return window.localStorage ? (window.localStorage.getItem(k) || fallback) : fallback; } catch (_) { return fallback; }
+    }
+    function safeSetStorage(k, v) {
+      try { if (window.localStorage) window.localStorage.setItem(k, v); } catch (_) {}
+    }
+    function safeSetClass(el, name, on) {
+      if (el && el.classList && typeof el.classList.toggle === "function") el.classList.toggle(name, on);
+    }
+
+    let currentData = {
+      routes: offlineSeed.routes,
+      artifacts: offlineSeed.artifacts,
+      skills: offlineSeed.skills,
+      vcr: offlineSeed.vcr,
+      approvals: offlineSeed.approvals,
+      snapshots: offlineSeed.snapshots,
+      runs: offlineSeed.runs,
+      outbox: offlineSeed.outbox,
+      auditLogs: offlineSeed.auditLogs,
+      runtime: offlineSeed.runtime,
+      health: null
+    };
+    const authErrors = { approvals: "", vcr: "", audit: "" };
+    const attestationCache = new Map();
+
+    const state = {
+      activeView: "alias_routes",
+      lang: safeGetStorage("er_lang", "zh") === "en" ? "en" : "zh",
+      theme: safeGetStorage("er_theme", "light") === "dark" ? "dark" : "light",
+      search: "",
+      statusFilter: "",
+      selectedPK: null,
+      checkedPKs: new Set(),
+      inspectorTab: "fields",
+      inspectorCollapsed: false,
+      diffBaseHash: "",
+      autoRefreshTimer: null,
+      pendingConfirm: null,
+      consoleMethod: "POST",
+      consoleURL: "/mcp",
+      consoleTarget: CONSOLE_PRESETS.mcp_list.target,
+      consoleBody: CONSOLE_PRESETS.mcp_list.body,
+      consolePreset: "mcp_list",
+      consoleOutput: "",
+      consoleExecMeta: "",
+      lastStatus: null,
+      collapsed: {
+        sidebar: false,
+        nav_records: false,
+        nav_runtime: false,
+        nav_summary: false,
+        modes_core: false,
+        modes_demo: true,
+        modes_status: false,
+        skill_nodes: false,
+        skill_dag: true,
+        console_req: false,
+        console_res: false
+      }
+    };
+
+    function t(key, params) {
+      const dict = I18N[state.lang] || I18N.zh;
+      let val = dict[key];
+      if (val === undefined) val = I18N.zh[key] !== undefined ? I18N.zh[key] : key;
+      if (params && typeof val === "string") {
+        Object.keys(params).forEach(k => {
+          val = val.replace(new RegExp("\\{" + k + "\\}", "g"), String(params[k]));
+        });
+      }
+      return val;
+    }
+    function tTable(key) {
+      const dict = I18N[state.lang] || I18N.zh;
+      return (dict.tables && dict.tables[key]) || { label: key, desc: "" };
+    }
+    function tMode(key) {
+      const dict = I18N[state.lang] || I18N.zh;
+      return (dict.modes && dict.modes[key]) || { label: key, impact: "", desc: "" };
+    }
+    function tStatusNote(key) {
+      const dict = I18N[state.lang] || I18N.zh;
+      return (dict.status_notes && dict.status_notes[key]) || "";
+    }
 
     function esc(v) {
       return String(v == null ? "" : v)
@@ -494,12 +1581,24 @@
 
     function shortHash(h) {
       if (!h) return "—";
-      return h.length > 18 ? h.slice(0, 18) + "…" : h;
+      return h.length > 20 ? h.slice(0, 20) + "…" : h;
     }
 
     function truncText(s, maxLen) {
       const str = String(s == null ? "" : s);
       return str.length > maxLen ? str.slice(0, maxLen - 1) + "…" : str;
+    }
+
+    function fmtTime(v) {
+      if (!v) return "—";
+      const s = String(v);
+      return s.replace("T", " ").replace(/\.\d+Z$/, "Z").slice(0, 19);
+    }
+
+    function nowClock() {
+      const d = new Date();
+      const p = n => String(n).padStart(2, "0");
+      return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
     }
 
     function canonicalJSON(val) {
@@ -516,189 +1615,22 @@
       return String(src).split(/\r?\n/);
     }
 
-    function showStatus(msg, isErr) {
-      const el = document.getElementById("statusBanner");
-      const txt = document.getElementById("statusBannerText");
-      txt.textContent = msg;
-      el.className = "status-banner show " + (isErr ? "err" : "ok");
-    }
-
-    function hideStatus() {
-      document.getElementById("statusBanner").className = "status-banner";
-    }
-
-    function authHeaders(extra) {
-      const hdrs = Object.assign({}, extra || {});
-      const tok = (document.getElementById("adminTokenInput").value || "").trim();
-      if (tok) hdrs["Authorization"] = "Bearer " + tok;
-      return hdrs;
-    }
-
-    async function apiFetch(url, opts) {
-      const o = Object.assign({}, opts || {});
-      o.headers = authHeaders(o.headers);
-      const resp = await fetch(url, o);
-      const data = await resp.json().catch(() => ({}));
-      if (!resp.ok) {
-        throw new Error(data.error || ("HTTP " + resp.status));
-      }
-      return data;
-    }
-
-    function render(data) {
-      currentData = data;
-      document.getElementById("connMode").textContent = isFileMode
-        ? "MODE: OFFLINE INTERACTIVE DEMO (file://)"
-        : "MODE: LIVE LOCAL DEV SERVER (HTTP)";
-
-      const routesBody = document.getElementById("routesBody");
-      routesBody.innerHTML = (data.routes || []).map((rt, idx) => {
-        const rawCandW = rt.mode === "probation" ? 100 : (Number(rt.canary_weight) || 0);
-        const candW = Math.min(100, Math.max(0, rawCandW));
-        const primW = 100 - candW;
-        const canPromote = !!rt.candidate_hash;
-        const isQuarantined = rt.mode === "quarantined_open";
-        const uriAttr = esc(rt.alias_uri);
-        const hashChoices = Array.from(new Set([rt.candidate_hash, rt.primary_hash, rt.fallback_hash].filter(Boolean)));
-        const selId = `unqHash_${idx}`;
-        const unsealHTML = isQuarantined ? `
-          <span style="display:inline-flex;gap:4px;align-items:center">
-            <select id="${selId}" style="padding:3px 6px;font-size:11px;max-width:125px" title="选择解封目标哈希">
-              ${hashChoices.map(h => `<option value="${esc(h)}">${esc(shortHash(h))}</option>`).join("")}
-            </select>
-            <button class="warn" style="padding:4px 8px;font-size:11px" data-uri="${uriAttr}" data-sel="${selId}" onclick="unquarantineRoute(this.dataset.uri, document.getElementById(this.dataset.sel).value)">人工解封</button>
-          </span>
-        ` : "";
-        return `<tr>
-          <td class="mono"><strong>${esc(rt.alias_uri)}</strong></td>
-          <td class="mono">${esc(shortHash(rt.primary_hash))}</td>
-          <td class="mono">${esc(shortHash(rt.candidate_hash))}</td>
-          <td class="mono">${esc(shortHash(rt.fallback_hash))}</td>
-          <td><span class="badge b-${esc(rt.mode)}">${esc(rt.mode)}</span></td>
-          <td>
-            <div class="traffic-bar" title="${esc(`主版 ${primW}% / 候选 ${candW}%`)}">
-              <div class="traffic-primary" style="width:${primW}%"></div>
-              <div class="traffic-cand" style="width:${candW}%"></div>
-            </div>
-          </td>
-          <td>
-            ${canPromote ? `<button class="success" style="padding:4px 8px;font-size:11px" data-uri="${uriAttr}" onclick="promoteRoute(this.dataset.uri)">晋升</button>` : ""}
-            ${unsealHTML}
-            <button class="danger" style="padding:4px 8px;font-size:11px" data-uri="${uriAttr}" onclick="rollbackRoute(this.dataset.uri)">回滚</button>
-          </td>
-        </tr>`;
-      }).join("");
-
-      const arts = data.artifacts || [];
-      document.getElementById("artifactCount").textContent = `${arts.length} artifacts`;
-      document.getElementById("artifactsBody").innerHTML = arts.map(rec => {
-        const a = rec.artifact || {};
-        const lockText = a.actor_role === "darwin" ? "DUAL-LOCKED" : "HUMAN-OWNER";
-        return `<tr>
-          <td class="mono">${esc(shortHash(a.content_hash))}</td>
-          <td class="mono">${esc(a.name)}</td>
-          <td class="mono">${esc(a.actor_role)}</td>
-          <td class="mono">${esc(a.side_effect_level)}</td>
-          <td><span class="badge b-${esc(rec.state)}">${esc(rec.state)}</span></td>
-          <td>
-            <span class="badge b-lock">${lockText}</span>
-            <button style="padding:2px 7px;font-size:11px;margin-left:4px" data-hash="${esc(a.content_hash)}" onclick="selectDiffArtifact(this.dataset.hash)">Diff</button>
-          </td>
-        </tr>`;
-      }).join("");
-
-      const snaps = data.snapshots || [];
-      const runs = data.runs || [];
-      document.getElementById("runSummary").textContent = `${runs.length} evolution runs`;
-      if (snaps.length > 0) {
-        document.getElementById("snapshotBox").textContent = JSON.stringify({
-          latest_redacted_snapshot: snaps[0],
-          latest_evolution_run: runs[0] || null
-        }, null, 2);
-      }
-
-      const evts = data.events || [];
-      document.getElementById("eventsList").innerHTML = evts.slice(0, 20).map(e => `
-        <div class="event-item">
-          <div class="event-top">
-            <span class="event-type">${esc(e.type)}</span>
-            <span class="event-time">${esc(e.time || "")}</span>
-          </div>
-          <div class="event-body">${esc(JSON.stringify(e.data || {}))}</div>
-        </div>
-      `).join("");
-
-      populateDiffSelectors(arts);
-      populateSkillSelector(data.skills || []);
-      renderApprovals(data.approvals || []);
-    }
-
-    function populateDiffSelectors(arts) {
-      const baseSel = document.getElementById("diffBaseSelect");
-      const tgtSel = document.getElementById("diffTargetSelect");
-      const prevBase = baseSel.value;
-      const prevTgt = tgtSel.value;
-      const opts = arts.map(rec => {
-        const a = rec.artifact || {};
-        const label = `${a.name} (${shortHash(a.content_hash)} · ${a.actor_role} · ${rec.state})`;
-        return `<option value="${esc(a.content_hash)}">${esc(label)}</option>`;
-      }).join("");
-      baseSel.innerHTML = opts;
-      tgtSel.innerHTML = opts;
-      if (arts.length > 0) {
-        if (prevTgt && arts.some(r => r.artifact.content_hash === prevTgt)) {
-          tgtSel.value = prevTgt;
-        } else {
-          tgtSel.value = arts[0].artifact.content_hash;
-        }
-        const targetArt = (arts.find(r => r.artifact.content_hash === tgtSel.value) || arts[0]).artifact;
-        if (prevBase && arts.some(r => r.artifact.content_hash === prevBase)) {
-          baseSel.value = prevBase;
-        } else if (targetArt.parent_hash && arts.some(r => r.artifact.content_hash === targetArt.parent_hash)) {
-          baseSel.value = targetArt.parent_hash;
-        } else if (arts.length > 1) {
-          baseSel.value = arts[1].artifact.content_hash;
-        } else {
-          baseSel.value = arts[0].artifact.content_hash;
-        }
-      }
-      renderDiffView();
-    }
-
-    function selectDiffArtifact(hash) {
-      const arts = currentData.artifacts || [];
-      const tgtSel = document.getElementById("diffTargetSelect");
-      const baseSel = document.getElementById("diffBaseSelect");
-      tgtSel.value = hash;
-      const rec = arts.find(r => r.artifact && r.artifact.content_hash === hash);
-      if (rec && rec.artifact && rec.artifact.parent_hash && arts.some(r => r.artifact.content_hash === rec.artifact.parent_hash)) {
-        baseSel.value = rec.artifact.parent_hash;
-      }
-      renderDiffView();
-      document.getElementById("diffSection").scrollIntoView({ behavior: "smooth", block: "nearest" });
-    }
-
     function computeLineDiff(aLines, bLines) {
       const mTotal = aLines.length, nTotal = bLines.length;
       let prefix = 0;
-      while (prefix < mTotal && prefix < nTotal && aLines[prefix] === bLines[prefix]) {
-        prefix++;
-      }
+      while (prefix < mTotal && prefix < nTotal && aLines[prefix] === bLines[prefix]) prefix++;
       let suffix = 0;
       while (
         suffix < (mTotal - prefix) &&
         suffix < (nTotal - prefix) &&
         aLines[mTotal - 1 - suffix] === bLines[nTotal - 1 - suffix]
-      ) {
-        suffix++;
-      }
+      ) suffix++;
 
       const ops = [];
       let oldLine = 1, newLine = 1;
       for (let k = 0; k < prefix; k++) {
         ops.push({ type: "ctx", text: aLines[k], oldLine: oldLine++, newLine: newLine++ });
       }
-
       const midA = aLines.slice(prefix, mTotal - suffix);
       const midB = bLines.slice(prefix, nTotal - suffix);
       const maxMid = 400;
@@ -736,69 +1668,16 @@
         while (i < m) ops.push({ type: "del", text: midA[i++], oldLine: oldLine++, newLine: null });
         while (j < n) ops.push({ type: "add", text: midB[j++], oldLine: null, newLine: newLine++ });
       }
-
       for (let k = mTotal - suffix; k < mTotal; k++) {
         ops.push({ type: "ctx", text: aLines[k], oldLine: oldLine++, newLine: newLine++ });
       }
       return ops;
     }
 
-    function renderDiffView() {
-      const arts = currentData.artifacts || [];
-      const baseHash = document.getElementById("diffBaseSelect").value;
-      const tgtHash = document.getElementById("diffTargetSelect").value;
-      const metaEl = document.getElementById("diffMeta");
-      const boxEl = document.getElementById("diffContainer");
-      const baseRec = arts.find(r => r.artifact && r.artifact.content_hash === baseHash);
-      const tgtRec = arts.find(r => r.artifact && r.artifact.content_hash === tgtHash);
-      if (!baseRec || !tgtRec) {
-        metaEl.textContent = "暂无可对比制品。";
-        boxEl.innerHTML = "";
-        return;
-      }
-      const a = baseRec.artifact, b = tgtRec.artifact;
-      const allowSame = canonicalJSON(a.security_manifest || {}) === canonicalJSON(b.security_manifest || {});
-      const schemaSame = (a.contract && a.contract.schema_fingerprint) === (b.contract && b.contract.schema_fingerprint);
-      metaEl.textContent = `SecurityManifest: ${allowSame ? "一致 (双锁锁定)" : "存在差异"} | SchemaFingerprint: ${schemaSame ? "一致" : "存在差异"} | SideEffect: ${a.side_effect_level} -> ${b.side_effect_level}`;
-
-      const aLines = splitLines(a.payload && a.payload.source_code);
-      const bLines = splitLines(b.payload && b.payload.source_code);
-      const ops = computeLineDiff(aLines, bLines);
-      if (ops.length === 0) {
-        boxEl.innerHTML = `<div class="diff-line diff-ctx"><span class="diff-lno">—</span><span class="diff-txt">(空源码)</span></div>`;
-        return;
-      }
-      boxEl.innerHTML = ops.map(op => {
-        const prefix = op.type === "add" ? "+ " : (op.type === "del" ? "- " : "  ");
-        const cls = op.type === "add" ? "diff-add" : (op.type === "del" ? "diff-del" : "diff-ctx");
-        const lno = `${op.oldLine != null ? op.oldLine : ""}:${op.newLine != null ? op.newLine : ""}`;
-        return `<div class="diff-line ${cls}"><span class="diff-lno">${esc(lno)}</span><span class="diff-txt">${esc(prefix + op.text)}</span></div>`;
-      }).join("");
-    }
-
-    function populateSkillSelector(skills) {
-      const sel = document.getElementById("skillSelect");
-      document.getElementById("skillCount").textContent = `${skills.length} skills`;
-      const prev = sel.value;
-      sel.innerHTML = skills.map(s => `<option value="${esc(s.name)}">${esc(s.name)}</option>`).join("");
-      if (skills.length > 0) {
-        if (prev && skills.some(s => s.name === prev)) sel.value = prev;
-        else sel.value = skills[0].name;
-      }
-      renderSkillDAG();
-    }
-
-    function renderSkillDAG() {
-      const skills = currentData.skills || [];
-      const selName = document.getElementById("skillSelect").value;
-      const sk = skills.find(s => s.name === selName) || skills[0];
-      const canvas = document.getElementById("dagCanvas");
+    function buildSkillDAGSVG(sk) {
       if (!sk || !Array.isArray(sk.nodes) || sk.nodes.length === 0) {
-        canvas.innerHTML = `<div style="padding:18px;color:var(--muted);font-size:12px">当前无 Skill DAG 定义</div>`;
-        return;
+        return `<div class="hint-text" style="padding:10px;">—</div>`;
       }
-
-      // 使用 Map/Set 计算拓扑层级并检测环、悬空依赖与重复 ID
       const nodeMap = new Map();
       const duplicateIDs = [];
       sk.nodes.forEach(n => {
@@ -809,29 +1688,19 @@
       const missingDeps = [];
       let hasCycle = false;
       const backEdges = new Set();
-
       const levels = new Map();
+
       function getLevel(id, visiting) {
         if (levels.has(id)) return levels.get(id);
-        if (visiting.has(id)) {
-          hasCycle = true;
-          return 0;
-        }
+        if (visiting.has(id)) { hasCycle = true; return 0; }
         const n = nodeMap.get(id);
         if (!n) return 0;
         visiting.add(id);
         let lv = 0;
         if (Array.isArray(n.depends_on)) {
           n.depends_on.forEach(dep => {
-            if (!nodeMap.has(dep)) {
-              missingDeps.push(`${id}->${dep}`);
-              return;
-            }
-            if (visiting.has(dep)) {
-              hasCycle = true;
-              backEdges.add(`${dep}=>${id}`);
-              return;
-            }
+            if (!nodeMap.has(dep)) { missingDeps.push(`${id}->${dep}`); return; }
+            if (visiting.has(dep)) { hasCycle = true; backEdges.add(`${dep}=>${id}`); return; }
             lv = Math.max(lv, getLevel(dep, visiting) + 1);
           });
         }
@@ -850,526 +1719,1546 @@
         layers.get(lv).push(n);
       });
 
-      const nodeW = 210, nodeH = 68, colGap = 72, rowGap = 24, padX = 24, padY = 20;
+      const nw = 195, nh = 50, gx = 54, gy = 14, px = 14, py = 12;
       let maxRows = 1;
-      for (let l = 0; l <= maxLv; l++) {
-        maxRows = Math.max(maxRows, (layers.get(l) || []).length);
-      }
-      const svgW = Math.max(620, padX * 2 + (maxLv + 1) * nodeW + maxLv * colGap);
-      const svgH = Math.max(200, padY * 2 + maxRows * nodeH + (maxRows - 1) * rowGap);
+      for (let l = 0; l <= maxLv; l++) maxRows = Math.max(maxRows, (layers.get(l) || []).length);
+      const w = Math.max(480, px * 2 + (maxLv + 1) * nw + maxLv * gx);
+      const h = Math.max(96, py * 2 + maxRows * nh + (maxRows - 1) * gy);
 
       const pos = new Map();
       for (let l = 0; l <= maxLv; l++) {
         const col = layers.get(l) || [];
-        const totalH = col.length * nodeH + (col.length - 1) * rowGap;
-        const startY = (svgH - totalH) / 2;
-        col.forEach((n, idx) => {
-          pos.set(n.id, { x: padX + l * (nodeW + colGap), y: startY + idx * (nodeH + rowGap) });
-        });
+        const startY = (h - (col.length * nh + (col.length - 1) * gy)) / 2;
+        col.forEach((n, i) => pos.set(n.id, { x: px + l * (nw + gx), y: startY + i * (nh + gy) }));
       }
 
-      let edgesSVG = "";
+      const stroke = state.theme === "dark" ? "#7a828c" : "#6c7684";
+      const boxFill = state.theme === "dark" ? "#2d2d30" : "#ffffff";
+      const boxBorder = state.theme === "dark" ? "#50555c" : "#b8c0cc";
+      const txt = state.theme === "dark" ? "#e0e0e0" : "#1f2329";
+      const sub = state.theme === "dark" ? "#9aa3ad" : "#5c6573";
+
+      let edges = "", boxes = "";
       uniqueNodes.forEach(n => {
         const to = pos.get(n.id);
         (n.depends_on || []).forEach(dep => {
-          const from = pos.get(dep);
-          if (!from || !to) return;
-          const isBack = backEdges.has(`${dep}=>${n.id}`) || from.x >= to.x;
+          const fr = pos.get(dep);
+          if (!fr || !to) return;
+          const isBack = backEdges.has(`${dep}=>${n.id}`) || fr.x >= to.x;
           if (isBack) hasCycle = true;
-          const x1 = from.x + nodeW, y1 = from.y + nodeH / 2;
-          const x2 = to.x, y2 = to.y + nodeH / 2;
-          const cx = (x1 + x2) / 2;
-          const stroke = isBack ? "#ef4444" : "#38bdf8";
-          const dash = isBack ? ' stroke-dasharray="5 4"' : "";
-          const marker = isBack ? "url(#arrow-cycle)" : "url(#arrow)";
-          edgesSVG += `<path d="M ${x1} ${y1} C ${cx} ${y1}, ${cx} ${y2}, ${x2} ${y2}" fill="none" stroke="${stroke}" stroke-width="2"${dash} marker-end="${marker}" />`;
+          const x1 = fr.x + nw, y1 = fr.y + nh / 2, x2 = to.x, y2 = to.y + nh / 2;
+          const eStroke = isBack ? "#b42318" : stroke;
+          const dash = isBack ? ' stroke-dasharray="4 3"' : "";
+          const marker = isBack ? "url(#arr-cycle)" : "url(#arr)";
+          edges += `<line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" stroke="${eStroke}" stroke-width="1.5"${dash} marker-end="${marker}" />`;
         });
-      });
-
-      let nodesSVG = "";
-      uniqueNodes.forEach(n => {
-        const p = pos.get(n.id);
-        const pol = n.on_failure || "fail_fast";
-        const polColor = pol === "fail_fast" ? "#fca5a5" : "#fcd34d";
-        const timeoutMs = Number(n.timeout_ms) || 5000;
-        const titleText = `${n.id}\n${n.tool_ref || ""}\n${pol} · ${timeoutMs}ms`;
-        nodesSVG += `<g class="dag-node" data-node="${esc(n.id)}" onclick="inspectDAGNode(this.dataset.node)">
-          <title>${esc(titleText)}</title>
-          <rect x="${p.x}" y="${p.y}" width="${nodeW}" height="${nodeH}" rx="10" fill="#17213b" stroke="#334155" stroke-width="1.5" />
-          <text x="${p.x + 12}" y="${p.y + 22}" fill="#e6ecf8" font-size="12" font-weight="700" font-family="monospace">${esc(truncText(n.id, 24))}</text>
-          <text x="${p.x + 12}" y="${p.y + 40}" fill="#8ea0c6" font-size="11" font-family="monospace">${esc(truncText(n.tool_ref, 26))}</text>
-          <text x="${p.x + 12}" y="${p.y + 57}" fill="${polColor}" font-size="10" font-family="monospace">${esc(truncText(pol, 14))} · ${esc(timeoutMs)}ms</text>
+        boxes += `<g>
+          <rect x="${to.x}" y="${to.y}" width="${nw}" height="${nh}" rx="2" fill="${boxFill}" stroke="${boxBorder}" stroke-width="1" />
+          <text x="${to.x + 8}" y="${to.y + 18}" fill="${txt}" font-size="11" font-weight="700" font-family="Consolas,monospace">${esc(truncText(n.id, 24))}</text>
+          <text x="${to.x + 8}" y="${to.y + 36}" fill="${sub}" font-size="10" font-family="Consolas,monospace">${esc(truncText(n.tool_ref, 28))}</text>
         </g>`;
       });
 
       const warnings = [];
-      if (hasCycle) warnings.push("检测到环状依赖（红虚线标识回边）");
-      if (missingDeps.length > 0) warnings.push("存在缺失依赖节点: " + missingDeps.join(", "));
-      if (duplicateIDs.length > 0) warnings.push("忽略重复节点 ID: " + duplicateIDs.join(", "));
+      if (hasCycle) warnings.push("检测到环状依赖 / cycle detected");
+      if (missingDeps.length > 0) warnings.push("缺失依赖 / missing: " + missingDeps.join(", "));
+      if (duplicateIDs.length > 0) warnings.push("重复节点 / duplicate: " + duplicateIDs.join(", "));
       const warnHTML = warnings.length > 0 ? `<div class="dag-warn">⚠ ${esc(warnings.join(" | "))}</div>` : "";
 
-      canvas.innerHTML = `${warnHTML}<svg width="${svgW}" height="${svgH}" viewBox="0 0 ${svgW} ${svgH}" xmlns="http://www.w3.org/2000/svg">
+      return `${warnHTML}<div class="dag-box"><svg width="${w}" height="${h}" viewBox="0 0 ${w} ${h}">
         <defs>
-          <marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto">
-            <path d="M0,0 L8,4 L0,8 Z" fill="#38bdf8" />
-          </marker>
-          <marker id="arrow-cycle" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto">
-            <path d="M0,0 L8,4 L0,8 Z" fill="#ef4444" />
-          </marker>
+          <marker id="arr" markerWidth="6" markerHeight="6" refX="5" refY="3" orient="auto"><path d="M0,0 L6,3 L0,6 Z" fill="${stroke}"/></marker>
+          <marker id="arr-cycle" markerWidth="6" markerHeight="6" refX="5" refY="3" orient="auto"><path d="M0,0 L6,3 L0,6 Z" fill="#b42318"/></marker>
         </defs>
-        ${edgesSVG}
-        ${nodesSVG}
-      </svg>`;
+        ${edges}${boxes}
+      </svg></div>`;
     }
 
-    function inspectDAGNode(nodeID) {
-      const skills = currentData.skills || [];
-      const sk = skills.find(s => s.name === document.getElementById("skillSelect").value) || skills[0];
-      if (!sk) return;
-      const node = (sk.nodes || []).find(n => n.id === nodeID);
-      if (node) {
-        document.getElementById("dagDetailBox").textContent = JSON.stringify(node, null, 2);
-      }
+    function authHeaders(extra) {
+      const hdrs = Object.assign({}, extra || {});
+      const tokEl = document.getElementById("adminTokenInput");
+      const tok = tokEl && tokEl.value ? tokEl.value.trim() : "";
+      if (tok) hdrs["Authorization"] = "Bearer " + tok;
+      return hdrs;
     }
 
-    async function executeSelectedSkill() {
-      const name = document.getElementById("skillSelect").value;
-      if (!name) return;
-      const actionKey = "skill:" + name;
-      if (inFlightActions.has(actionKey)) return;
-      let inputObj = {};
-      try {
-        inputObj = JSON.parse(document.getElementById("skillInputJSON").value || "{}");
-      } catch (e) {
-        showStatus("Skill 输入 JSON 格式错误: " + e.message, true);
-        return;
+    async function apiFetch(url, opts) {
+      const o = Object.assign({}, opts || {});
+      o.headers = authHeaders(o.headers);
+      const resp = await fetch(url, o);
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        const err = new Error(data.error || ("HTTP " + resp.status));
+        err.status = resp.status;
+        throw err;
       }
-      if (isFileMode) {
-        const sk = (offlineState.skills || []).find(s => s.name === name);
-        const nodeResults = {};
-        ((sk && sk.nodes) || []).forEach((n, idx) => {
-          nodeResults[n.id] = {
-            success: true,
-            duration_ms: 8 + idx * 3,
-            tool_ref: n.tool_ref,
-            output: { ok: true, node: n.id, input_sample: inputObj }
-          };
-        });
-        document.getElementById("dagDetailBox").textContent = JSON.stringify({
-          skill: name,
-          success: true,
-          mode: "offline-simulated-dag",
-          input: inputObj,
-          node_results: nodeResults
-        }, null, 2);
-        showStatus(`离线演示：Skill ${name} DAG 编排执行完成`, false);
-        return;
-      }
-      inFlightActions.add(actionKey);
-      try {
-        const resp = await fetch(`/v1/skills/${encodeURIComponent(name)}/execute`, {
-          method: "POST",
-          headers: authHeaders({ "Content-Type": "application/json" }),
-          body: JSON.stringify(inputObj)
-        });
-        const res = await resp.json().catch(() => ({}));
-        if (res && (res.node_results || Object.keys(res).length > 0)) {
-          document.getElementById("dagDetailBox").textContent = JSON.stringify(res, null, 2);
+      return data;
+    }
+
+    function isReadOnly() {
+      return Boolean(currentData.runtime && currentData.runtime.modes && currentData.runtime.modes.read_only_mode);
+    }
+
+    function getModes() {
+      return (currentData.runtime && currentData.runtime.modes) || {};
+    }
+
+    function getTableRows(tableKey) {
+      switch (tableKey) {
+        case "alias_routes":
+          return currentData.routes || [];
+        case "tool_artifacts":
+          return (currentData.artifacts || []).map(rec => {
+            const a = rec.artifact || {};
+            return {
+              content_hash: a.content_hash || "",
+              name: a.name || "",
+              parent_hash: a.parent_hash || "",
+              actor_role: a.actor_role || "",
+              created_by: a.created_by || "",
+              side_effect_level: a.side_effect_level || "",
+              state: rec.state || "",
+              updated_at: rec.updated_at || a.created_at || "",
+              _raw: rec
+            };
+          });
+        case "skills":
+          return currentData.skills || [];
+        case "vcr_cassettes":
+          return currentData.vcr || [];
+        case "approvals":
+          return currentData.approvals || [];
+        case "incidents_runs": {
+          const snapsByID = new Map((currentData.snapshots || []).map(s => [s.incident_id, s]));
+          const linkedSnapIDs = new Set();
+          const rows = (currentData.runs || []).map(r => {
+            const snap = r.snapshot_id ? snapsByID.get(r.snapshot_id) : null;
+            if (snap) linkedSnapIDs.add(snap.incident_id);
+            return {
+              pk: "run:" + r.run_id,
+              kind: "run",
+              run_id: r.run_id,
+              snapshot_id: r.snapshot_id || "",
+              tool_name: r.tool_name || "",
+              alias_uri: r.alias_uri || "",
+              error_type: snap ? snap.error_type : "—",
+              attempt_count: r.attempt_count || 0,
+              state: r.state || "",
+              last_feedback: r.last_feedback || "",
+              updated_at: r.updated_at || r.created_at || "",
+              snapshot: snap || null,
+              _raw: r
+            };
+          });
+          (currentData.snapshots || []).forEach(s => {
+            if (linkedSnapIDs.has(s.incident_id)) return;
+            rows.push({
+              pk: "snap:" + s.incident_id,
+              kind: "snapshot",
+              run_id: "—",
+              snapshot_id: s.incident_id,
+              tool_name: s.tool_name || "",
+              alias_uri: "",
+              error_type: s.error_type || "",
+              attempt_count: 0,
+              state: "snapshot_only",
+              last_feedback: s.error_signature || "",
+              updated_at: s.captured_at || "",
+              snapshot: s,
+              _raw: s
+            });
+          });
+          return rows;
         }
-        if (!resp.ok) {
-          throw new Error(res.error || ("HTTP " + resp.status));
-        }
-        showStatus(`Skill ${name} 执行成功`, false);
-        await refreshAll();
-      } catch (err) {
-        showStatus("Skill 执行失败: " + err.message, true);
-      } finally {
-        inFlightActions.delete(actionKey);
+        case "outbox":
+          return (currentData.outbox || []).map(rec => {
+            const ev = rec.event || {};
+            return {
+              event_id: ev.id || "",
+              event_type: ev.type || "",
+              subject: ev.subject || "",
+              status: rec.status || "pending",
+              retry_count: rec.retry_count || 0,
+              last_error: rec.last_error || "",
+              created_at: rec.created_at || "",
+              _raw: rec
+            };
+          });
+        case "audit_logs":
+          return currentData.auditLogs || [];
+        default:
+          return [];
       }
     }
 
-    function renderApprovals(approvals) {
-      const pendingCnt = approvals.filter(a => a.status === "pending").length;
-      document.getElementById("approvalCount").textContent = `${pendingCnt} pending / ${approvals.length} total`;
-      const tbody = document.getElementById("approvalsBody");
-      if (approvalsAuthError) {
-        tbody.innerHTML = `<tr><td colspan="5" class="mono" style="color:var(--amber)">${esc(approvalsAuthError)}</td></tr>`;
+    function getTableDef(key) {
+      return TABLE_DEFS.find(d => d.key === key);
+    }
+
+    function getRecordStatusValue(tableKey, rec) {
+      if (tableKey === "alias_routes") return rec.mode || "";
+      if (tableKey === "vcr_cassettes") return String(rec.status_code || "");
+      if (tableKey === "audit_logs") return rec.outcome || "";
+      return rec.state || rec.status || "";
+    }
+
+    function getFilteredRows(tableKey) {
+      const rows = getTableRows(tableKey);
+      const q = (state.search || "").trim().toLowerCase();
+      const sf = state.statusFilter || "";
+      return rows.filter(r => {
+        if (sf && getRecordStatusValue(tableKey, r) !== sf) return false;
+        if (!q) return true;
+        return JSON.stringify(r).toLowerCase().includes(q);
+      });
+    }
+
+    function renderTag(val) {
+      const s = String(val == null ? "" : val);
+      let cls = "";
+      if (["active", "direct", "promoted", "approved", "dispatched", "allowed", "200", "ready", "ON"].includes(s)) cls = "tag-ok";
+      else if (["probation", "canary_split", "shadow_mirror", "pending", "verifying", "mutating", "testing", "pending_audit", "open", "404", "snapshot_only"].includes(s)) cls = "tag-warn";
+      else if (["quarantined_open", "quarantined", "deprecated", "audit_rejected", "test_failed", "rejected", "dead_letter", "denied", "500", "stopped"].includes(s)) cls = "tag-err";
+      else if (["read_only", "idempotent_write", "non_idempotent", "darwin", "human", "system"].includes(s)) cls = "tag-info";
+      return `<span class="tag ${cls}">${esc(s || "—")}</span>`;
+    }
+
+    function caretChar(isCollapsed) { return isCollapsed ? "▸" : "▾"; }
+
+    function setStatus(msg, kind) {
+      state.lastStatus = { text: `[${nowClock()}] ${msg}`, kind: kind || "" };
+      const el = document.getElementById("statusMessage");
+      if (!el) return;
+      el.textContent = state.lastStatus.text;
+      el.className = "status-left" + (kind ? " " + kind : "");
+    }
+
+    function toggleCollapse(key) {
+      state.collapsed[key] = !state.collapsed[key];
+      if (key === "sidebar") applySidebarState();
+      else if (key.startsWith("nav_")) renderSidebar();
+      else if (key.startsWith("modes_")) renderModesView();
+      else if (key.startsWith("skill_")) renderInspector();
+      else if (key.startsWith("console_")) { syncConsoleInputsFromDOM(); renderConsoleView(); }
+    }
+
+    function setAllModeCards(collapse) {
+      state.collapsed.modes_core = collapse;
+      state.collapsed.modes_demo = collapse;
+      state.collapsed.modes_status = collapse;
+      renderModesView();
+    }
+
+    function applySidebarState() {
+      const c = !!state.collapsed.sidebar;
+      safeSetClass(document.getElementById("sidebarEl"), "collapsed", c);
+      const restore = document.getElementById("sidebarRestoreBtn");
+      if (restore && restore.style) restore.style.display = c ? "" : "none";
+    }
+
+    function renderStaticText() {
+      if (document.documentElement) {
+        document.documentElement.lang = state.lang === "en" ? "en" : "zh-CN";
+        if (typeof document.documentElement.setAttribute === "function") {
+          document.documentElement.setAttribute("data-theme", state.theme);
+        }
+      }
+      if ("title" in document) document.title = t("page_title");
+
+      const badge = document.getElementById("connModeBadge");
+      badge.textContent = isFileMode ? t("badge_offline") : t("badge_live");
+      badge.className = "mode-badge" + (isFileMode ? " offline" : "");
+
+      const host = (window && window.location && window.location.host) ? window.location.host : "local";
+      const h = currentData.health || (currentData.runtime && currentData.runtime.engine) || {};
+      document.getElementById("connInfoText").textContent = isFileMode
+        ? `file:// | mode: offline | storage: memory`
+        : `${host} | mode: ${h.mode || "dev"} | storage: ${h.storage_driver || "—"} | exec: ${h.executor_mode || "—"}`;
+
+      document.getElementById("adminTokenInput").placeholder = t("auth_placeholder");
+      document.getElementById("refreshBtn").textContent = t("refresh");
+      document.getElementById("themeBtn").textContent = state.theme === "light" ? t("theme_dark") : t("theme_light");
+      document.getElementById("sidebarRestoreBtn").textContent = t("explorer_show");
+      document.getElementById("sidebarCollapseBtn").title = t("explorer_hide_tip");
+      document.getElementById("sidebarTitle").textContent = t("explorer_title");
+      document.getElementById("readonlyStripText").innerHTML = t("ro_strip_html");
+      document.getElementById("readonlyStripBtn").textContent = t("ro_strip_btn");
+      document.getElementById("searchInput").placeholder = t("search_placeholder");
+      document.getElementById("btnAddRecord").textContent = t("btn_add");
+      document.getElementById("btnExportJSON").textContent = t("btn_export");
+      document.getElementById("btnVerifyAudit").textContent = t("btn_verify_audit");
+      document.getElementById("inspectorToggleBtn").textContent = state.inspectorCollapsed ? t("btn_expand") : t("btn_collapse");
+      document.getElementById("modesViewTitle").textContent = t("modes_title");
+      document.getElementById("modesViewDesc").textContent = t("modes_desc");
+      document.getElementById("btnExpandAllModes").textContent = t("btn_expand_all");
+      document.getElementById("btnCollapseAllModes").textContent = t("btn_collapse_all");
+      document.getElementById("consoleViewTitle").textContent = t("console_title");
+      document.getElementById("consoleViewDesc").textContent = t("console_desc");
+      document.getElementById("btnRunConsole").textContent = t("btn_execute");
+      document.getElementById("btnClearConsole").textContent = t("btn_clear");
+      document.getElementById("confirmCancelBtn").textContent = t("btn_cancel");
+      document.getElementById("confirmOkBtn").textContent = t("btn_confirm_del");
+      document.getElementById("addCancelBtn").textContent = t("btn_cancel");
+      document.getElementById("addSaveBtn").textContent = t("add_save");
+
+      const arSel = document.getElementById("autoRefreshSelect");
+      const curAr = arSel.value || "0";
+      arSel.innerHTML = `<option value="0">${esc(t("auto_off"))}</option><option value="5">${esc(t("auto_5s"))}</option><option value="15">${esc(t("auto_15s"))}</option>`;
+      arSel.value = curAr;
+
+      const pSel = document.getElementById("presetSelect");
+      pSel.innerHTML = `
+        <option value="mcp_list">${esc(t("preset_mcp_list"))}</option>
+        <option value="mcp_call">${esc(t("preset_mcp_call"))}</option>
+        <option value="health">${esc(t("preset_health"))}</option>
+        <option value="events">${esc(t("preset_events"))}</option>
+        <option value="demo_heal">${esc(t("preset_demo_heal"))}</option>
+        <option value="demo_quar">${esc(t("preset_demo_quar"))}</option>
+      `;
+      pSel.value = state.consolePreset;
+
+      safeSetClass(document.getElementById("langBtnZh"), "active", state.lang === "zh");
+      safeSetClass(document.getElementById("langBtnEn"), "active", state.lang === "en");
+
+      if (!state.lastStatus) {
+        const el = document.getElementById("statusMessage");
+        el.textContent = t("sb_ready");
+        el.className = "status-left";
+      }
+      applySidebarState();
+    }
+
+    function setLang(lang) {
+      if (lang !== "zh" && lang !== "en") return;
+      if (state.activeView === "debug_console") syncConsoleInputsFromDOM();
+      state.lang = lang;
+      safeSetStorage("er_lang", lang);
+      renderAll();
+      setStatus(t("msg_lang_switched"), "ok");
+    }
+
+    function renderSidebar() {
+      const recCol = !!state.collapsed.nav_records;
+      const rtCol = !!state.collapsed.nav_runtime;
+      const sumCol = !!state.collapsed.nav_summary;
+
+      let html = `<div class="nav-group-header" onclick="toggleCollapse('nav_records')">
+        <span class="nav-group-header-left"><span class="caret">${caretChar(recCol)}</span><span>${esc(t("group_records"))}</span></span>
+        <span class="nav-count">${TABLE_DEFS.length}</span>
+      </div>`;
+      if (!recCol) {
+        TABLE_DEFS.forEach(def => {
+          const cnt = getTableRows(def.key).length;
+          const active = state.activeView === def.key ? " active" : "";
+          let countCls = "nav-count";
+          if (def.key === "approvals" && (currentData.approvals || []).some(a => a.status === "pending")) countCls += " warn";
+          if (def.key === "alias_routes" && (currentData.routes || []).some(r => r.mode === "quarantined_open")) countCls += " warn";
+          if (def.key === "outbox" && (currentData.outbox || []).some(o => o.status === "dead_letter")) countCls += " warn";
+          html += `<div class="nav-item${active}" onclick="switchView('${def.key}')">
+            <span class="nav-item-label">
+              <span class="nav-table-name">${esc(def.key)}</span>
+              <span class="nav-sub">${esc(tTable(def.key).label)}</span>
+            </span>
+            <span class="${countCls}">${cnt}</span>
+          </div>`;
+        });
+      }
+
+      const modes = getModes();
+      const modesOnCount = MODE_DEFS.filter(m => !!modes[m.key]).length;
+      html += `<div class="nav-group-header" style="margin-top:4px;border-top-color:var(--border-soft);" onclick="toggleCollapse('nav_runtime')">
+        <span class="nav-group-header-left"><span class="caret">${caretChar(rtCol)}</span><span>${esc(t("group_runtime"))}</span></span>
+        <span class="nav-count">2</span>
+      </div>`;
+      if (!rtCol) {
+        html += `<div class="nav-item${state.activeView === "runtime_modes" ? " active" : ""}" onclick="switchView('runtime_modes')">
+          <span class="nav-item-label"><span>${esc(t("nav_modes"))}</span></span>
+          <span class="nav-count">${modesOnCount}/${MODE_DEFS.length}</span>
+        </div>`;
+        html += `<div class="nav-item${state.activeView === "debug_console" ? " active" : ""}" onclick="switchView('debug_console')">
+          <span class="nav-item-label"><span>${esc(t("nav_console"))}</span></span>
+          <span class="nav-count">CLI</span>
+        </div>`;
+      }
+      document.getElementById("sidebarNav").innerHTML = html;
+
+      const total = TABLE_DEFS.reduce((acc, def) => acc + getTableRows(def.key).length, 0);
+      const quarCount = (currentData.routes || []).filter(r => r.mode === "quarantined_open").length;
+      const pendCount = (currentData.approvals || []).filter(a => a.status === "pending").length;
+      document.getElementById("sidebarSummaryWrap").innerHTML = `
+        <div class="sidebar-summary-head" onclick="toggleCollapse('nav_summary')">
+          <span class="nav-group-header-left"><span class="caret">${caretChar(sumCol)}</span><span>${esc(t("summary_title"))}</span></span>
+          <span class="mono" style="color:var(--text-muted);font-weight:400;">${sumCol ? total : ""}</span>
+        </div>
+        ${sumCol ? "" : `<div class="sidebar-summary">
+          <span>${esc(t("summary_total"))}</span><strong>${total}</strong>
+          <span>${esc(t("summary_quar"))}</span><strong class="${quarCount > 0 ? "danger" : ""}">${quarCount}</strong>
+          <span>${esc(t("summary_pend"))}</span><strong class="${pendCount > 0 ? "danger" : ""}">${pendCount}</strong>
+        </div>`}
+      `;
+    }
+
+    function updateReadonlyUI() {
+      const ro = isReadOnly();
+      safeSetClass(document.getElementById("readonlyStrip"), "show", ro);
+      safeSetClass(document.getElementById("connDot"), "ro", ro);
+    }
+
+    function updateStatusBarMetrics() {
+      const parts = [];
+      const def = getTableDef(state.activeView);
+      const modes = getModes();
+      if (def) {
+        const filtered = getFilteredRows(def.key);
+        parts.push(`<span>${esc(t("sb_rows", { table: def.key, shown: filtered.length, total: getTableRows(def.key).length }))}</span>`);
+        parts.push(`<span>${esc(t("sb_selected", { n: state.checkedPKs.size }))}</span>`);
+      } else {
+        parts.push(`<span>${esc(state.activeView === "runtime_modes" ? t("sb_view_modes") : t("sb_view_console"))}</span>`);
+      }
+      parts.push(`<span class="status-sep">|</span>`);
+      parts.push(`<span>${esc(t("sb_heal"))}: <span class="${modes.auto_heal ? "mode-on" : "mode-off"}">${modes.auto_heal ? "ON" : "OFF"}</span></span>`);
+      parts.push(`<span>${esc(t("sb_pii"))}: <span class="${modes.pii_redaction ? "mode-on" : "mode-off"}">${modes.pii_redaction ? "ON" : "OFF"}</span></span>`);
+      parts.push(`<span>${esc(t("sb_ro"))}: <span class="${modes.read_only_mode ? "mode-ro" : "mode-off"}">${modes.read_only_mode ? "ON" : "OFF"}</span></span>`);
+      document.getElementById("statusMetrics").innerHTML = parts.join("");
+    }
+
+    function renderAll() {
+      renderStaticText();
+      renderSidebar();
+      const def = getTableDef(state.activeView);
+      if (def) {
+        populateStatusFilter(def);
+        renderTableView();
+      } else if (state.activeView === "runtime_modes") {
+        renderModesView();
+      } else if (state.activeView === "debug_console") {
+        renderConsoleView();
+      }
+      updateReadonlyUI();
+      updateStatusBarMetrics();
+    }
+
+    function switchView(viewKey) {
+      if (state.activeView === "debug_console" && viewKey !== "debug_console") syncConsoleInputsFromDOM();
+      state.activeView = viewKey;
+      state.search = "";
+      state.statusFilter = "";
+      state.checkedPKs.clear();
+      state.inspectorTab = "fields";
+      state.diffBaseHash = "";
+      const si = document.getElementById("searchInput");
+      if (si) si.value = "";
+
+      const tv = document.getElementById("tableView");
+      const mv = document.getElementById("modesView");
+      const cv = document.getElementById("consoleView");
+      if (tv && tv.style) tv.style.display = "none";
+      if (mv && mv.style) mv.style.display = "none";
+      if (cv && cv.style) cv.style.display = "none";
+
+      const def = getTableDef(viewKey);
+      if (def) {
+        if (tv && tv.style) tv.style.display = "flex";
+        const rows = getTableRows(viewKey);
+        state.selectedPK = rows.length > 0 ? String(rows[0][def.pk]) : null;
+      } else if (viewKey === "runtime_modes") {
+        if (mv && mv.style) mv.style.display = "flex";
+      } else if (viewKey === "debug_console") {
+        if (cv && cv.style) cv.style.display = "flex";
+      }
+      renderAll();
+    }
+
+    function populateStatusFilter(def) {
+      const sel = document.getElementById("statusFilter");
+      if (!def.statuses || def.statuses.length === 0) {
+        if (sel.style) sel.style.display = "none";
+        sel.innerHTML = `<option value="">${esc(t("status_all"))}</option>`;
         return;
       }
-      if (approvals.length === 0) {
-        tbody.innerHTML = `<tr><td colspan="5" class="mono" style="color:var(--muted)">暂无人工审批工单</td></tr>`;
+      if (sel.style) sel.style.display = "";
+      sel.innerHTML = `<option value="">${esc(t("status_all"))}</option>` + def.statuses.map(s => `<option value="${esc(s)}">${esc(s)}</option>`).join("");
+      sel.value = state.statusFilter;
+    }
+
+    function onFilterChange() {
+      state.search = document.getElementById("searchInput").value || "";
+      state.statusFilter = document.getElementById("statusFilter").value || "";
+      renderTableView();
+      updateStatusBarMetrics();
+    }
+
+    function getColumns(tableKey) {
+      const ro = isReadOnly() ? " disabled" : "";
+      switch (tableKey) {
+        case "alias_routes":
+          return [
+            { title: "alias_uri", render: r => `<span class="mono"><strong>${esc(r.alias_uri)}</strong></span>` },
+            { title: "primary_hash", render: r => `<span class="mono">${esc(shortHash(r.primary_hash))}</span>` },
+            { title: "candidate_hash", render: r => `<span class="mono">${esc(shortHash(r.candidate_hash))}</span>` },
+            { title: "mode", render: r => renderTag(r.mode) },
+            { title: "canary_weight", render: r => `<span class="mono">${Number(r.canary_weight) || 0}%</span>` },
+            { title: "side_effect", render: r => renderTag(r.side_effect_level) },
+            { title: "updated_at", render: r => `<span class="mono">${esc(fmtTime(r.updated_at))}</span>` },
+            {
+              title: t("col_actions"), ops: true, render: r => {
+                const pk = esc(r.alias_uri);
+                const btns = [];
+                if (r.candidate_hash) btns.push(`<button class="btn-link"${ro} data-pk="${pk}" onclick="event.stopPropagation();promoteRoute(this.dataset.pk)">${esc(t("op_promote"))}</button>`);
+                if (r.mode === "quarantined_open") btns.push(`<button class="btn-link"${ro} data-pk="${pk}" onclick="event.stopPropagation();unquarantineRoute(this.dataset.pk)">${esc(t("op_unquarantine"))}</button>`);
+                if (r.fallback_hash) btns.push(`<button class="btn-link"${ro} data-pk="${pk}" onclick="event.stopPropagation();rollbackRoute(this.dataset.pk)">${esc(t("op_rollback"))}</button>`);
+                btns.push(`<button class="btn-link danger"${ro} data-pk="${pk}" onclick="event.stopPropagation();confirmDeleteSingle('alias_routes',this.dataset.pk)">${esc(t("op_delete"))}</button>`);
+                return btns.join(" ");
+              }
+            }
+          ];
+        case "tool_artifacts":
+          return [
+            { title: "content_hash", render: r => `<span class="mono">${esc(shortHash(r.content_hash))}</span>` },
+            { title: "name", render: r => `<span class="mono"><strong>${esc(r.name)}</strong></span>` },
+            { title: "actor_role", render: r => renderTag(r.actor_role) },
+            { title: "side_effect", render: r => renderTag(r.side_effect_level) },
+            { title: "state", render: r => renderTag(r.state) },
+            { title: "parent_hash", render: r => `<span class="mono">${esc(shortHash(r.parent_hash))}</span>` },
+            { title: "updated_at", render: r => `<span class="mono">${esc(fmtTime(r.updated_at))}</span>` },
+            {
+              title: t("col_actions"), ops: true, render: r => {
+                const pk = esc(r.content_hash);
+                const dep = r.state === "active" ? `<button class="btn-link"${ro} data-pk="${pk}" onclick="event.stopPropagation();deprecateArtifact(this.dataset.pk)">${esc(t("op_deprecate"))}</button> ` : "";
+                return `${dep}<button class="btn-link danger"${ro} data-pk="${pk}" onclick="event.stopPropagation();confirmDeleteSingle('tool_artifacts',this.dataset.pk)">${esc(t("op_delete"))}</button>`;
+              }
+            }
+          ];
+        case "skills":
+          return [
+            { title: "name", render: r => `<span class="mono"><strong>${esc(r.name)}</strong></span>` },
+            { title: "nodes", render: r => `<span class="mono">${(r.nodes || []).length}</span>` },
+            { title: "timeout_ms", render: r => `<span class="mono">${esc(r.timeout_ms || 0)}</span>` },
+            { title: "content_hash", render: r => `<span class="mono">${esc(shortHash(r.content_hash))}</span>` },
+            { title: "description", render: r => esc(r.description || "—") },
+            {
+              title: t("col_actions"), ops: true, render: r => {
+                const pk = esc(r.name);
+                return `<button class="btn-link" data-pk="${pk}" onclick="event.stopPropagation();runSkillQuick(this.dataset.pk)">${esc(t("op_run"))}</button> <button class="btn-link danger"${ro} data-pk="${pk}" onclick="event.stopPropagation();confirmDeleteSingle('skills',this.dataset.pk)">${esc(t("op_delete"))}</button>`;
+              }
+            }
+          ];
+        case "vcr_cassettes":
+          return [
+            { title: "method", render: r => `<span class="tag tag-info">${esc(r.method)}</span>` },
+            { title: "key", render: r => `<span class="mono">${esc(r.key)}</span>` },
+            { title: "tool_name", render: r => `<span class="mono">${esc(r.tool_name || "—")}</span>` },
+            { title: "status", render: r => renderTag(String(r.status_code || "")) },
+            { title: "recorded_at", render: r => `<span class="mono">${esc(fmtTime(r.recorded_at))}</span>` },
+            {
+              title: t("col_actions"), ops: true, render: r => `<button class="btn-link danger"${ro} data-pk="${esc(r.key)}" onclick="event.stopPropagation();confirmDeleteSingle('vcr_cassettes',this.dataset.pk)">${esc(t("op_delete"))}</button>`
+            }
+          ];
+        case "approvals":
+          return [
+            { title: "id", render: r => `<span class="mono"><strong>${esc(r.id)}</strong></span>` },
+            { title: "tool_name", render: r => `<span class="mono">${esc(r.tool_name)}</span>` },
+            { title: "action", render: r => `<span class="mono">${esc(r.action)}</span>` },
+            { title: "status", render: r => renderTag(r.status) },
+            { title: "requested_by", render: r => `<span class="mono">${esc(r.requested_by)}</span>` },
+            { title: "reviewed_by", render: r => `<span class="mono">${esc(r.reviewed_by || "—")}</span>` },
+            { title: "created_at", render: r => `<span class="mono">${esc(fmtTime(r.created_at))}</span>` },
+            {
+              title: t("col_actions"), ops: true, render: r => {
+                const pk = esc(r.id);
+                const pend = r.status === "pending"
+                  ? `<button class="btn-link"${ro} data-pk="${pk}" onclick="event.stopPropagation();resolveApproval(this.dataset.pk,'approve')">${esc(t("op_approve"))}</button> <button class="btn-link danger"${ro} data-pk="${pk}" onclick="event.stopPropagation();resolveApproval(this.dataset.pk,'reject')">${esc(t("op_reject"))}</button> `
+                  : "";
+                return `${pend}<button class="btn-link danger"${ro} data-pk="${pk}" onclick="event.stopPropagation();confirmDeleteSingle('approvals',this.dataset.pk)">${esc(t("op_delete"))}</button>`;
+              }
+            }
+          ];
+        case "incidents_runs":
+          return [
+            { title: "run_id", render: r => `<span class="mono"><strong>${esc(r.run_id)}</strong></span>` },
+            { title: "snapshot_id", render: r => `<span class="mono">${esc(r.snapshot_id || "—")}</span>` },
+            { title: "tool_name", render: r => `<span class="mono">${esc(r.tool_name)}</span>` },
+            { title: "error_type", render: r => `<span class="mono">${esc(r.error_type)}</span>` },
+            { title: "attempts", render: r => `<span class="mono">${r.kind === "run" ? `${r.attempt_count}/3` : "—"}</span>` },
+            { title: "state", render: r => renderTag(r.state) },
+            { title: "updated_at", render: r => `<span class="mono">${esc(fmtTime(r.updated_at))}</span>` },
+            {
+              title: t("col_actions"), ops: true, render: r => `<button class="btn-link danger"${ro} data-pk="${esc(r.pk)}" onclick="event.stopPropagation();confirmDeleteSingle('incidents_runs',this.dataset.pk)">${esc(t("op_delete"))}</button>`
+            }
+          ];
+        case "outbox":
+          return [
+            { title: "event_id", render: r => `<span class="mono"><strong>${esc(r.event_id)}</strong></span>` },
+            { title: "event_type", render: r => `<span class="mono">${esc(r.event_type)}</span>` },
+            { title: "subject", render: r => `<span class="mono">${esc(r.subject || "—")}</span>` },
+            { title: "status", render: r => renderTag(r.status) },
+            { title: "retry_count", render: r => `<span class="mono">${esc(r.retry_count)}</span>` },
+            { title: "created_at", render: r => `<span class="mono">${esc(fmtTime(r.created_at))}</span>` },
+            {
+              title: t("col_actions"), ops: true, render: r => {
+                const pk = esc(r.event_id);
+                const rp = r.status === "dead_letter" ? `<button class="btn-link"${ro} data-pk="${pk}" onclick="event.stopPropagation();replayOutbox(this.dataset.pk)">${esc(t("op_replay"))}</button> ` : "";
+                return `${rp}<button class="btn-link danger"${ro} data-pk="${pk}" onclick="event.stopPropagation();confirmDeleteSingle('outbox',this.dataset.pk)">${esc(t("op_delete"))}</button>`;
+              }
+            }
+          ];
+        case "audit_logs":
+          return [
+            { title: "seq", render: r => `<span class="mono">${esc(r.seq)}</span>` },
+            { title: "timestamp", render: r => `<span class="mono">${esc(fmtTime(r.timestamp))}</span>` },
+            { title: "actor_id", render: r => `<span class="mono">${esc(r.actor_id)}</span>` },
+            { title: "namespace", render: r => `<span class="mono">${esc(r.namespace)}</span>` },
+            { title: "action", render: r => `<span class="mono">${esc(r.action)}</span>` },
+            { title: "resource", render: r => `<span class="mono">${esc(r.resource)}</span>` },
+            { title: "outcome", render: r => renderTag(r.outcome) }
+          ];
+        default:
+          return [];
+      }
+    }
+
+    function renderTableView() {
+      const def = getTableDef(state.activeView);
+      if (!def) return;
+      const allRows = getTableRows(def.key);
+      document.getElementById("tableTitle").textContent = `${def.key} (${allRows.length})`;
+      document.getElementById("tableDesc").textContent = tTable(def.key).desc;
+
+      const isAudit = def.key === "audit_logs";
+      const va = document.getElementById("btnVerifyAudit");
+      const en = document.getElementById("btnExportAuditNDJSON");
+      const ec = document.getElementById("btnExportAuditCSV");
+      if (va && va.style) va.style.display = isAudit ? "" : "none";
+      if (en && en.style) en.style.display = isAudit ? "" : "none";
+      if (ec && ec.style) ec.style.display = isAudit ? "" : "none";
+
+      const btnAdd = document.getElementById("btnAddRecord");
+      if (btnAdd && btnAdd.style) btnAdd.style.display = def.canAdd ? "" : "none";
+      btnAdd.disabled = isReadOnly();
+
+      const rows = getFilteredRows(def.key);
+      const cols = getColumns(def.key);
+      const validChecked = new Set(rows.map(r => String(r[def.pk])));
+      for (const pk of Array.from(state.checkedPKs)) {
+        if (!validChecked.has(pk)) state.checkedPKs.delete(pk);
+      }
+
+      const btnDel = document.getElementById("btnDeleteSelected");
+      if (btnDel && btnDel.style) btnDel.style.display = def.canDelete ? "" : "none";
+      btnDel.textContent = t("btn_del_selected", { n: state.checkedPKs.size });
+      btnDel.disabled = isReadOnly() || state.checkedPKs.size === 0;
+
+      const allChecked = rows.length > 0 && rows.every(r => state.checkedPKs.has(String(r[def.pk])));
+      document.getElementById("gridHead").innerHTML = `<tr>
+        ${def.canDelete ? `<th class="chk-col"><input type="checkbox" ${allChecked ? "checked" : ""} onchange="toggleAllChecks(this.checked)" /></th>` : ""}
+        ${cols.map(c => `<th>${esc(c.title)}</th>`).join("")}
+      </tr>`;
+
+      const authErr = def.key === "approvals" ? authErrors.approvals : (def.key === "vcr_cassettes" ? authErrors.vcr : (def.key === "audit_logs" ? authErrors.audit : ""));
+      if (authErr && rows.length === 0) {
+        document.getElementById("gridBody").innerHTML = `<tr class="empty-row"><td colspan="${cols.length + (def.canDelete ? 1 : 0)}" style="color:var(--amber)">${esc(authErr)}</td></tr>`;
+      } else if (rows.length === 0) {
+        document.getElementById("gridBody").innerHTML = `<tr class="empty-row"><td colspan="${cols.length + (def.canDelete ? 1 : 0)}">${esc(t("empty_rows"))}</td></tr>`;
+      } else {
+        if (!rows.some(r => String(r[def.pk]) === state.selectedPK)) {
+          state.selectedPK = String(rows[0][def.pk]);
+        }
+        document.getElementById("gridBody").innerHTML = rows.map(r => {
+          const pk = String(r[def.pk]);
+          const pkAttr = esc(pk);
+          const sel = pk === state.selectedPK ? " selected" : "";
+          const chk = state.checkedPKs.has(pk) ? "checked" : "";
+          return `<tr class="${sel}" data-pk="${pkAttr}" onclick="selectRow(this.dataset.pk)">
+            ${def.canDelete ? `<td class="chk-col" onclick="event.stopPropagation()"><input type="checkbox" ${chk} data-pk="${pkAttr}" onchange="toggleRowCheck(this.dataset.pk, this.checked)" /></td>` : ""}
+            ${cols.map(c => `<td class="${c.ops ? "ops-col" : ""}">${c.render(r)}</td>`).join("")}
+          </tr>`;
+        }).join("");
+      }
+      renderInspector();
+    }
+
+    function selectRow(pk) {
+      state.selectedPK = pk;
+      if (state.activeView === "tool_artifacts") {
+        const rec = (currentData.artifacts || []).find(r => r.artifact && r.artifact.content_hash === pk);
+        state.diffBaseHash = rec && rec.artifact && rec.artifact.parent_hash ? rec.artifact.parent_hash : "";
+        if (!isFileMode && pk && !attestationCache.has(pk)) {
+          apiFetch("/v1/tools/" + encodeURIComponent(pk)).then(d => {
+            attestationCache.set(pk, d.attestations || []);
+            if (state.activeView === "tool_artifacts" && state.selectedPK === pk && state.inspectorTab === "att") {
+              renderInspector();
+            }
+          }).catch(() => {});
+        }
+      }
+      renderTableView();
+    }
+
+    function toggleRowCheck(pk, checked) {
+      if (checked) state.checkedPKs.add(pk);
+      else state.checkedPKs.delete(pk);
+      const btnDel = document.getElementById("btnDeleteSelected");
+      btnDel.textContent = t("btn_del_selected", { n: state.checkedPKs.size });
+      btnDel.disabled = isReadOnly() || state.checkedPKs.size === 0;
+      updateStatusBarMetrics();
+    }
+
+    function toggleAllChecks(checked) {
+      const def = getTableDef(state.activeView);
+      if (!def) return;
+      const rows = getFilteredRows(def.key);
+      if (checked) rows.forEach(r => state.checkedPKs.add(String(r[def.pk])));
+      else state.checkedPKs.clear();
+      renderTableView();
+      updateStatusBarMetrics();
+    }
+
+    function toggleInspector() {
+      state.inspectorCollapsed = !state.inspectorCollapsed;
+      safeSetClass(document.getElementById("inspector"), "collapsed", state.inspectorCollapsed);
+      document.getElementById("inspectorToggleBtn").textContent = state.inspectorCollapsed ? t("btn_expand") : t("btn_collapse");
+    }
+
+    function setInspectorTab(tab) {
+      state.inspectorTab = tab;
+      if (tab === "att" && state.activeView === "tool_artifacts" && state.selectedPK && !isFileMode && !attestationCache.has(state.selectedPK)) {
+        const pk = state.selectedPK;
+        apiFetch("/v1/tools/" + encodeURIComponent(pk)).then(d => {
+          attestationCache.set(pk, d.attestations || []);
+          if (state.activeView === "tool_artifacts" && state.selectedPK === pk && state.inspectorTab === "att") {
+            renderInspector();
+          }
+        }).catch(() => {});
+      }
+      renderInspector();
+    }
+
+    function renderInspector() {
+      const def = getTableDef(state.activeView);
+      if (!def) return;
+      const tabsEl = document.getElementById("inspectorTabs");
+      const bodyEl = document.getElementById("inspectorBody");
+      const metaEl = document.getElementById("inspectorMetaText");
+
+      const rec = getTableRows(def.key).find(r => String(r[def.pk]) === state.selectedPK);
+      const tabs = [
+        { id: "fields", label: t("insp_fields") },
+        { id: "json", label: t("insp_json") }
+      ];
+      if (def.key === "tool_artifacts") {
+        tabs.push({ id: "diff", label: t("insp_diff") });
+        tabs.push({ id: "att", label: t("insp_att") });
+      }
+      if (def.key === "skills") tabs.push({ id: "dag", label: t("insp_dag") });
+      if (!tabs.some(tb => tb.id === state.inspectorTab)) state.inspectorTab = "fields";
+
+      tabsEl.innerHTML = tabs.map(tb => `<button class="insp-tab${tb.id === state.inspectorTab ? " active" : ""}" onclick="setInspectorTab('${tb.id}')">${esc(tb.label)}</button>`).join("");
+      document.getElementById("inspectorToggleBtn").textContent = state.inspectorCollapsed ? t("btn_expand") : t("btn_collapse");
+
+      if (!rec) {
+        metaEl.textContent = t("insp_none");
+        bodyEl.innerHTML = `<div class="hint-text">${esc(t("insp_hint"))}</div>`;
         return;
       }
-      tbody.innerHTML = approvals.map(ap => {
-        const isPending = ap.status === "pending";
-        const idAttr = esc(ap.id);
+
+      const rawObj = rec._raw || rec;
+      metaEl.textContent = `${def.pk}: ${shortHash(String(rec[def.pk]))}`;
+
+      if (state.inspectorTab === "fields") {
+        const displayObj = def.key === "tool_artifacts"
+          ? Object.assign({}, rec, { _raw: undefined })
+          : (def.key === "incidents_runs" ? { run_id: rec.run_id, snapshot_id: rec.snapshot_id, tool_name: rec.tool_name, alias_uri: rec.alias_uri, error_type: rec.error_type, attempt_count: rec.attempt_count, state: rec.state, last_feedback: rec.last_feedback, updated_at: rec.updated_at, redacted_input: rec.snapshot ? rec.snapshot.input_payload : null, http_exchange: rec.snapshot ? rec.snapshot.http_exchange : null } : rawObj);
+
+        const entries = Object.entries(displayObj).filter(([k, v]) => k !== "_raw" && v !== undefined);
+        let html = `<div class="kv-grid">` + entries.map(([k, v]) => {
+          const valStr = (typeof v === "object" && v !== null) ? JSON.stringify(v) : String(v == null ? "—" : v);
+          return `<div class="kv-k">${esc(k)}</div><div class="kv-v">${esc(valStr)}</div>`;
+        }).join("") + `</div>`;
+
+        if (def.key === "alias_routes") {
+          const dis = isReadOnly() ? " disabled" : "";
+          html += `<div class="inline-edit-box">
+            <strong style="font-size:11.5px;">${esc(t("route_edit_title"))}</strong>
+            <label>mode
+              <select id="editRouteMode" class="ctrl-select"${dis}>
+                ${ROUTE_MODES.map(m => `<option value="${m}"${rec.mode === m ? " selected" : ""}>${m}</option>`).join("")}
+              </select>
+            </label>
+            <label>canary_weight (%)
+              <input id="editRouteWeight" class="ctrl-input" type="number" min="0" max="100" value="${Number(rec.canary_weight) || 0}" style="width:72px"${dis} />
+            </label>
+            <button class="btn btn-primary" data-uri="${esc(rec.alias_uri)}" onclick="saveRouteEdit(this.dataset.uri)"${dis}>${esc(t("btn_save"))}</button>
+          </div>`;
+        }
+        bodyEl.innerHTML = html;
+      } else if (state.inspectorTab === "json") {
+        bodyEl.innerHTML = `<div style="display:flex;justify-content:flex-end;margin-bottom:6px;">
+          <button class="btn btn-sm" onclick="copySelectedJSON()">${esc(t("btn_copy_json"))}</button>
+        </div><div class="code-pane">${esc(JSON.stringify(rawObj, null, 2))}</div>`;
+      } else if (state.inspectorTab === "diff" && def.key === "tool_artifacts") {
+        const arts = currentData.artifacts || [];
+        const tgtRec = rec._raw || {};
+        const tgtArt = tgtRec.artifact || {};
+        if (!state.diffBaseHash || !arts.some(r => r.artifact && r.artifact.content_hash === state.diffBaseHash)) {
+          state.diffBaseHash = tgtArt.parent_hash && arts.some(r => r.artifact && r.artifact.content_hash === tgtArt.parent_hash)
+            ? tgtArt.parent_hash
+            : (tgtArt.content_hash || "");
+        }
+        const baseRec = arts.find(r => r.artifact && r.artifact.content_hash === state.diffBaseHash) || tgtRec;
+        const baseArt = baseRec.artifact || {};
+        const allowSame = canonicalJSON(baseArt.security_manifest || {}) === canonicalJSON(tgtArt.security_manifest || {});
+        const schemaSame = (baseArt.contract && baseArt.contract.schema_fingerprint) === (tgtArt.contract && tgtArt.contract.schema_fingerprint);
+        const ops = computeLineDiff(splitLines(baseArt.payload && baseArt.payload.source_code), splitLines(tgtArt.payload && tgtArt.payload.source_code));
+        const diffHTML = ops.length === 0
+          ? `<div class="diff-row"><span class="diff-ln">—</span><span>(empty)</span></div>`
+          : ops.map(op => {
+              const cls = op.type === "add" ? " diff-add" : (op.type === "del" ? " diff-del" : "");
+              const pfx = op.type === "add" ? "+ " : (op.type === "del" ? "- " : "  ");
+              const lno = `${op.oldLine != null ? op.oldLine : ""}:${op.newLine != null ? op.newLine : ""}`;
+              return `<div class="diff-row${cls}"><span class="diff-ln">${esc(lno)}</span><span>${esc(pfx + op.text)}</span></div>`;
+            }).join("");
+
+        bodyEl.innerHTML = `<div class="diff-toolbar">
+          <span class="mono" style="color:var(--text-secondary);">${esc(t("diff_base"))}</span>
+          <select class="ctrl-select" onchange="state.diffBaseHash=this.value;renderInspector()">
+            ${arts.map(r => {
+              const a = r.artifact || {};
+              return `<option value="${esc(a.content_hash)}"${a.content_hash === baseArt.content_hash ? " selected" : ""}>${esc(a.name)} (${esc(shortHash(a.content_hash))} · ${esc(r.state)})</option>`;
+            }).join("")}
+          </select>
+          <span class="mono" style="color:var(--text-muted);">→ ${esc(t("diff_current"))}: ${esc(shortHash(tgtArt.content_hash))} (${esc(tgtArt.actor_role)})</span>
+        </div>
+        <div class="diff-meta">SecurityManifest: ${allowSame ? "SAME (DUAL-LOCK)" : "CHANGED"} | SchemaFingerprint: ${schemaSame ? "SAME" : "CHANGED"} | SideEffect: ${esc(baseArt.side_effect_level || "—")} -> ${esc(tgtArt.side_effect_level || "—")}</div>
+        <div class="diff-view">${diffHTML}</div>`;
+      } else if (state.inspectorTab === "att" && def.key === "tool_artifacts") {
+        const atts = attestationCache.get(rec.content_hash);
+        if (!atts) {
+          bodyEl.innerHTML = `<div class="hint-text">Loading...</div>`;
+        } else if (atts.length === 0) {
+          bodyEl.innerHTML = `<div class="hint-text">—</div>`;
+        } else {
+          bodyEl.innerHTML = `<table class="data-grid" style="border:1px solid var(--border);">
+            <thead><tr><th>id</th><th>stage</th><th>verdict</th><th>issued_by</th><th>summary</th><th>issued_at</th></tr></thead>
+            <tbody>${atts.map(a => `<tr>
+              <td class="mono">${esc(a.id)}</td>
+              <td class="mono">${esc(a.stage)}</td>
+              <td>${renderTag(a.verdict === "passed" ? "approved" : (a.verdict === "rejected" ? "rejected" : "failed"))}</td>
+              <td class="mono">${esc(a.issued_by)}</td>
+              <td style="white-space:normal;max-width:none;">${esc(a.summary)}</td>
+              <td class="mono">${esc(fmtTime(a.issued_at))}</td>
+            </tr>`).join("")}</tbody>
+          </table>`;
+        }
+      } else if (state.inspectorTab === "dag" && def.key === "skills") {
+        const nodes = rec.nodes || [];
+        const nodesCol = !!state.collapsed.skill_nodes;
+        const dagCol = !!state.collapsed.skill_dag;
+        const nodesCard = `<div class="section-box${nodesCol ? " collapsed" : ""}">
+          <div class="section-head collapsible" onclick="toggleCollapse('skill_nodes')">
+            <span class="section-head-left"><span class="caret">${caretChar(nodesCol)}</span><span>${esc(t("skill_nodes_card"))}</span></span>
+            <span class="section-head-right">${esc(t("skill_nodes_unit", { n: nodes.length }))}</span>
+          </div>
+          <div class="section-body">
+            <table class="data-grid">
+              <thead><tr><th>node_id</th><th>tool_ref</th><th>depends_on</th><th>on_failure</th><th>timeout_ms</th></tr></thead>
+              <tbody>${nodes.map(n => `<tr>
+                <td class="mono"><strong>${esc(n.id)}</strong></td>
+                <td class="mono">${esc(n.tool_ref)}</td>
+                <td class="mono">${esc((n.depends_on || []).join(", ") || "—")}</td>
+                <td>${renderTag(n.on_failure || "fail_fast")}</td>
+                <td class="mono">${esc(n.timeout_ms || 5000)}</td>
+              </tr>`).join("")}</tbody>
+            </table>
+          </div>
+        </div>`;
+        const dagCard = `<div class="section-box${dagCol ? " collapsed" : ""}" style="margin-top:8px;">
+          <div class="section-head collapsible" onclick="toggleCollapse('skill_dag')">
+            <span class="section-head-left"><span class="caret">${caretChar(dagCol)}</span><span>${esc(t("skill_dag_card"))}</span></span>
+            <span class="section-head-right">${esc(dagCol ? t("btn_expand") : t("btn_collapse"))}</span>
+          </div>
+          <div class="section-body">${buildSkillDAGSVG(rec)}</div>
+        </div>`;
+        bodyEl.innerHTML = nodesCard + dagCard;
+      }
+    }
+
+    function renderModeRows(list) {
+      const rt = currentData.runtime || {};
+      const modes = rt.modes || {};
+      const caps = rt.capabilities || {};
+      const ro = isReadOnly();
+      return list.map(m => {
+        const on = !!modes[m.key];
+        const info = tMode(m.key);
+        let disabled = false;
+        let extra = "";
+        if (m.key === "egress_proxy" && !caps.egress_proxy_toggleable) {
+          disabled = true;
+          extra = ` <span class="tag">${esc(t("startup_only_tip"))}</span>`;
+        } else if (m.key === "demo_upstream_v2" && caps.demo_runner_available === false) {
+          disabled = true;
+        } else if (m.key === "demo_force_unsafe" && caps.demo_provider_available === false) {
+          disabled = true;
+        } else if (ro && m.key !== "read_only_mode") {
+          disabled = true;
+        }
         return `<tr>
-          <td class="mono">${esc(ap.id)}</td>
-          <td class="mono">${esc(ap.tool_name)}<br/><span style="color:var(--muted);font-size:11px">${esc(ap.alias_uri || shortHash(ap.target_hash))}</span></td>
-          <td class="mono">${esc(ap.action)}</td>
-          <td><span class="badge b-${esc(ap.status)}">${esc(ap.status)}</span></td>
+          <td class="mono"><strong>${esc(m.key)}</strong></td>
+          <td>${esc(info.label)}${extra}</td>
+          <td>${renderTag(on ? "ON" : "OFF")}</td>
           <td>
-            ${isPending ? `
-              <button class="success" style="padding:3px 8px;font-size:11px" data-id="${idAttr}" onclick="approveItem(this.dataset.id)">批准上线</button>
-              <button class="danger" style="padding:3px 8px;font-size:11px" data-id="${idAttr}" onclick="rejectItem(this.dataset.id)">驳回</button>
-            ` : `<span class="mono" style="color:var(--muted)">${esc(ap.reviewed_by || "—")}</span>`}
+            <label class="switch">
+              <input type="checkbox"${on ? " checked" : ""}${disabled ? " disabled" : ""} onchange="toggleRuntimeMode('${m.key}', this.checked)" />
+              <span class="slider"></span>
+            </label>
           </td>
+          <td><span class="tag">${esc(info.impact)}</span></td>
+          <td style="white-space:normal;max-width:none;color:var(--text-secondary);">${esc(info.desc)}</td>
         </tr>`;
       }).join("");
     }
 
-    async function approveItem(id) {
-      const actionKey = "approval:" + id;
-      if (inFlightActions.has(actionKey)) return;
-      const reviewedBy = (document.getElementById("reviewerInput").value || "human:operator").trim();
-      const comment = (document.getElementById("reviewCommentInput").value || "").trim();
+    function renderModesView() {
+      const rt = currentData.runtime || {};
+      const modes = rt.modes || {};
+      const eng = rt.engine || {};
+      const comps = rt.components || {};
+      const coreDefs = MODE_DEFS.filter(m => m.group === "core");
+      const demoDefs = MODE_DEFS.filter(m => m.group === "demo");
+      const coreOn = coreDefs.filter(m => !!modes[m.key]).length;
+      const demoOn = demoDefs.filter(m => !!modes[m.key]).length;
+
+      const statusItems = [
+        ["storage_driver", eng.storage_driver || "—", "ready", tStatusNote("storage_driver")],
+        ["event_bus_driver", eng.event_bus_driver || "—", "ready", tStatusNote("event_bus_driver")],
+        ["executor_mode", eng.executor_mode || "—", "ready", tStatusNote("executor_mode")],
+        ["llm_provider", eng.llm_provider || "—", "ready", tStatusNote("llm_provider")],
+        ["darwin_lock_driver", eng.darwin_lock_driver || "—", "ready", tStatusNote("darwin_lock_driver")]
+      ];
+      Object.keys(comps).sort().forEach(k => {
+        const val = comps[k];
+        const st = String(val).startsWith("ready") ? "ready" : "stopped";
+        statusItems.push([k, val, st, tStatusNote(k)]);
+      });
+      const readyCount = statusItems.filter(it => it[2] === "ready").length;
+
+      const theadModes = `<thead><tr>
+        <th>${esc(t("col_variable"))}</th>
+        <th>${esc(t("col_name"))}</th>
+        <th>${esc(t("col_state"))}</th>
+        <th>${esc(t("col_switch"))}</th>
+        <th>${esc(t("col_impact"))}</th>
+        <th>${esc(t("col_desc"))}</th>
+      </tr></thead>`;
+
+      const coreCol = !!state.collapsed.modes_core;
+      const demoCol = !!state.collapsed.modes_demo;
+      const statusCol = !!state.collapsed.modes_status;
+
+      document.getElementById("modesContent").innerHTML = `
+        <div class="section-box${coreCol ? " collapsed" : ""}">
+          <div class="section-head collapsible" onclick="toggleCollapse('modes_core')">
+            <span class="section-head-left"><span class="caret">${caretChar(coreCol)}</span><span>${esc(t("modes_core_card"))}</span></span>
+            <span class="section-head-right"><span>${coreOn}/${coreDefs.length} ON</span></span>
+          </div>
+          <div class="section-body"><table class="data-grid">${theadModes}<tbody>${renderModeRows(coreDefs)}</tbody></table></div>
+        </div>
+        <div class="section-box${demoCol ? " collapsed" : ""}">
+          <div class="section-head collapsible" onclick="toggleCollapse('modes_demo')">
+            <span class="section-head-left"><span class="caret">${caretChar(demoCol)}</span><span>${esc(t("modes_demo_card"))}</span></span>
+            <span class="section-head-right"><span>${demoOn}/${demoDefs.length} ON</span></span>
+          </div>
+          <div class="section-body"><table class="data-grid">${theadModes}<tbody>${renderModeRows(demoDefs)}</tbody></table></div>
+        </div>
+        <div class="section-box${statusCol ? " collapsed" : ""}">
+          <div class="section-head collapsible" onclick="toggleCollapse('modes_status')">
+            <span class="section-head-left"><span class="caret">${caretChar(statusCol)}</span><span>${esc(t("modes_status_card"))}</span></span>
+            <span class="section-head-right"><span>${readyCount}/${statusItems.length} ready</span></span>
+          </div>
+          <div class="section-body">
+            <table class="data-grid">
+              <thead><tr><th>${esc(t("col_component"))}</th><th>${esc(t("col_value"))}</th><th>${esc(t("col_state"))}</th><th>${esc(t("col_desc"))}</th></tr></thead>
+              <tbody>${statusItems.map(([k, v, st, note]) => `<tr>
+                <td class="mono"><strong>${esc(k)}</strong></td>
+                <td class="mono">${esc(v)}</td>
+                <td>${renderTag(st)}</td>
+                <td style="color:var(--text-secondary);max-width:none;white-space:normal;">${esc(note)}</td>
+              </tr>`).join("")}</tbody>
+            </table>
+          </div>
+        </div>
+      `;
+    }
+
+    async function toggleRuntimeMode(key, val) {
+      const info = tMode(key);
       if (isFileMode) {
-        const ap = offlineState.approvals.find(a => a.id === id);
-        if (ap && ap.status === "pending") {
-          ap.status = "approved";
-          ap.reviewed_by = reviewedBy;
-          ap.comment = comment;
-          const rt = offlineState.routes.find(r => r.alias_uri === ap.alias_uri);
-          if (rt && ap.target_hash) {
-            if (ap.action === "unquarantine") {
-              rt.primary_hash = ap.target_hash;
-              rt.mode = "direct";
-              rt.candidate_hash = "";
-              rt.canary_weight = 0;
-            } else {
-              rt.candidate_hash = ap.target_hash;
-              rt.mode = "canary";
-              rt.canary_weight = 20;
-            }
-          }
-          offlineState.events.unshift({
-            type: "io.evoregistry.approval.resolved.v1",
-            time: new Date().toISOString(),
-            data: { approval_id: id, status: "approved", reviewed_by: reviewedBy }
-          });
-          render(offlineState);
-          showStatus(`已批准工单 ${id}`, false);
-        }
+        currentData.runtime.modes[key] = !!val;
+        setStatus(t("msg_mode_toggled", { label: info.label, val: val ? t("msg_on") : t("msg_off") }), key === "read_only_mode" && val ? "err" : "ok");
+        renderAll();
         return;
       }
-      inFlightActions.add(actionKey);
       try {
-        await apiFetch(`/v1/approvals/${encodeURIComponent(id)}/approve`, {
+        const body = {};
+        body[key] = !!val;
+        const snap = await apiFetch("/v1/runtime/modes", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ reviewed_by: reviewedBy, comment: comment })
+          body: JSON.stringify(body)
         });
-        showStatus(`已批准审批工单 ${id}`, false);
-        await refreshAll();
+        currentData.runtime = snap;
+        setStatus(t("msg_mode_toggled", { label: info.label, val: val ? t("msg_on") : t("msg_off") }), key === "read_only_mode" && val ? "err" : "ok");
+        renderAll();
       } catch (err) {
-        showStatus("审批失败: " + err.message, true);
-        await refreshAll();
-      } finally {
-        inFlightActions.delete(actionKey);
+        setStatus(err.message, "err");
+        renderModesView();
       }
     }
 
-    async function rejectItem(id) {
-      const actionKey = "approval:" + id;
-      if (inFlightActions.has(actionKey)) return;
-      const reviewedBy = (document.getElementById("reviewerInput").value || "human:operator").trim();
-      const comment = (document.getElementById("reviewCommentInput").value || "").trim();
+    function guardWrite() {
+      if (isReadOnly()) {
+        setStatus(t("msg_ro_blocked"), "err");
+        return false;
+      }
+      return true;
+    }
+
+    async function saveRouteEdit(aliasURI) {
+      if (!guardWrite()) return;
+      const mode = document.getElementById("editRouteMode").value;
+      const weight = Math.max(0, Math.min(100, Number(document.getElementById("editRouteWeight").value) || 0));
       if (isFileMode) {
-        const ap = offlineState.approvals.find(a => a.id === id);
-        if (ap && ap.status === "pending") {
-          ap.status = "rejected";
-          ap.reviewed_by = reviewedBy;
-          ap.comment = comment;
-          render(offlineState);
-          showStatus(`已驳回工单 ${id}`, false);
-        }
+        const rt = currentData.routes.find(r => r.alias_uri === aliasURI);
+        if (rt) { rt.mode = mode; rt.canary_weight = weight; rt.updated_at = new Date().toISOString(); }
+        setStatus(t("msg_route_updated", { uri: aliasURI, mode, w: weight }), "ok");
+        renderAll();
         return;
       }
-      inFlightActions.add(actionKey);
       try {
-        await apiFetch(`/v1/approvals/${encodeURIComponent(id)}/reject`, {
-          method: "POST",
+        await apiFetch("/v1/routes", {
+          method: "PATCH",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ reviewed_by: reviewedBy, comment: comment })
+          body: JSON.stringify({ alias_uri: aliasURI, mode, canary_weight: weight })
         });
-        showStatus(`已驳回审批工单 ${id}`, false);
-        await refreshAll();
-      } catch (err) {
-        showStatus("驳回失败: " + err.message, true);
-        await refreshAll();
-      } finally {
-        inFlightActions.delete(actionKey);
-      }
-    }
-
-    async function unquarantineRoute(aliasURI, targetHash) {
-      const actionKey = "route:" + aliasURI;
-      if (inFlightActions.has(actionKey)) return;
-      const approver = (document.getElementById("reviewerInput").value || "human:operator").trim();
-      const reason = (document.getElementById("reviewCommentInput").value || "manual unquarantine").trim();
-      if (isFileMode) {
-        const rt = offlineState.routes.find(r => r.alias_uri === aliasURI);
-        if (rt) {
-          if (targetHash) rt.primary_hash = targetHash;
-          rt.mode = "direct";
-          rt.candidate_hash = "";
-          rt.canary_weight = 0;
-          offlineState.approvals.forEach(ap => {
-            if (ap.status === "pending" && ap.action === "unquarantine" && ap.alias_uri === aliasURI) {
-              ap.status = "approved";
-              ap.reviewed_by = approver;
-              ap.comment = reason;
-            }
-          });
-          offlineState.events.unshift({
-            type: "io.evoregistry.route.unquarantined.v1",
-            time: new Date().toISOString(),
-            data: { alias_uri: aliasURI, target_hash: targetHash, approver: approver, reason: reason }
-          });
-          render(offlineState);
-          showStatus(`路由 ${aliasURI} 已人工解封`, false);
-        }
-        return;
-      }
-      inFlightActions.add(actionKey);
-      try {
-        await apiFetch("/v1/routes/unquarantine", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ alias_uri: aliasURI, target_hash: targetHash, approver: approver, reason: reason })
-        });
-        showStatus(`路由 ${aliasURI} 已成功人工解封`, false);
-        await refreshAll();
-      } catch (err) {
-        showStatus("人工解封失败: " + err.message, true);
-        await refreshAll();
-      } finally {
-        inFlightActions.delete(actionKey);
-      }
-    }
-
-    async function fetchJSONChecked(url, opts) {
-      const r = await fetch(url, opts);
-      if (!r.ok) {
-        const errData = await r.json().catch(() => ({}));
-        throw new Error(`${url} -> HTTP ${r.status}${errData.error ? ": " + errData.error : ""}`);
-      }
-      return r.json();
-    }
-
-    async function refreshAll() {
-      if (isFileMode) {
-        approvalsAuthError = "";
-        render(offlineState);
-        return;
-      }
-      try {
-        approvalsAuthError = "";
-        const [routes, tools, incidents, events, skills, approvalsResp] = await Promise.all([
-          fetchJSONChecked("/v1/routes"),
-          fetchJSONChecked("/v1/tools"),
-          fetchJSONChecked("/v1/incidents"),
-          fetchJSONChecked("/v1/events"),
-          fetchJSONChecked("/v1/skills").catch(() => ({ skills: [] })),
-          fetch("/v1/approvals", { headers: authHeaders() })
-        ]);
-        let approvals = { approvals: [] };
-        if (approvalsResp.status === 401 || approvalsResp.status === 403) {
-          approvalsAuthError = `需要有效的 Admin Bearer Token 以加载人工审批队列 (HTTP ${approvalsResp.status})`;
-        } else if (!approvalsResp.ok) {
-          approvalsAuthError = `加载人工审批队列失败 (HTTP ${approvalsResp.status})`;
-        } else {
-          approvals = await approvalsResp.json().catch(() => ({ approvals: [] }));
-        }
-        render({
-          routes: routes.routes || [],
-          artifacts: tools.artifacts || [],
-          snapshots: incidents.snapshots || [],
-          runs: incidents.evolution_runs || [],
-          events: events.events || [],
-          skills: skills.skills || [],
-          approvals: approvals.approvals || []
-        });
-      } catch (err) {
-        showStatus("刷新数据失败: " + err.message, true);
-      }
-    }
-
-    async function triggerHeal() {
-      if (isFileMode) {
-        const now = new Date().toISOString();
-        offlineState.artifacts[0].state = "deprecated";
-        offlineState.artifacts.unshift({
-          artifact: {
-            content_hash: "sha256:8f434346648f6b96",
-            parent_hash: "sha256:3a1f9c2b4e5d6a7b",
-            name: "tool:search_financial_report",
-            actor_role: "darwin",
-            side_effect_level: "read_only",
-            security_manifest: { egress_allowlist: ["^https://api\\.sec\\.gov/v1/.*"], forbidden_syscalls: ["eval", "exec"] },
-            contract: { schema_fingerprint: "sha256:schema-v1" },
-            payload: {
-              entrypoint: "main:execute",
-              source_code: "# Auto-healed by EvoRegistry Darwin Worker (attempt 1)\ndef execute(params):\n    url = \"https://api.sec.gov/v1/company/\" + params[\"ticker\"] + \"/financials\"\n    data = resp_json.get(\"data\", {})\n    rev = data.get(\"total_revenue_usd\", data.get(\"annual_revenue\"))\n    return {\"revenue_usd\": rev, \"source_url\": url}\n"
-            }
-          },
-          state: "active"
-        });
-        offlineState.routes[0] = {
-          alias_uri: "tool:search_financial_report@stable",
-          tool_name: "tool:search_financial_report",
-          primary_hash: "sha256:8f434346648f6b96",
-          candidate_hash: "",
-          fallback_hash: "sha256:3a1f9c2b4e5d6a7b",
-          mode: "direct",
-          canary_weight: 0,
-          side_effect_level: "read_only"
-        };
-        offlineState.snapshots.unshift({
-          incident_id: "inc-demo-001",
-          failed_hash: "sha256:3a1f9c2b4e5d6a7b",
-          error_type: "KeyError",
-          input_payload: { ticker: "NVDA", api_key: "<REDACTED_SECRET>" },
-          http_exchange: {
-            request_url: "https://api.sec.gov/v1/company/NVDA/financials",
-            request_headers: { Authorization: "<REDACTED_SECRET>", "X-User-Email": "<REDACTED_PII>" },
-            response_body_sample: '{"status":"ok","data":{"total_revenue_usd":120500000000}}'
-          }
-        });
-        offlineState.runs.unshift({
-          run_id: "run-demo-heal",
-          state: "promoted",
-          attempt_count: 1,
-          candidate_hashes: ["sha256:8f434346648f6b96"]
-        });
-        offlineState.events.unshift(
-          { type: "io.evoregistry.route.promoted.v1", time: now, data: { alias_uri: "tool:search_financial_report@stable", new_primary_hash: "sha256:8f434346648f6b96", mode: "direct" } },
-          { type: "io.evoregistry.artifact.test_passed.v1", time: now, data: { content_hash: "sha256:8f434346648f6b96", replay_incident: "inc-demo-001" } },
-          { type: "io.evoregistry.artifact.audit_passed.v1", time: now, data: { content_hash: "sha256:8f434346648f6b96", checks: ["dual_lock", "forbidden_syscalls", "static_egress_allowlist"] } },
-          { type: "io.evoregistry.telemetry.sla_breached.v1", time: now, data: { failed_hash: "sha256:3a1f9c2b4e5d6a7b", success_rate: 0.25 } }
-        );
-        render(offlineState);
-        return;
-      }
-      try {
-        await apiFetch("/v1/demo/trigger-evolution", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ mode: "heal" })
-        });
-        await refreshAll();
-      } catch (err) {
-        showStatus("触发自愈演示失败: " + err.message, true);
-      }
-    }
-
-    async function triggerQuarantine() {
-      if (isFileMode) {
-        const now = new Date().toISOString();
-        offlineState.artifacts.unshift({
-          artifact: {
-            content_hash: "sha256:bad3333333333333",
-            parent_hash: "sha256:3a1f9c2b4e5d6a7b",
-            name: "tool:search_financial_report",
-            actor_role: "darwin",
-            side_effect_level: "read_only",
-            payload: { entrypoint: "main:execute", source_code: "# unsafe attempt 3\ndef execute(params):\n    return eval('1+1')\n" }
-          },
-          state: "audit_rejected"
-        });
-        offlineState.routes[0].mode = "quarantined_open";
-        offlineState.runs.unshift({
-          run_id: "run-demo-quarantine",
-          state: "quarantined",
-          attempt_count: 3,
-          last_feedback: "forbidden call detected in source_code: eval("
-        });
-        offlineState.events.unshift(
-          { type: "io.evoregistry.evolution.quarantined.v1", time: now, data: { attempt_count: 3, reason: "continuous 3 audit rejections -> manual takeover" } },
-          { type: "io.evoregistry.artifact.audit_rejected.v1", time: now, data: { violations: ["forbidden call detected in source_code: \"eval(\""] } }
-        );
-        render(offlineState);
-        return;
-      }
-      try {
-        await apiFetch("/v1/demo/trigger-evolution", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ mode: "quarantine" })
-        });
-        await refreshAll();
-      } catch (err) {
-        showStatus("触发熔断演示失败: " + err.message, true);
-      }
+        setStatus(t("msg_route_updated", { uri: aliasURI, mode, w: weight }), "ok");
+        await refreshAll(true);
+      } catch (err) { setStatus(err.message, "err"); }
     }
 
     async function promoteRoute(aliasURI) {
-      const actionKey = "route:" + aliasURI;
-      if (inFlightActions.has(actionKey)) return;
-      if (isFileMode) {
-        const rt = offlineState.routes.find(r => r.alias_uri === aliasURI);
-        if (rt && rt.candidate_hash) {
-          rt.fallback_hash = rt.primary_hash;
-          rt.primary_hash = rt.candidate_hash;
-          rt.candidate_hash = "";
-          rt.mode = "direct";
-          rt.canary_weight = 0;
-          offlineState.events.unshift({
-            type: "io.evoregistry.route.promoted.v1",
-            time: new Date().toISOString(),
-            data: { alias_uri: aliasURI, new_primary_hash: rt.primary_hash, mode: "direct" }
-          });
-          render(offlineState);
-          showStatus(`路由 ${aliasURI} 已离线晋升`, false);
-        }
-        return;
-      }
-      inFlightActions.add(actionKey);
+      if (!guardWrite()) return;
+      if (isFileMode) return;
       try {
-        await apiFetch("/v1/routes/promote", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ alias_uri: aliasURI })
-        });
-        await refreshAll();
-      } catch (err) {
-        showStatus("晋升失败: " + err.message, true);
-        await refreshAll();
-      } finally {
-        inFlightActions.delete(actionKey);
-      }
+        await apiFetch("/v1/routes/promote", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ alias_uri: aliasURI }) });
+        setStatus(t("msg_route_promoted", { uri: aliasURI }), "ok");
+        await refreshAll(true);
+      } catch (err) { setStatus(err.message, "err"); }
     }
 
     async function rollbackRoute(aliasURI) {
-      const actionKey = "route:" + aliasURI;
-      if (inFlightActions.has(actionKey)) return;
+      if (!guardWrite()) return;
+      if (isFileMode) return;
+      try {
+        await apiFetch("/v1/routes/rollback", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ alias_uri: aliasURI, reason: "manual console rollback" }) });
+        setStatus(t("msg_route_rollback", { uri: aliasURI }), "ok");
+        await refreshAll(true);
+      } catch (err) { setStatus(err.message, "err"); }
+    }
+
+    async function unquarantineRoute(aliasURI) {
+      if (!guardWrite()) return;
+      if (isFileMode) return;
+      try {
+        await apiFetch("/v1/routes/unquarantine", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ alias_uri: aliasURI, approver: "human:operator", reason: "console unquarantine" }) });
+        setStatus(t("msg_route_unq", { uri: aliasURI }), "ok");
+        await refreshAll(true);
+      } catch (err) { setStatus(err.message, "err"); }
+    }
+
+    async function deprecateArtifact(hash) {
+      if (!guardWrite()) return;
       if (isFileMode) {
-        const rt = offlineState.routes.find(r => r.alias_uri === aliasURI);
-        if (rt) {
-          rt.mode = "direct";
-          rt.candidate_hash = "";
-          rt.canary_weight = 0;
-        }
-        render(offlineState);
+        const rec = currentData.artifacts.find(r => r.artifact && r.artifact.content_hash === hash);
+        if (rec) rec.state = "deprecated";
+        setStatus(t("msg_art_deprecated", { hash: shortHash(hash) }), "ok");
+        renderAll();
         return;
       }
-      inFlightActions.add(actionKey);
       try {
-        await apiFetch("/v1/routes/rollback", {
+        await apiFetch("/v1/tools/" + encodeURIComponent(hash) + "/deprecate", { method: "POST" });
+        setStatus(t("msg_art_deprecated", { hash: shortHash(hash) }), "ok");
+        await refreshAll(true);
+      } catch (err) { setStatus(err.message, "err"); }
+    }
+
+    async function resolveApproval(id, action) {
+      if (!guardWrite()) return;
+      if (isFileMode) return;
+      try {
+        await apiFetch(`/v1/approvals/${encodeURIComponent(id)}/${action}`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ alias_uri: aliasURI, reason: "manual console rollback" })
+          body: JSON.stringify({ reviewed_by: "human:operator", comment: "via console" })
         });
-        await refreshAll();
-      } catch (err) {
-        showStatus("回滚失败: " + err.message, true);
-        await refreshAll();
-      } finally {
-        inFlightActions.delete(actionKey);
+        setStatus(t("msg_ap_resolved", { id, status: action === "approve" ? "approved" : "rejected" }), "ok");
+        await refreshAll(true);
+      } catch (err) { setStatus(err.message, "err"); }
+    }
+
+    async function replayOutbox(id) {
+      if (!guardWrite()) return;
+      if (isFileMode) return;
+      try {
+        await apiFetch(`/v1/outbox/${encodeURIComponent(id)}/replay`, { method: "POST" });
+        setStatus(t("msg_outbox_replayed", { id }), "ok");
+        await refreshAll(true);
+      } catch (err) { setStatus(err.message, "err"); }
+    }
+
+    async function deleteOneBackend(tableKey, pk) {
+      if (isFileMode) {
+        if (tableKey === "alias_routes") currentData.routes = currentData.routes.filter(r => r.alias_uri !== pk);
+        else if (tableKey === "tool_artifacts") currentData.artifacts = currentData.artifacts.filter(r => r.artifact.content_hash !== pk);
+        else if (tableKey === "skills") currentData.skills = currentData.skills.filter(r => r.name !== pk);
+        else if (tableKey === "vcr_cassettes") currentData.vcr = currentData.vcr.filter(r => r.key !== pk);
+        else if (tableKey === "approvals") currentData.approvals = currentData.approvals.filter(r => r.id !== pk);
+        else if (tableKey === "outbox") currentData.outbox = currentData.outbox.filter(r => r.event.id !== pk);
+        return;
+      }
+      switch (tableKey) {
+        case "alias_routes":
+          return apiFetch("/v1/routes?alias_uri=" + encodeURIComponent(pk), { method: "DELETE" });
+        case "tool_artifacts":
+          return apiFetch("/v1/tools/" + encodeURIComponent(pk), { method: "DELETE" });
+        case "skills":
+          return apiFetch("/v1/skills/" + encodeURIComponent(pk), { method: "DELETE" });
+        case "vcr_cassettes":
+          return apiFetch("/v1/vcr?key=" + encodeURIComponent(pk), { method: "DELETE" });
+        case "approvals":
+          return apiFetch("/v1/approvals/" + encodeURIComponent(pk), { method: "DELETE" });
+        case "incidents_runs":
+          if (pk.startsWith("run:")) {
+            return apiFetch("/v1/incidents/runs/" + encodeURIComponent(pk.slice(4)) + "?delete_snapshot=true", { method: "DELETE" });
+          }
+          return apiFetch("/v1/incidents/snapshots/" + encodeURIComponent(pk.slice(5)), { method: "DELETE" });
+        case "outbox":
+          return apiFetch("/v1/outbox/" + encodeURIComponent(pk), { method: "DELETE" });
       }
     }
 
-    refreshAll();
+    function confirmDeleteSingle(tableKey, pk) {
+      if (!guardWrite()) return;
+      const hint = tableKey === "tool_artifacts"
+        ? t("del_artifact_hint")
+        : (tableKey === "incidents_runs" ? t("del_incident_hint") : t("del_confirm_hint"));
+      openConfirmModal(
+        t("del_single_title", { table: tableKey }),
+        t("del_single_msg", { pk }),
+        hint,
+        async () => {
+          try {
+            await deleteOneBackend(tableKey, pk);
+            state.checkedPKs.delete(pk);
+            if (state.selectedPK === pk) state.selectedPK = null;
+            setStatus(t("msg_deleted", { n: 1, table: tableKey }), "ok");
+            if (isFileMode) renderAll(); else await refreshAll(true);
+          } catch (err) {
+            setStatus(err.message, "err");
+          }
+        }
+      );
+    }
+
+    function deleteSelected() {
+      if (!guardWrite()) return;
+      const def = getTableDef(state.activeView);
+      if (!def || !def.canDelete || state.checkedPKs.size === 0) return;
+      const targets = Array.from(state.checkedPKs);
+      openConfirmModal(
+        t("del_batch_title", { table: def.key }),
+        t("del_batch_msg", { n: targets.length }),
+        t("del_batch_hint"),
+        async () => {
+          let ok = 0, fail = 0, lastErr = "";
+          for (const pk of targets) {
+            try {
+              await deleteOneBackend(def.key, pk);
+              state.checkedPKs.delete(pk);
+              ok++;
+            } catch (e) {
+              fail++;
+              lastErr = e.message;
+            }
+          }
+          if (fail === 0) setStatus(t("msg_deleted", { n: ok, table: def.key }), "ok");
+          else setStatus(t("msg_deleted_partial", { ok, fail, err: lastErr }), "err");
+          if (isFileMode) renderAll(); else await refreshAll(true);
+        }
+      );
+    }
+
+    function openConfirmModal(title, msg, sub, onOk) {
+      document.getElementById("confirmTitle").textContent = title;
+      document.getElementById("confirmMessage").textContent = msg;
+      document.getElementById("confirmSub").textContent = sub || "";
+      state.pendingConfirm = onOk;
+      safeSetClass(document.getElementById("confirmModal"), "open", true);
+    }
+    function executeConfirm() {
+      const fn = state.pendingConfirm;
+      state.pendingConfirm = null;
+      closeModal("confirmModal");
+      if (fn) fn();
+    }
+    function closeModal(id) {
+      safeSetClass(document.getElementById(id), "open", false);
+    }
+
+    function openAddModal() {
+      if (!guardWrite()) return;
+      const def = getTableDef(state.activeView);
+      if (!def || !def.canAdd) return;
+      document.getElementById("addModalTitle").textContent = t("add_modal_title", { table: def.key });
+      const bodyEl = document.getElementById("addModalBody");
+      if (def.key === "alias_routes") {
+        const firstHash = (currentData.artifacts[0] && currentData.artifacts[0].artifact && currentData.artifacts[0].artifact.content_hash) || "";
+        bodyEl.innerHTML = `
+          <div class="form-row"><label>alias_uri</label><input id="fAlias" class="ctrl-input" value="tool:search_financial_report@canary" /></div>
+          <div class="form-row"><label>primary_hash</label><select id="fHash" class="ctrl-select">${(currentData.artifacts || []).map(r => {
+            const a = r.artifact || {};
+            return `<option value="${esc(a.content_hash)}"${a.content_hash === firstHash ? " selected" : ""}>${esc(a.name)} (${esc(shortHash(a.content_hash))})</option>`;
+          }).join("")}</select></div>
+          <div class="form-row"><label>mode</label><select id="fMode" class="ctrl-select">${ROUTE_MODES.map(m => `<option value="${m}">${m}</option>`).join("")}</select></div>
+          <div class="form-row"><label>canary_weight</label><input id="fWeight" class="ctrl-input" type="number" min="0" max="100" value="0" /></div>
+        `;
+      } else if (def.key === "vcr_cassettes") {
+        bodyEl.innerHTML = `
+          <div class="form-row"><label>method</label><select id="fMethod" class="ctrl-select"><option>GET</option><option>POST</option><option>PUT</option><option>DELETE</option></select></div>
+          <div class="form-row"><label>url</label><input id="fUrl" class="ctrl-input" value="https://api.example.com/v1/ping" /></div>
+          <div class="form-row"><label>tool_name</label><input id="fTool" class="ctrl-input" value="tool:search_financial_report" /></div>
+          <div class="form-row"><label>status_code</label><input id="fStatus" class="ctrl-input" type="number" value="200" /></div>
+          <div class="form-row"><label>response</label><textarea id="fResp" class="ctrl-textarea" rows="3">{"ok":true}</textarea></div>
+        `;
+      } else if (def.key === "skills") {
+        const defaultRef = (currentData.routes[0] && currentData.routes[0].alias_uri) || "tool:search_financial_report@stable";
+        bodyEl.innerHTML = `
+          <div class="form-row"><label>name</label><input id="fName" class="ctrl-input" value="skill:custom_pipeline" /></div>
+          <div class="form-row"><label>description</label><input id="fDesc" class="ctrl-input" value="Custom Skill DAG" /></div>
+          <div class="form-row"><label>timeout_ms</label><input id="fTimeout" class="ctrl-input" type="number" value="5000" /></div>
+          <div class="form-row"><label>first_tool_ref</label><input id="fRef" class="ctrl-input" value="${esc(defaultRef)}" /></div>
+        `;
+      }
+      safeSetClass(document.getElementById("addModal"), "open", true);
+    }
+
+    async function submitAddModal() {
+      const def = getTableDef(state.activeView);
+      if (!def) return;
+      try {
+        if (def.key === "alias_routes") {
+          const aliasURI = document.getElementById("fAlias").value.trim();
+          const primaryHash = document.getElementById("fHash").value.trim();
+          const mode = document.getElementById("fMode").value;
+          const weight = Math.max(0, Math.min(100, Number(document.getElementById("fWeight").value) || 0));
+          if (!aliasURI || !primaryHash) return;
+          if (!isFileMode) {
+            await apiFetch("/v1/routes", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ alias_uri: aliasURI, primary_hash: primaryHash, mode, canary_weight: weight }) });
+          } else {
+            currentData.routes.unshift({ alias_uri: aliasURI, tool_name: aliasURI.split("@")[0], primary_hash: primaryHash, mode, canary_weight: weight, side_effect_level: "read_only", updated_at: new Date().toISOString() });
+          }
+          state.selectedPK = aliasURI;
+          setStatus(t("msg_added", { table: def.key, pk: aliasURI }), "ok");
+        } else if (def.key === "vcr_cassettes") {
+          const method = document.getElementById("fMethod").value;
+          const url = document.getElementById("fUrl").value.trim();
+          const toolName = document.getElementById("fTool").value.trim();
+          const statusCode = Number(document.getElementById("fStatus").value) || 200;
+          const respText = document.getElementById("fResp").value || "";
+          if (!url) return;
+          const key = `${method} ${url}`;
+          const b64 = (typeof btoa === "function") ? btoa(unescape(encodeURIComponent(respText))) : "";
+          if (!isFileMode) {
+            await apiFetch("/v1/vcr", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ key, method, url, tool_name: toolName, status_code: statusCode, response_body_b64: b64 }) });
+          } else {
+            currentData.vcr.unshift({ key, method, url, tool_name: toolName, status_code: statusCode, response_body_b64: b64, recorded_at: new Date().toISOString() });
+          }
+          state.selectedPK = key;
+          setStatus(t("msg_added", { table: def.key, pk: key }), "ok");
+        } else if (def.key === "skills") {
+          const name = document.getElementById("fName").value.trim();
+          const desc = document.getElementById("fDesc").value.trim();
+          const timeoutMS = Number(document.getElementById("fTimeout").value) || 5000;
+          const ref = document.getElementById("fRef").value.trim();
+          if (!name || !ref) return;
+          const sk = { name, description: desc, timeout_ms: timeoutMS, nodes: [{ id: "step_1", tool_ref: ref, timeout_ms: timeoutMS, on_failure: "fail_fast" }] };
+          if (!isFileMode) {
+            await apiFetch("/v1/skills", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(sk) });
+          } else {
+            currentData.skills.unshift(sk);
+          }
+          state.selectedPK = name;
+          setStatus(t("msg_added", { table: def.key, pk: name }), "ok");
+        }
+        closeModal("addModal");
+        if (isFileMode) renderAll(); else await refreshAll(true);
+      } catch (err) {
+        setStatus(err.message, "err");
+      }
+    }
+
+    async function verifyAuditChain() {
+      if (isFileMode) return;
+      try {
+        const res = await apiFetch("/v1/audit/verify");
+        if (res.verified) setStatus(t("msg_audit_ok"), "ok");
+        else setStatus(t("msg_audit_bad", { seq: res.broken_at_seq }), "err");
+      } catch (err) { setStatus(err.message, "err"); }
+    }
+
+    async function exportAuditFile(format) {
+      if (isFileMode) return;
+      try {
+        const resp = await fetch("/v1/audit/export?format=" + encodeURIComponent(format), { headers: authHeaders() });
+        if (!resp.ok) throw new Error("HTTP " + resp.status);
+        const blob = await resp.blob();
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = "evoregistry-audit." + (format === "csv" ? "csv" : "ndjson");
+        a.click();
+        URL.revokeObjectURL(url);
+        setStatus(`Exported audit logs (${format})`, "ok");
+      } catch (err) { setStatus(err.message, "err"); }
+    }
+
+    function exportCurrentJSON() {
+      const def = getTableDef(state.activeView);
+      if (!def) return;
+      const data = getFilteredRows(def.key).map(r => r._raw || r);
+      const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `${def.key}.json`;
+      a.click();
+      URL.revokeObjectURL(url);
+      setStatus(t("msg_exported", { n: data.length, table: def.key }), "ok");
+    }
+
+    function copySelectedJSON() {
+      const def = getTableDef(state.activeView);
+      if (!def) return;
+      const rec = getTableRows(def.key).find(r => String(r[def.pk]) === state.selectedPK);
+      if (!rec) return;
+      const text = JSON.stringify(rec._raw || rec, null, 2);
+      if (typeof navigator !== "undefined" && navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(() => setStatus(t("msg_copied"), "ok"), () => setStatus(t("msg_copy_fail"), "err"));
+      } else {
+        setStatus(t("msg_copy_fail"), "err");
+      }
+    }
+
+    function syncConsoleInputsFromDOM() {
+      const el = document.getElementById("consoleInput");
+      if (el) state.consoleBody = el.value;
+    }
+
+    function renderConsoleView() {
+      const reqCol = !!state.collapsed.console_req;
+      const resCol = !!state.collapsed.console_res;
+      const metaText = state.consoleExecMeta || t("console_not_run");
+      const outText = state.consoleOutput !== "" ? state.consoleOutput : t("console_empty_hint");
+      document.getElementById("consoleContent").innerHTML = `
+        <div class="section-box${reqCol ? " collapsed" : ""}">
+          <div class="section-head collapsible" onclick="toggleCollapse('console_req')">
+            <span class="section-head-left"><span class="caret">${caretChar(reqCol)}</span><span>${esc(t("console_req_card"))} — <span class="mono" style="font-weight:400;">${esc(state.consoleTarget)}</span></span></span>
+            <span class="section-head-right">${esc(t("console_shortcut"))}</span>
+          </div>
+          <div class="section-body" style="padding:8px;">
+            <textarea id="consoleInput" class="ctrl-textarea" rows="8" onkeydown="handleConsoleKeydown(event)">${esc(state.consoleBody)}</textarea>
+          </div>
+        </div>
+        <div class="section-box console-res-box${resCol ? " collapsed" : ""}">
+          <div class="section-head collapsible" onclick="toggleCollapse('console_res')">
+            <span class="section-head-left"><span class="caret">${caretChar(resCol)}</span><span>${esc(t("console_res_card"))}</span></span>
+            <span class="section-head-right">${esc(metaText)}</span>
+          </div>
+          <div class="section-body" style="padding:8px;">
+            <div id="consoleOutput" class="code-pane" style="flex:1;min-height:130px;">${esc(outText)}</div>
+          </div>
+        </div>
+      `;
+    }
+
+    function loadConsolePreset(key) {
+      const p = CONSOLE_PRESETS[key];
+      if (!p) return;
+      state.consolePreset = key;
+      state.consoleMethod = p.method;
+      state.consoleURL = p.url;
+      state.consoleTarget = p.target;
+      state.consoleBody = p.body;
+      state.collapsed.console_req = false;
+      renderConsoleView();
+    }
+
+    function runSkillQuick(name) {
+      state.consoleMethod = "POST";
+      state.consoleURL = `/v1/skills/${encodeURIComponent(name)}/execute`;
+      state.consoleTarget = `POST /v1/skills/${name}/execute`;
+      state.consoleBody = JSON.stringify({ ticker: "NVDA", year: 2025 }, null, 2);
+      state.collapsed.console_req = false;
+      state.collapsed.console_res = false;
+      switchView("debug_console");
+      runConsoleCommand();
+    }
+
+    function handleConsoleKeydown(e) {
+      if ((e.ctrlKey || e.metaKey) && e.key === "Enter") { e.preventDefault(); runConsoleCommand(); }
+    }
+
+    async function runConsoleCommand() {
+      syncConsoleInputsFromDOM();
+      const t0 = (typeof performance !== "undefined" && performance.now) ? performance.now() : Date.now();
+      const raw = (state.consoleBody || "").trim() || "{}";
+      let parsed;
+      try {
+        parsed = JSON.parse(raw);
+      } catch (e) {
+        state.consoleExecMeta = t("console_parse_err");
+        state.consoleOutput = "JSON parse error: " + e.message;
+        state.collapsed.console_res = false;
+        renderConsoleView();
+        setStatus(t("msg_json_err"), "err");
+        return;
+      }
+
+      if (isFileMode) {
+        const ms = 2;
+        state.consoleExecMeta = `200 OK · ${ms} ms (offline)`;
+        state.consoleOutput = JSON.stringify({ simulated: true, target: state.consoleTarget, request: parsed }, null, 2);
+        state.collapsed.console_res = false;
+        renderConsoleView();
+        setStatus(t("msg_exec_ok", { ms }), "ok");
+        return;
+      }
+
+      try {
+        const opts = { method: state.consoleMethod, headers: authHeaders() };
+        if (state.consoleMethod !== "GET" && state.consoleMethod !== "HEAD") {
+          opts.headers["Content-Type"] = "application/json";
+          opts.body = JSON.stringify(parsed);
+        }
+        const resp = await fetch(state.consoleURL, opts);
+        const text = await resp.text();
+        let pretty = text;
+        try { pretty = JSON.stringify(JSON.parse(text), null, 2); } catch (_) {}
+        const t1 = (typeof performance !== "undefined" && performance.now) ? performance.now() : Date.now();
+        const ms = Math.max(1, Math.round(t1 - t0));
+        state.consoleExecMeta = `HTTP ${resp.status} · ${ms} ms`;
+        state.consoleOutput = pretty;
+        state.collapsed.console_res = false;
+        renderConsoleView();
+        setStatus(t("msg_exec_ok", { ms }), resp.ok ? "ok" : "err");
+        if (state.consoleURL === "/v1/demo/trigger-evolution") await refreshAll(true);
+      } catch (err) {
+        state.consoleExecMeta = "ERR";
+        state.consoleOutput = err.message;
+        state.collapsed.console_res = false;
+        renderConsoleView();
+        setStatus(err.message, "err");
+      }
+    }
+
+    function clearConsoleOutput() {
+      syncConsoleInputsFromDOM();
+      state.consoleOutput = " ";
+      state.consoleExecMeta = t("console_cleared");
+      renderConsoleView();
+    }
+
+    function toggleTheme() {
+      state.theme = state.theme === "light" ? "dark" : "light";
+      safeSetStorage("er_theme", state.theme);
+      renderStaticText();
+      if (state.activeView === "skills" && state.inspectorTab === "dag") renderInspector();
+      setStatus(t("msg_theme_switched", { theme: state.theme === "light" ? t("theme_light") : t("theme_dark") }), "ok");
+    }
+
+    function setAutoRefresh(sec) {
+      if (state.autoRefreshTimer) { clearInterval(state.autoRefreshTimer); state.autoRefreshTimer = null; }
+      const n = Number(sec) || 0;
+      if (n > 0) {
+        state.autoRefreshTimer = setInterval(() => refreshAll(true), n * 1000);
+        setStatus(t("msg_auto_on", { s: n }), "ok");
+      } else {
+        setStatus(t("msg_auto_off"));
+      }
+    }
+
+    async function fetchOptAuth(url, errKey, resLabel) {
+      try {
+        const resp = await fetch(url, { headers: authHeaders() });
+        if (resp.status === 401 || resp.status === 403) {
+          authErrors[errKey] = t("msg_auth_required", { res: resLabel, code: resp.status });
+          return null;
+        }
+        if (!resp.ok) {
+          authErrors[errKey] = `${url} -> HTTP ${resp.status}`;
+          return null;
+        }
+        authErrors[errKey] = "";
+        return await resp.json().catch(() => null);
+      } catch (e) {
+        authErrors[errKey] = e.message;
+        return null;
+      }
+    }
+
+    async function refreshAll(silent) {
+      if (isFileMode) {
+        renderAll();
+        if (!silent) setStatus(t("msg_refreshed"), "ok");
+        return;
+      }
+      try {
+        const [health, runtime, routes, tools, skills, incidents, outbox, approvals, vcr, audit] = await Promise.all([
+          apiFetch("/v1/health"),
+          apiFetch("/v1/runtime/modes"),
+          apiFetch("/v1/routes"),
+          apiFetch("/v1/tools"),
+          apiFetch("/v1/skills").catch(() => ({ skills: [] })),
+          apiFetch("/v1/incidents"),
+          apiFetch("/v1/outbox").catch(() => ({ records: [] })),
+          fetchOptAuth("/v1/approvals", "approvals", "approvals"),
+          fetchOptAuth("/v1/vcr", "vcr", "vcr_cassettes"),
+          fetchOptAuth("/v1/audit/logs", "audit", "audit_logs")
+        ]);
+        currentData = {
+          health,
+          runtime,
+          routes: routes.routes || [],
+          artifacts: tools.artifacts || [],
+          skills: skills.skills || [],
+          snapshots: incidents.snapshots || [],
+          runs: incidents.evolution_runs || [],
+          outbox: outbox.records || [],
+          approvals: approvals ? (approvals.approvals || []) : [],
+          vcr: vcr ? (vcr.cassettes || []) : [],
+          auditLogs: audit ? (audit.entries || []) : []
+        };
+        attestationCache.clear();
+        renderAll();
+        if (!silent) setStatus(t("msg_refreshed"), "ok");
+      } catch (err) {
+        setStatus(t("msg_refresh_err", { err: err.message }), "err");
+      }
+    }
+
+    switchView("alias_routes");
+    if (!isFileMode) {
+      refreshAll(true);
+    }
   </script>
 </body>
 </html>

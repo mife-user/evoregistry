@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -188,7 +189,7 @@ func TestHTTPConsoleAndMCPEndpoints(t *testing.T) {
 	rec1 := httptest.NewRecorder()
 	req1 := httptest.NewRequest(http.MethodGet, "/", nil)
 	handler.ServeHTTP(rec1, req1)
-	if rec1.Code != http.StatusOK || !strings.Contains(rec1.Body.String(), "EvoRegistry v4.0") {
+	if rec1.Code != http.StatusOK || !strings.Contains(rec1.Body.String(), "EvoRegistry Manager") {
 		t.Fatalf("console GET / failed: status=%d", rec1.Code)
 	}
 
@@ -1446,9 +1447,9 @@ func TestEmbeddedConsoleZeroExternalDepsAndSyntax(t *testing.T) {
 		}
 	}
 
-	for _, marker := range []string{"diffSection", "computeLineDiff", "dagSection", "renderSkillDAG", "approvalSection", "unquarantineRoute", "approveItem"} {
+	for _, marker := range []string{"computeLineDiff", "buildSkillDAGSVG", "setLang", "toggleCollapse", "toggleRuntimeMode", "saveRouteEdit", "confirmDeleteSingle", "runConsoleCommand"} {
 		if !strings.Contains(html, marker) {
-			t.Fatalf("console index.html missing expected P3-05 feature marker %q", marker)
+			t.Fatalf("console index.html missing expected marker %q", marker)
 		}
 	}
 
@@ -1468,23 +1469,27 @@ func TestEmbeddedConsoleZeroExternalDepsAndSyntax(t *testing.T) {
 			}
 		}
 
-		// 轻量运行时单测：验证 esc / computeLineDiff / 环状 DAG & 原型链键名安全性
+		// 轻量运行时单测：验证 esc / computeLineDiff / 环状 DAG & 原型链键名安全性 / 中英文切换 / 卡片折叠
 		runtimeHarness := `
 const assert = require("assert");
 const elements = new Map();
 function makeEl(id) {
   return {
     id, value: "", textContent: "", innerHTML: "", className: "",
+    style: {}, title: "", placeholder: "", disabled: false,
+    classList: { toggle() {}, add() {}, remove() {} },
     scrollIntoView() {}
   };
 }
 global.document = {
+  documentElement: { lang: "zh-CN", setAttribute() {} },
+  title: "",
   getElementById(id) {
     if (!elements.has(id)) elements.set(id, makeEl(id));
     return elements.get(id);
   }
 };
-global.window = { location: { protocol: "file:" } };
+global.window = { location: { protocol: "file:", host: "local" } };
 ` + matches[0][1] + `
 assert.strictEqual(esc("<script>'\"&"), "&lt;script&gt;&#39;&quot;&amp;");
 const diffOps = computeLineDiff(["a", "b", "c"], ["a", "x", "c", "d"]);
@@ -1492,21 +1497,25 @@ assert.strictEqual(diffOps.filter(o => o.type === "del").length, 1);
 assert.strictEqual(diffOps.filter(o => o.type === "add").length, 2);
 assert.deepStrictEqual(computeLineDiff([], []), []);
 
-// 原型链键名 + 环依赖 + 缺失依赖
-currentData = {
-  skills: [{
-    name: "cycle-skill",
-    nodes: [
-      { id: "toString", tool_ref: "tool:a@stable", depends_on: ["constructor", "missing_node"] },
-      { id: "constructor", tool_ref: "tool:b@stable", depends_on: ["toString"] }
-    ]
-  }]
-};
-elements.get("skillSelect").value = "cycle-skill";
-renderSkillDAG();
-const canvasHTML = elements.get("dagCanvas").innerHTML;
-assert(canvasHTML.includes("检测到环状依赖"), "expected cycle warning in SVG canvas");
-assert(canvasHTML.includes("missing_node"), "expected missing dependency warning in SVG canvas");
+const dagHTML = buildSkillDAGSVG({
+  name: "cycle-skill",
+  nodes: [
+    { id: "toString", tool_ref: "tool:a@stable", depends_on: ["constructor", "missing_node"] },
+    { id: "constructor", tool_ref: "tool:b@stable", depends_on: ["toString"] }
+  ]
+});
+assert(dagHTML.includes("cycle detected"), "expected cycle warning in SVG");
+assert(dagHTML.includes("missing_node"), "expected missing dependency warning in SVG");
+
+setLang("en");
+assert.strictEqual(state.lang, "en");
+assert.strictEqual(elements.get("modesViewTitle").textContent, "Modes & Flags");
+setLang("zh");
+assert.strictEqual(elements.get("modesViewTitle").textContent, "模式与开关");
+
+const before = state.collapsed.modes_demo;
+toggleCollapse("modes_demo");
+assert.strictEqual(state.collapsed.modes_demo, !before);
 `
 		tmpRun := filepath.Join(tmpDir, "console_runtime_test.js")
 		if err := os.WriteFile(tmpRun, []byte(runtimeHarness), 0o600); err != nil {
@@ -1515,5 +1524,121 @@ assert(canvasHTML.includes("missing_node"), "expected missing dependency warning
 		if out, err := exec.Command(nodeBin, tmpRun).CombinedOutput(); err != nil {
 			t.Fatalf("console JS runtime unit check failed: %v\n%s", err, string(out))
 		}
+	}
+}
+
+func TestConsoleManagementAPIsAndRuntimeModes(t *testing.T) {
+	application, err := NewAllInOne(config.DefaultDevConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer application.Close(context.Background())
+	h := application.Handler()
+
+	doReq := func(method, path, body string) *httptest.ResponseRecorder {
+		var rBody *bytes.Buffer
+		if body != "" {
+			rBody = bytes.NewBufferString(body)
+		} else {
+			rBody = &bytes.Buffer{}
+		}
+		req := httptest.NewRequest(method, path, rBody)
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. 查询种子制品哈希
+	arts := application.Ledger.ListArtifacts()
+	if len(arts) == 0 {
+		t.Fatal("expected seeded artifact")
+	}
+	seedHash := arts[0].Artifact.ContentHash
+
+	// 2. 新增路由 -> PATCH 模式与权重 -> 被引用制品删除返回 409 -> 删除路由 -> 未引用检查
+	rAdd := doReq(http.MethodPost, "/v1/routes", fmt.Sprintf(`{"alias_uri":"tool:search_financial_report@canary","primary_hash":%q,"mode":"direct"}`, seedHash))
+	if rAdd.Code != http.StatusCreated {
+		t.Fatalf("POST /v1/routes failed: %d %s", rAdd.Code, rAdd.Body.String())
+	}
+	rPatch := doReq(http.MethodPatch, "/v1/routes", `{"alias_uri":"tool:search_financial_report@canary","mode":"canary_split","canary_weight":35}`)
+	if rPatch.Code != http.StatusOK || !strings.Contains(rPatch.Body.String(), `"canary_weight":35`) {
+		t.Fatalf("PATCH /v1/routes failed: %d %s", rPatch.Code, rPatch.Body.String())
+	}
+	rDelRef := doReq(http.MethodDelete, "/v1/tools/"+seedHash, "")
+	if rDelRef.Code != http.StatusConflict {
+		t.Fatalf("expected 409 deleting referenced artifact, got %d %s", rDelRef.Code, rDelRef.Body.String())
+	}
+	rDelRt := doReq(http.MethodDelete, "/v1/routes?alias_uri=tool:search_financial_report@canary", "")
+	if rDelRt.Code != http.StatusOK {
+		t.Fatalf("DELETE /v1/routes failed: %d %s", rDelRt.Code, rDelRt.Body.String())
+	}
+
+	// 3. 提交未引用制品 -> 废弃 -> 物理删除
+	rNewArt := doReq(http.MethodPost, "/v1/tools", `{"name":"tool:temp_calc","actor_role":"human","created_by":"human:dev","side_effect_level":"read_only","payload":{"entrypoint":"main:execute","source_code":"def execute(p): return {}"}}`)
+	if rNewArt.Code != http.StatusCreated {
+		t.Fatalf("POST /v1/tools failed: %d %s", rNewArt.Code, rNewArt.Body.String())
+	}
+	var artRec store.ArtifactRecord
+	_ = json.Unmarshal(rNewArt.Body.Bytes(), &artRec)
+	tmpHash := artRec.Artifact.ContentHash
+	if rDelTmp := doReq(http.MethodDelete, "/v1/tools/"+tmpHash, ""); rDelTmp.Code != http.StatusOK {
+		t.Fatalf("DELETE unreferenced artifact failed: %d %s", rDelTmp.Code, rDelTmp.Body.String())
+	}
+	if rDep := doReq(http.MethodPost, "/v1/tools/"+seedHash+"/deprecate", ""); rDep.Code != http.StatusOK || !strings.Contains(rDep.Body.String(), `"deprecated"`) {
+		t.Fatalf("POST deprecate failed: %d %s", rDep.Code, rDep.Body.String())
+	}
+
+	// 4. Skill / Approval / Incident / Outbox 删除
+	if rSk := doReq(http.MethodPost, "/v1/skills", `{"name":"skill:tmp","nodes":[{"id":"s1","tool_ref":"tool:search_financial_report@stable"}]}`); rSk.Code != http.StatusCreated {
+		t.Fatalf("POST /v1/skills failed: %d %s", rSk.Code, rSk.Body.String())
+	}
+	if rDelSk := doReq(http.MethodDelete, "/v1/skills/skill:tmp", ""); rDelSk.Code != http.StatusOK {
+		t.Fatalf("DELETE /v1/skills failed: %d %s", rDelSk.Code, rDelSk.Body.String())
+	}
+	_ = application.Store.PutApproval(v1.ApprovalRequest{ID: "apr-t1", ToolName: "tool:x", Status: "pending"})
+	if rDelAp := doReq(http.MethodDelete, "/v1/approvals/apr-t1", ""); rDelAp.Code != http.StatusOK {
+		t.Fatalf("DELETE /v1/approvals failed: %d %s", rDelAp.Code, rDelAp.Body.String())
+	}
+	_ = application.Store.PutSnapshot(v1.ForensicSnapshot{IncidentID: "inc-t1", ToolName: "tool:x"})
+	_ = application.Store.PutEvolutionRun(v1.EvolutionRun{RunID: "run-t1", ToolName: "tool:x", SnapshotID: "inc-t1", State: "open"})
+	if rDelRun := doReq(http.MethodDelete, "/v1/incidents/runs/run-t1?delete_snapshot=true", ""); rDelRun.Code != http.StatusOK {
+		t.Fatalf("DELETE /v1/incidents/runs failed: %d %s", rDelRun.Code, rDelRun.Body.String())
+	}
+	if _, ok := application.Store.GetSnapshot("inc-t1"); ok {
+		t.Fatal("expected linked snapshot deleted")
+	}
+	if ob := application.Store.ListOutbox(); len(ob) > 0 {
+		if rDelOb := doReq(http.MethodDelete, "/v1/outbox/"+ob[0].Event.ID, ""); rDelOb.Code != http.StatusOK {
+			t.Fatalf("DELETE /v1/outbox failed: %d %s", rDelOb.Code, rDelOb.Body.String())
+		}
+	}
+
+	// 5. 运行时模式热切换 + read_only_mode 返回 423 Locked + 拒绝热切 egress_proxy
+	rModes := doReq(http.MethodGet, "/v1/runtime/modes", "")
+	if rModes.Code != http.StatusOK || !strings.Contains(rModes.Body.String(), `"storage_driver"`) {
+		t.Fatalf("GET /v1/runtime/modes failed: %d %s", rModes.Code, rModes.Body.String())
+	}
+	rEgress := doReq(http.MethodPost, "/v1/runtime/modes", `{"egress_proxy":true}`)
+	if rEgress.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 toggling egress_proxy, got %d %s", rEgress.Code, rEgress.Body.String())
+	}
+	rToggle := doReq(http.MethodPost, "/v1/runtime/modes", `{"auto_heal":false,"pii_redaction":false,"read_only_mode":true,"outbox_relay":false,"policy_live_delivery":true,"demo_upstream_v2":true,"demo_force_unsafe":true}`)
+	if rToggle.Code != http.StatusOK {
+		t.Fatalf("POST /v1/runtime/modes failed: %d %s", rToggle.Code, rToggle.Body.String())
+	}
+	if application.Darwin.AutoHealEnabled() || application.Telemetry.PIIRedactionEnabled() || !application.ReadOnlyMode() ||
+		application.OutboxRelay.Running() || !application.Policy.LiveDeliveryEnabled() || !application.Runner.UpstreamSchemaV2Mode() || !application.Provider.ForceUnsafe() {
+		t.Fatalf("runtime modes did not apply properly: %s", rToggle.Body.String())
+	}
+	rLocked := doReq(http.MethodPost, "/v1/routes", fmt.Sprintf(`{"alias_uri":"tool:x@stable","primary_hash":%q}`, seedHash))
+	if rLocked.Code != http.StatusLocked {
+		t.Fatalf("expected 423 Locked under read_only_mode, got %d %s", rLocked.Code, rLocked.Body.String())
+	}
+	rUnlock := doReq(http.MethodPost, "/v1/runtime/modes", `{"read_only_mode":false,"outbox_relay":true}`)
+	if rUnlock.Code != http.StatusOK || application.ReadOnlyMode() || !application.OutboxRelay.Running() {
+		t.Fatalf("expected read_only_mode disabled & outbox_relay restarted: %d %s", rUnlock.Code, rUnlock.Body.String())
 	}
 }

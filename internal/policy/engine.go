@@ -125,6 +125,20 @@ func (e *Engine) SetDeliveryConfig(cfg DeliveryConfig) {
 	e.sharedTransport = newPolicyTransport(cfg.AllowPrivateIPs)
 }
 
+// LiveDeliveryEnabled 返回策略引擎当前是否允许真实出向 HTTP Webhook 投递。
+func (e *Engine) LiveDeliveryEnabled() bool {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.deliveryCfg.LiveDelivery
+}
+
+// SetLiveDeliveryEnabled 运行时热切换策略引擎 Webhook 实时出向投递开关。
+func (e *Engine) SetLiveDeliveryEnabled(enabled bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.deliveryCfg.LiveDelivery = enabled
+}
+
 func (e *Engine) nowUTC() time.Time {
 	if e.now != nil {
 		return e.now().UTC()

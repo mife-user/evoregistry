@@ -1118,3 +1118,69 @@ func (s *SQLStore) ListApprovals() []v1.ApprovalRequest {
 	}
 	return out
 }
+
+func (s *SQLStore) DeleteArtifact(contentHash string) error {
+	if strings.TrimSpace(contentHash) == "" {
+		return nil
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.Exec(s.rebind(`DELETE FROM attestations WHERE content_hash = ?`), contentHash); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(s.rebind(`DELETE FROM artifacts WHERE content_hash = ?`), contentHash); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *SQLStore) DeleteRoute(aliasURI string) error {
+	if strings.TrimSpace(aliasURI) == "" {
+		return nil
+	}
+	_, err := s.db.Exec(s.rebind(`DELETE FROM alias_routes WHERE alias_uri = ?`), aliasURI)
+	return err
+}
+
+func (s *SQLStore) DeleteSkill(name string) error {
+	if strings.TrimSpace(name) == "" {
+		return nil
+	}
+	_, err := s.db.Exec(s.rebind(`DELETE FROM skills WHERE name = ?`), name)
+	return err
+}
+
+func (s *SQLStore) DeleteSnapshot(incidentID string) error {
+	if strings.TrimSpace(incidentID) == "" {
+		return nil
+	}
+	_, err := s.db.Exec(s.rebind(`DELETE FROM forensic_snapshots WHERE incident_id = ?`), incidentID)
+	return err
+}
+
+func (s *SQLStore) DeleteEvolutionRun(runID string) error {
+	if strings.TrimSpace(runID) == "" {
+		return nil
+	}
+	_, err := s.db.Exec(s.rebind(`DELETE FROM evolution_runs WHERE run_id = ?`), runID)
+	return err
+}
+
+func (s *SQLStore) DeleteApproval(id string) error {
+	if strings.TrimSpace(id) == "" {
+		return nil
+	}
+	_, err := s.db.Exec(s.rebind(`DELETE FROM approvals WHERE id = ?`), id)
+	return err
+}
+
+func (s *SQLStore) DeleteOutbox(eventID string) error {
+	if strings.TrimSpace(eventID) == "" {
+		return nil
+	}
+	_, err := s.db.Exec(s.rebind(`DELETE FROM outbox_events WHERE event_id = ?`), eventID)
+	return err
+}

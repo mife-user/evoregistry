@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/evoregistry/evoregistry/internal/alias"
@@ -52,6 +53,13 @@ func (p *DeterministicRepairProvider) SetForceUnsafe(enabled bool) {
 	p.forceUnsafe = enabled
 }
 
+// ForceUnsafe 返回当前是否启用强制违规补丁模式。
+func (p *DeterministicRepairProvider) ForceUnsafe() bool {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.forceUnsafe
+}
+
 func (p *DeterministicRepairProvider) Name() string { return "darwin-worker:deterministic-local" }
 
 func (p *DeterministicRepairProvider) GeneratePatch(_ context.Context, req RepairRequest) (string, error) {
@@ -89,10 +97,11 @@ type Worker struct {
 	router      *alias.Router
 	bus         events.EventBus
 	locker      Locker
-	leases      map[string]LockLease
-	budget      *BudgetGuard
-	cooldown    time.Duration
-	maxAttempts int
+	leases           map[string]LockLease
+	budget           *BudgetGuard
+	cooldown         time.Duration
+	maxAttempts      int
+	autoHealDisabled atomic.Bool
 }
 
 func NewWorker(provider LLMProvider, st store.Store, led *ledger.Service, rt *alias.Router, bus events.EventBus) *Worker {
@@ -154,8 +163,21 @@ func (w *Worker) RegisterSubscriptions(bus events.EventBus) {
 	bus.Subscribe(cloudevents.EventRoutePromoted, w.HandleRoutePromoted)
 }
 
+// SetAutoHealEnabled 运行时热切换是否自动消费 SLA 降级事件并启动自愈演化任务。
+func (w *Worker) SetAutoHealEnabled(enabled bool) {
+	w.autoHealDisabled.Store(!enabled)
+}
+
+// AutoHealEnabled 返回当前自动自愈模式是否开启（默认 true）。
+func (w *Worker) AutoHealEnabled() bool {
+	return !w.autoHealDisabled.Load()
+}
+
 // HandleSLABreached 消费降级事件：先抢占 (tool+parent+error_sig) 演化互斥锁防并发风暴，再启动第 1 次修复尝试。
 func (w *Worker) HandleSLABreached(ctx context.Context, evt cloudevents.Event) error {
+	if !w.AutoHealEnabled() {
+		return nil
+	}
 	toolName, _ := evt.Data["tool_name"].(string)
 	aliasURI, _ := evt.Data["alias_uri"].(string)
 	parentHash, _ := evt.Data["failed_hash"].(string)

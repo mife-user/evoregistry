@@ -307,3 +307,47 @@ func TestEmbeddedStoreAutoCompactAndConcurrentRace(t *testing.T) {
 		t.Fatalf("expected 8 artifacts persisted across auto-compaction, got %d", len(arts))
 	}
 }
+
+func TestEmbeddedStoreDeleteAndRecover(t *testing.T) {
+	dataDir := t.TempDir()
+	st, err := NewEmbeddedStore(EmbeddedConfig{DataDir: dataDir, DisableFsync: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	evt := cloudevents.NewEvent(cloudevents.EventArtifactDraftCreated, "test", "sha256:e1", nil)
+	if err := st.PutArtifact(ArtifactRecord{
+		Artifact: v1.ToolArtifact{ContentHash: "sha256:e1", Name: "tool:edel", CreatedAt: time.Now().UTC()},
+		State:    model.ArtifactPendingAudit,
+	}, &evt); err != nil {
+		t.Fatal(err)
+	}
+	_ = st.PutRoute(v1.AliasRoute{AliasURI: "tool:edel@stable", ToolName: "tool:edel", PrimaryHash: "sha256:e1", Mode: "direct"})
+	_ = st.PutSkill(v1.SkillSpec{Name: "skill:edel", ContentHash: "sha256:esk", Nodes: []v1.SkillNode{{ID: "n1", ToolRef: "tool:edel@stable"}}})
+	_ = st.PutSnapshot(v1.ForensicSnapshot{IncidentID: "inc-edel", ToolName: "tool:edel", FailedHash: "sha256:e1"})
+	_ = st.PutEvolutionRun(v1.EvolutionRun{RunID: "run-edel", ToolName: "tool:edel", SnapshotID: "inc-edel", State: "open"})
+	_ = st.PutApproval(v1.ApprovalRequest{ID: "apr-edel", ToolName: "tool:edel", Status: "pending"})
+
+	for _, fn := range []func() error{
+		func() error { return st.DeleteArtifact("sha256:e1") },
+		func() error { return st.DeleteRoute("tool:edel@stable") },
+		func() error { return st.DeleteSkill("skill:edel") },
+		func() error { return st.DeleteSnapshot("inc-edel") },
+		func() error { return st.DeleteEvolutionRun("run-edel") },
+		func() error { return st.DeleteApproval("apr-edel") },
+		func() error { return st.DeleteOutbox(evt.ID) },
+	} {
+		if err := fn(); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	reloaded, err := NewEmbeddedStore(EmbeddedConfig{DataDir: dataDir, DisableFsync: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(reloaded.ListArtifacts()) != 0 || len(reloaded.ListRoutes()) != 0 || len(reloaded.ListSkills()) != 0 ||
+		len(reloaded.ListSnapshots()) != 0 || len(reloaded.ListEvolutionRuns()) != 0 || len(reloaded.ListApprovals()) != 0 ||
+		len(reloaded.ListOutbox()) != 0 {
+		t.Fatalf("expected all deleted records absent after embedded store recovery")
+	}
+}

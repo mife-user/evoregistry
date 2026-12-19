@@ -17,8 +17,10 @@ import (
 	"github.com/evoregistry/evoregistry/internal/darwin"
 	"github.com/evoregistry/evoregistry/internal/mcp"
 	"github.com/evoregistry/evoregistry/internal/model"
+	"github.com/evoregistry/evoregistry/internal/store"
 	"github.com/evoregistry/evoregistry/internal/telemetry"
 	v1 "github.com/evoregistry/evoregistry/pkg/api/v1"
+	"github.com/evoregistry/evoregistry/pkg/cloudevents"
 )
 
 type meshTransport struct {
@@ -385,5 +387,68 @@ func TestClusterFailClosedTrailingJSONAndRemoteStoreErrorIsolation(t *testing.T)
 	decAfter, err := router.Resolve("tool:demo@stable")
 	if err != nil || decAfter.TargetHash != "sha256:v1" {
 		t.Fatalf("expected router to keep healthy snapshot when RemoteStore returns 503, got dec=%+v err=%v", decAfter, err)
+	}
+}
+
+func TestRemoteStoreDeleteEndpoints(t *testing.T) {
+	coreSvc, err := NewCoreService(CoreServiceConfig{
+		Config:        config.DefaultDevConfig(),
+		InternalToken: "tok-del",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer coreSvc.Close(context.Background())
+
+	mesh := newMeshTransport()
+	mesh.register("core.del", coreSvc.Handler())
+	rs := NewRemoteStore("http://core.del", "tok-del", &http.Client{Timeout: 2 * time.Second, Transport: mesh})
+
+	evt := cloudevents.NewEvent(cloudevents.EventArtifactDraftCreated, "test", "sha256:rd1", nil)
+	if err := coreSvc.Store.PutArtifact(store.ArtifactRecord{
+		Artifact: v1.ToolArtifact{ContentHash: "sha256:rd1", Name: "tool:rdel", CreatedAt: time.Now().UTC()},
+		State:    model.ArtifactPendingAudit,
+	}, &evt); err != nil {
+		t.Fatal(err)
+	}
+	_ = rs.PutRoute(v1.AliasRoute{AliasURI: "tool:rdel@stable", ToolName: "tool:rdel", PrimaryHash: "sha256:rd1", Mode: "direct"})
+	_ = rs.PutSkill(v1.SkillSpec{Name: "skill:rdel", ContentHash: "sha256:rsk", Nodes: []v1.SkillNode{{ID: "n1", ToolRef: "tool:rdel@stable"}}})
+	_ = rs.PutSnapshot(v1.ForensicSnapshot{IncidentID: "inc-rdel", ToolName: "tool:rdel", FailedHash: "sha256:rd1"})
+	_ = rs.PutEvolutionRun(v1.EvolutionRun{RunID: "run-rdel", ToolName: "tool:rdel", SnapshotID: "inc-rdel", State: "open"})
+	_ = rs.PutApproval(v1.ApprovalRequest{ID: "apr-rdel", ToolName: "tool:rdel", Status: "pending"})
+
+	for _, fn := range []func() error{
+		func() error { return rs.DeleteArtifact("sha256:rd1") },
+		func() error { return rs.DeleteRoute("tool:rdel@stable") },
+		func() error { return rs.DeleteSkill("skill:rdel") },
+		func() error { return rs.DeleteSnapshot("inc-rdel") },
+		func() error { return rs.DeleteEvolutionRun("run-rdel") },
+		func() error { return rs.DeleteApproval("apr-rdel") },
+		func() error { return rs.DeleteOutbox(evt.ID) },
+	} {
+		if err := fn(); err != nil {
+			t.Fatalf("RemoteStore delete failed: %v", err)
+		}
+	}
+	if _, ok := coreSvc.Store.GetArtifact("sha256:rd1"); ok {
+		t.Fatal("expected artifact deleted via RemoteStore")
+	}
+	if _, ok := coreSvc.Store.GetRoute("tool:rdel@stable"); ok {
+		t.Fatal("expected route deleted via RemoteStore")
+	}
+	if _, ok := coreSvc.Store.GetSkill("skill:rdel"); ok {
+		t.Fatal("expected skill deleted via RemoteStore")
+	}
+	if _, ok := coreSvc.Store.GetSnapshot("inc-rdel"); ok {
+		t.Fatal("expected snapshot deleted via RemoteStore")
+	}
+	if _, ok := coreSvc.Store.GetEvolutionRun("run-rdel"); ok {
+		t.Fatal("expected run deleted via RemoteStore")
+	}
+	if _, ok := coreSvc.Store.GetApproval("apr-rdel"); ok {
+		t.Fatal("expected approval deleted via RemoteStore")
+	}
+	if _, ok := coreSvc.Store.GetOutbox(evt.ID); ok {
+		t.Fatal("expected outbox deleted via RemoteStore")
 	}
 }

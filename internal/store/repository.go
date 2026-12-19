@@ -43,28 +43,34 @@ type Store interface {
 	PutArtifact(rec ArtifactRecord, outbox *cloudevents.Event) error
 	GetArtifact(contentHash string) (ArtifactRecord, bool)
 	ListArtifacts() []ArtifactRecord
+	DeleteArtifact(contentHash string) error
 	UpdateArtifactState(contentHash string, to model.ArtifactState, att *v1.Attestation, outbox *cloudevents.Event) (ArtifactRecord, error)
 	ListAttestations(contentHash string) []v1.Attestation
 
 	PutRoute(route v1.AliasRoute) error
 	GetRoute(aliasURI string) (v1.AliasRoute, bool)
 	ListRoutes() []v1.AliasRoute
+	DeleteRoute(aliasURI string) error
 
 	PutSnapshot(snap v1.ForensicSnapshot) error
 	GetSnapshot(incidentID string) (v1.ForensicSnapshot, bool)
 	LatestSnapshotForHash(failedHash string) (v1.ForensicSnapshot, bool)
 	ListSnapshots() []v1.ForensicSnapshot
+	DeleteSnapshot(incidentID string) error
 
 	PutEvolutionRun(run v1.EvolutionRun) error
 	GetEvolutionRun(runID string) (v1.EvolutionRun, bool)
 	ListEvolutionRuns() []v1.EvolutionRun
+	DeleteEvolutionRun(runID string) error
 
 	PutSkill(skill v1.SkillSpec) error
 	GetSkill(name string) (v1.SkillSpec, bool)
 	ListSkills() []v1.SkillSpec
+	DeleteSkill(name string) error
 
 	ListOutbox() []OutboxRecord
 	GetOutbox(eventID string) (OutboxRecord, bool)
+	DeleteOutbox(eventID string) error
 	ListPendingOutbox(now time.Time) []OutboxRecord
 	TryClaimOutbox(eventID string, ttl time.Duration) bool
 	ReleaseOutboxClaim(eventID string)
@@ -80,4 +86,5 @@ type Store interface {
 	PutApproval(req v1.ApprovalRequest) error
 	GetApproval(id string) (v1.ApprovalRequest, bool)
 	ListApprovals() []v1.ApprovalRequest
+	DeleteApproval(id string) error
 }

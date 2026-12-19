@@ -434,6 +434,62 @@ func (s *RemoteStore) ListApprovals() []v1.ApprovalRequest {
 	return resp.Approvals
 }
 
+func (s *RemoteStore) DeleteArtifact(contentHash string) error {
+	if strings.TrimSpace(contentHash) == "" {
+		return nil
+	}
+	_, _, err := s.caller.doJSON(context.Background(), http.MethodDelete, "/v1/internal/store/artifacts/"+url.PathEscape(contentHash), nil, nil)
+	return err
+}
+
+func (s *RemoteStore) DeleteRoute(aliasURI string) error {
+	if strings.TrimSpace(aliasURI) == "" {
+		return nil
+	}
+	_, _, err := s.caller.doJSON(context.Background(), http.MethodDelete, "/v1/internal/store/routes/by-uri?alias_uri="+url.QueryEscape(aliasURI), nil, nil)
+	return err
+}
+
+func (s *RemoteStore) DeleteSkill(name string) error {
+	if strings.TrimSpace(name) == "" {
+		return nil
+	}
+	_, _, err := s.caller.doJSON(context.Background(), http.MethodDelete, "/v1/internal/store/skills/"+url.PathEscape(name), nil, nil)
+	return err
+}
+
+func (s *RemoteStore) DeleteSnapshot(incidentID string) error {
+	if strings.TrimSpace(incidentID) == "" {
+		return nil
+	}
+	_, _, err := s.caller.doJSON(context.Background(), http.MethodDelete, "/v1/internal/store/snapshots/"+url.PathEscape(incidentID), nil, nil)
+	return err
+}
+
+func (s *RemoteStore) DeleteEvolutionRun(runID string) error {
+	if strings.TrimSpace(runID) == "" {
+		return nil
+	}
+	_, _, err := s.caller.doJSON(context.Background(), http.MethodDelete, "/v1/internal/store/runs/"+url.PathEscape(runID), nil, nil)
+	return err
+}
+
+func (s *RemoteStore) DeleteApproval(id string) error {
+	if strings.TrimSpace(id) == "" {
+		return nil
+	}
+	_, _, err := s.caller.doJSON(context.Background(), http.MethodDelete, "/v1/internal/store/approvals/"+url.PathEscape(id), nil, nil)
+	return err
+}
+
+func (s *RemoteStore) DeleteOutbox(eventID string) error {
+	if strings.TrimSpace(eventID) == "" {
+		return nil
+	}
+	_, _, err := s.caller.doJSON(context.Background(), http.MethodDelete, "/v1/internal/store/outbox/"+url.PathEscape(eventID), nil, nil)
+	return err
+}
+
 // RemoteEventBus 通过 Core Webhook 订阅与远程发布实现微服务间 events.EventBus。
 type RemoteEventBus struct {
 	caller       httpCaller

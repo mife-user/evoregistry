@@ -19,6 +19,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/evoregistry/evoregistry/internal/netsec"
 	"github.com/evoregistry/evoregistry/pkg/cloudevents"
 )
 
@@ -87,28 +88,7 @@ func NewWebhookBus(cfg WebhookConfig) (*WebhookBus, error) {
 		tr := http.DefaultTransport.(*http.Transport).Clone()
 		if cfg.BlockPrivateIPs || cfg.BlockLinkLocal {
 			dialer := &net.Dialer{Timeout: defaultWebhookExpiry}
-			tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
-				host, port, err := net.SplitHostPort(addr)
-				if err != nil {
-					return nil, err
-				}
-				ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
-				if err != nil {
-					return nil, err
-				}
-				for _, ip := range ips {
-					if cfg.BlockPrivateIPs && isBlockedWebhookIP(ip.IP) {
-						return nil, fmt.Errorf("ssrf guard blocked private/link-local ip %s", ip.IP.String())
-					}
-					if cfg.BlockLinkLocal && (ip.IP.IsLinkLocalUnicast() || ip.IP.IsLinkLocalMulticast() || ip.IP.IsUnspecified()) {
-						return nil, fmt.Errorf("ssrf guard blocked link-local ip %s", ip.IP.String())
-					}
-				}
-				if len(ips) == 0 {
-					return nil, fmt.Errorf("no addresses resolved for %q", host)
-				}
-				return dialer.DialContext(ctx, network, net.JoinHostPort(ips[0].IP.String(), port))
-			}
+			tr.DialContext = netsec.NewSafeDialContextWithLookup(dialer, !cfg.BlockPrivateIPs, cfg.BlockLinkLocal, nil)
 		}
 		client = &http.Client{
 			Timeout:   defaultWebhookExpiry,
@@ -496,7 +476,7 @@ func newNodeID() string {
 }
 
 func isBlockedWebhookIP(ip net.IP) bool {
-	return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast()
+	return netsec.IsDisallowedIP(ip)
 }
 
 func writeHTTPJSON(w http.ResponseWriter, status int, payload any) {

@@ -318,7 +318,7 @@ func NewAllInOneWithDeps(cfg config.Config, customStore store.Store, customBus e
 		if egressAddr == "" {
 			egressAddr = "127.0.0.1:0"
 		}
-		egressProxy = egress.NewTransparentProxy(vcr)
+		egressProxy = egress.NewTransparentProxy(vcr, egress.WithAllowPrivateIPs(strings.EqualFold(strings.TrimSpace(cfg.Mode), "dev")))
 		if err := egressProxy.Start(egressAddr); err != nil {
 			cleanupDeps()
 			return nil, fmt.Errorf("start egress proxy on %s: %w", egressAddr, err)

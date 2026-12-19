@@ -271,8 +271,8 @@ flowchart TB
 
 ### Wave 1：零信任网络安全、沙盒隔离与多租户 RBAC 封堵（最高优先级）
 
-- [ ] **H1-01** `⏳ 待启动`：抽取纯 Go 共享安全拨号器（基于 `netip.Addr.Unmap()` 一次解析直连并阻断环回/私网/云元数据/`100.64.0.0/10`/`64:ff9b::/96`），统一接入 `egress.TransparentProxy`、`egress.ControlledProxy`、`events.WebhookBus` 与 `policy.Dispatcher`（解决 `P0-06`, `P1-13`, `P1-20`）
-- [ ] **H1-02** `⏳ 待启动`：`ControlledProxy` 禁用 3xx 重定向与环境代理并设超时；`TransparentProxy.EndSession` 原子强关该会话全部活跃 `CONNECT` 隧道；修复 `hopByHopHeaders` `"Trailer"` 拼写与端口字面校验 `443`（解决 `P0-06`, `P1-13`, `P2-02`）
+- [-] **H1-01** `🚧 进行中`：抽取纯 Go 共享安全拨号器（基于 `netip.Addr.Unmap()` 一次解析直连并阻断环回/私网/云元数据/`100.64.0.0/10`/`64:ff9b::/96`），统一接入 `egress.TransparentProxy`、`egress.ControlledProxy`、`events.WebhookBus` 与 `policy.Dispatcher`（解决 `P0-06`, `P1-13`, `P1-20`）
+- [-] **H1-02** `🚧 进行中`：`ControlledProxy` 禁用 3xx 重定向与环境代理并设超时；`TransparentProxy.EndSession` 原子强关该会话全部活跃 `CONNECT` 隧道；修复 `hopByHopHeaders` `"Trailer"` 拼写与端口字面校验 `443`（解决 `P0-06`, `P1-13`, `P2-02`）
 - [ ] **H1-03** `⏳ 待启动`：`removeTempDirBestEffort` 显式跳过 `os.ModeSymlink`；`readLimitedFile` 升级 `os.OpenRoot`/`O_NOFOLLOW`；实现跨平台进程树强杀（Unix `Setpgid` + 负 PID `SIGKILL` / Windows Job Object）；修复相对 `WorkBaseDir` 双拼与保留设备名/环境变量黑名单（解决 `P0-07`, `P0-09`, `P1-16`, `P2-03`）
 - [ ] **H1-04** `⏳ 待启动`：`model.ValidateMutationLocks` 锁定 `Entrypoint`/`Name`/`ParentHash` 并归一化 `ActorRole`；修复 `ValidateAliasRef` `sha512:`；`python_ast.go` 改为作用域栈分析、阻断 `from os import *`/`[eval][0]`/`sys.modules` 等 4 类绕过，非 `dev` 模式无 Python 时 Fail-Closed（解决 `P0-08`, `P2-04`）
 - [ ] **H1-05** `⏳ 待启动`：容器/MicroVM 生产态默认开启 `RequireIsolatedNetwork=true` 与 `--internal` 校验；补齐 `SandboxService` 容器配置透传与 `--env-file` 令牌保护；Wasmtime `/workspace/code` 只读与载荷上限、Firecracker 快照网络隔离校验（解决 `P0-10`, `P1-15`, `P1-17`）

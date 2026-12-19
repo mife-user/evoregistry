@@ -20,12 +20,17 @@ import (
 	"sync"
 	"time"
 
+	"github.com/evoregistry/evoregistry/internal/netsec"
 	v1 "github.com/evoregistry/evoregistry/pkg/api/v1"
 )
 
 const (
-	defaultMaxBodyCapture = 16 * 1024
-	maxVCRBodyBytes       = 1 << 20 // 1MB VCR 响应体录制上限
+	defaultMaxBodyCapture    = 16 * 1024
+	maxVCRBodyBytes          = 1 << 20 // 1MB VCR 响应体录制上限
+	defaultMaxSessions       = 4096
+	defaultMaxTransferBytes  = 64 << 20 // 64MB 单连接转发流量上限
+	defaultTunnelIdleTimeout = 60 * time.Second
+	defaultProxyHTTPTimeout  = 30 * time.Second
 )
 
 type vcrEntry struct {
@@ -347,10 +352,28 @@ func ValidateEgressURL(rawURL string, allowlist []string) error {
 	return fmt.Errorf("egress denied: url %q does not match any security_manifest allowlist rule", rawURL)
 }
 
+// isLiteralNon443PortAllowed 确保非 443 端口规则显式字面约束目标端口，拒绝 [0-9]{2,4} 等宽泛通配放行敏感端口。
+func isLiteralNon443PortAllowed(authPat, port string) bool {
+	// 必须显式出现 ":<port>" 字面量，避免字符类/量词放行 22/3306/6379 等内网端口
+	needle := ":" + port
+	idx := strings.Index(authPat, needle)
+	if idx < 0 {
+		return false
+	}
+	after := idx + len(needle)
+	if after < len(authPat) {
+		ch := authPat[after]
+		if ch >= '0' && ch <= '9' {
+			return false
+		}
+	}
+	return true
+}
+
 // ValidateConnectAuthority 针对 HTTPS CONNECT 隧道校验目标 host:port：
 // 1. 拒绝纯 http:// 规则放行 CONNECT；
 // 2. 结合括号深度与字符类状态安全提取协议后的 authority 正则段；
-// 3. 端口 443 默认允许匹配主机或 host:443；非 443 端口仅当规则显式约束端口且拒绝哨兵端口与裸主机时才放行。
+// 3. 端口 443 默认允许匹配主机或 host:443；非 443 端口仅当规则显式字面约束端口且拒绝哨兵端口与裸主机时才放行。
 func ValidateConnectAuthority(hostPort string, allowlist []string) error {
 	if len(allowlist) == 0 {
 		return fmt.Errorf("egress denied: empty allowlist blocks CONNECT %q", hostPort)
@@ -384,11 +407,17 @@ func ValidateConnectAuthority(hostPort string, allowlist []string) error {
 			}
 			continue
 		}
-		// 非 443 端口防绕过：规则必须显式匹配目标 host:port，且不得靠 .* / [^/]+ 等通配匹配哨兵端口或裸主机
+		// 非 443 端口防绕过：规则必须显式字面包含目标 :port，且不得靠 .* / [0-9]{2,4} 等通配匹配敏感哨兵端口或裸主机
 		if authRe.MatchString(hostWithPort) &&
+			isLiteralNon443PortAllowed(authPat, port) &&
 			!authRe.MatchString(hostToken) &&
 			!authRe.MatchString(net.JoinHostPort(host, "65534")) &&
-			!authRe.MatchString(net.JoinHostPort(host, "1")) {
+			!authRe.MatchString(net.JoinHostPort(host, "1")) &&
+			!authRe.MatchString(net.JoinHostPort(host, "22")) &&
+			!authRe.MatchString(net.JoinHostPort(host, "80")) &&
+			!authRe.MatchString(net.JoinHostPort(host, "3306")) &&
+			!authRe.MatchString(net.JoinHostPort(host, "6379")) &&
+			!authRe.MatchString(net.JoinHostPort(host, "8080")) {
 			return nil
 		}
 	}
@@ -493,12 +522,31 @@ type ControlledProxy struct {
 }
 
 func NewControlledProxy(vcr *VCRStore) *ControlledProxy {
+	return NewControlledProxyWithOptions(vcr, false)
+}
+
+// NewControlledProxyWithOptions 创建受控代理客户端，默认禁用环境代理、禁用 3xx 重定向并启用 SSRF 安全拨号器。
+func NewControlledProxyWithOptions(vcr *VCRStore, allowPrivate bool) *ControlledProxy {
 	if vcr == nil {
 		vcr = NewVCRStore()
 	}
+	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
+	tr := &http.Transport{
+		Proxy:               nil, // 禁止继承环境 HTTP_PROXY
+		DialContext:         netsec.NewSafeDialContext(dialer, allowPrivate),
+		TLSHandshakeTimeout: 10 * time.Second,
+		MaxIdleConnsPerHost: 16,
+		IdleConnTimeout:     30 * time.Second,
+	}
 	return &ControlledProxy{
-		client: &http.Client{},
-		vcr:    vcr,
+		client: &http.Client{
+			Transport: tr,
+			Timeout:   defaultProxyHTTPTimeout,
+			CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
+		vcr: vcr,
 	}
 }
 
@@ -548,6 +596,48 @@ type proxySession struct {
 	replayVCR    bool
 	exchanges    []v1.HTTPExchange
 	blockedError string
+	conns        map[net.Conn]struct{}
+	closed       bool
+}
+
+func (s *proxySession) addConn(cs ...net.Conn) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return false
+	}
+	if s.conns == nil {
+		s.conns = make(map[net.Conn]struct{}, len(cs))
+	}
+	for _, c := range cs {
+		if c != nil {
+			s.conns[c] = struct{}{}
+		}
+	}
+	return true
+}
+
+func (s *proxySession) removeConn(c net.Conn) {
+	s.mu.Lock()
+	delete(s.conns, c)
+	s.mu.Unlock()
+}
+
+func (s *proxySession) closeAndSummary() SessionSummary {
+	s.mu.Lock()
+	s.closed = true
+	toClose := make([]net.Conn, 0, len(s.conns))
+	for c := range s.conns {
+		toClose = append(toClose, c)
+	}
+	s.conns = nil
+	out := s.summaryLocked()
+	s.mu.Unlock()
+
+	for _, c := range toClose {
+		_ = c.Close()
+	}
+	return out
 }
 
 func (s *proxySession) addExchange(ex v1.HTTPExchange) {
@@ -564,9 +654,7 @@ func (s *proxySession) recordBlock(msg string) {
 	}
 }
 
-func (s *proxySession) summary() SessionSummary {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+func (s *proxySession) summaryLocked() SessionSummary {
 	out := SessionSummary{
 		BlockedError: s.blockedError,
 		Exchanges:    make([]v1.HTTPExchange, len(s.exchanges)),
@@ -608,47 +696,90 @@ func WithMaxBodyCapture(n int) ProxyOption {
 	}
 }
 
+// WithAllowPrivateIPs 控制默认拨号器是否允许访问回环/私网 IP（生产默认 false，仅 dev/测试显式放行）。
+func WithAllowPrivateIPs(allow bool) ProxyOption {
+	return func(p *TransparentProxy) {
+		p.allowPrivateIPs = allow
+	}
+}
+
+// WithMaxSessions 设置并发会话上限，防止代理会话表无界堆积。
+func WithMaxSessions(max int) ProxyOption {
+	return func(p *TransparentProxy) {
+		if max > 0 {
+			p.maxSessions = max
+		}
+	}
+}
+
+// WithTransferLimits 设置单次 HTTP/CONNECT 传输字节上限与隧道空闲超时。
+func WithTransferLimits(maxBytes int64, idleTimeout time.Duration) ProxyOption {
+	return func(p *TransparentProxy) {
+		if maxBytes > 0 {
+			p.maxTransferBytes = maxBytes
+		}
+		if idleTimeout > 0 {
+			p.tunnelIdleTimeout = idleTimeout
+		}
+	}
+}
+
 // TransparentProxy 是独立监听的 HTTP/HTTPS CONNECT 透明出向代理，
 // 为沙盒与生产子进程提供按会话隔离的 L2 白名单强阻断、4xx/5xx 抓包与非只读 VCR 录制回放。
 type TransparentProxy struct {
-	mu             sync.RWMutex
-	vcr            *VCRStore
-	sessions       map[string]*proxySession
-	activeConns    map[net.Conn]struct{}
-	dialContext    func(ctx context.Context, network, addr string) (net.Conn, error)
-	maxBodyCapture int
-	httpClient     *http.Client
-	server         *http.Server
-	addr           string
-	serveDone      chan struct{}
-	tunnelWG       sync.WaitGroup
+	mu                sync.RWMutex
+	vcr               *VCRStore
+	sessions          map[string]*proxySession
+	activeConns       map[net.Conn]struct{}
+	dialContext       func(ctx context.Context, network, addr string) (net.Conn, error)
+	customDialer      bool
+	allowPrivateIPs   bool
+	maxSessions       int
+	maxBodyCapture    int
+	maxTransferBytes  int64
+	tunnelIdleTimeout time.Duration
+	httpClient        *http.Client
+	server            *http.Server
+	addr              string
+	serveDone         chan struct{}
+	tunnelWG          sync.WaitGroup
 }
 
-// NewTransparentProxy 创建透明出向代理实例。
+// NewTransparentProxy 创建透明出向代理实例（默认开启 SSRF / DNS Rebinding 阻断）。
 func NewTransparentProxy(vcr *VCRStore, opts ...ProxyOption) *TransparentProxy {
 	if vcr == nil {
 		vcr = NewVCRStore()
 	}
 	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
 	p := &TransparentProxy{
-		vcr:            vcr,
-		sessions:       make(map[string]*proxySession),
-		activeConns:    make(map[net.Conn]struct{}),
-		dialContext:    dialer.DialContext,
-		maxBodyCapture: defaultMaxBodyCapture,
+		vcr:               vcr,
+		sessions:          make(map[string]*proxySession),
+		activeConns:       make(map[net.Conn]struct{}),
+		maxSessions:       defaultMaxSessions,
+		maxBodyCapture:    defaultMaxBodyCapture,
+		maxTransferBytes:  defaultMaxTransferBytes,
+		tunnelIdleTimeout: defaultTunnelIdleTimeout,
 	}
 	for _, opt := range opts {
 		if opt != nil {
 			opt(p)
 		}
 	}
+	if p.dialContext == nil {
+		p.dialContext = netsec.NewSafeDialContext(dialer, p.allowPrivateIPs)
+	} else {
+		p.customDialer = true
+	}
 	tr := &http.Transport{
 		Proxy:               nil, // 显式置 nil 防止继承环境 HTTP_PROXY 造成代理自环
 		DialContext:         p.dialContext,
 		TLSHandshakeTimeout: 10 * time.Second,
+		MaxIdleConnsPerHost: 16,
+		IdleConnTimeout:     30 * time.Second,
 	}
 	p.httpClient = &http.Client{
 		Transport: tr,
+		Timeout:   defaultProxyHTTPTimeout,
 		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
 			// 不在代理侧自动跟随重定向，将 3xx 原样透传给调用方以防跨域名重定向绕过白名单
 			return http.ErrUseLastResponse
@@ -800,6 +931,10 @@ func (p *TransparentProxy) StartSession(artifact v1.ToolArtifact, replayVCR bool
 		p.mu.Unlock()
 		return "", "", errors.New("transparent proxy not started")
 	}
+	if p.maxSessions > 0 && len(p.sessions) >= p.maxSessions {
+		p.mu.Unlock()
+		return "", "", fmt.Errorf("transparent proxy session limit (%d) reached", p.maxSessions)
+	}
 	p.sessions[token] = &proxySession{
 		id:        token,
 		artifact:  artifact,
@@ -809,7 +944,7 @@ func (p *TransparentProxy) StartSession(artifact v1.ToolArtifact, replayVCR bool
 	return token, fmt.Sprintf("http://evoreg:%s@%s", token, addr), nil
 }
 
-// EndSession 结束会话并原子回收抓包历史与阻断原因（LastExchange 优先返回 4xx/5xx 异常样本）。
+// EndSession 结束会话、原子关闭该会话全部活跃 CONNECT 隧道并回收抓包历史与阻断原因。
 func (p *TransparentProxy) EndSession(sessionID string) SessionSummary {
 	p.mu.Lock()
 	sess, ok := p.sessions[sessionID]
@@ -820,7 +955,7 @@ func (p *TransparentProxy) EndSession(sessionID string) SessionSummary {
 	if !ok {
 		return SessionSummary{}
 	}
-	return sess.summary()
+	return sess.closeAndSummary()
 }
 
 // ServeHTTP 实现 HTTP 正向代理与 HTTPS CONNECT 隧道转发。
@@ -904,7 +1039,11 @@ func (p *TransparentProxy) handleHTTP(w http.ResponseWriter, r *http.Request, se
 		return
 	}
 
-	outReq, err := http.NewRequestWithContext(r.Context(), r.Method, rawURL, r.Body)
+	var reqBody io.ReadCloser = r.Body
+	if r.Body != nil && r.Body != http.NoBody && p.maxTransferBytes > 0 {
+		reqBody = http.MaxBytesReader(w, r.Body, p.maxTransferBytes)
+	}
+	outReq, err := http.NewRequestWithContext(r.Context(), r.Method, rawURL, reqBody)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
@@ -943,7 +1082,11 @@ func (p *TransparentProxy) handleHTTP(w http.ResponseWriter, r *http.Request, se
 		vcrCap = &cappedWriter{buf: &vcrBuf, limit: maxVCRBodyBytes}
 		writers = append(writers, vcrCap)
 	}
-	_, copyErr := io.Copy(io.MultiWriter(writers...), resp.Body)
+	respReader := io.Reader(resp.Body)
+	if p.maxTransferBytes > 0 {
+		respReader = io.LimitReader(resp.Body, p.maxTransferBytes)
+	}
+	_, copyErr := io.Copy(io.MultiWriter(writers...), respReader)
 
 	ex := v1.HTTPExchange{
 		RequestMethod:      r.Method,
@@ -1020,14 +1163,26 @@ func (p *TransparentProxy) handleConnect(w http.ResponseWriter, r *http.Request,
 		ResponseStatus: http.StatusOK,
 	})
 
+	if !sess.addConn(clientConn, upstreamConn) {
+		_ = upstreamConn.Close()
+		_ = clientConn.Close()
+		return
+	}
 	if !p.trackConnsAndTunnel(clientConn, upstreamConn) {
+		sess.removeConn(clientConn)
+		sess.removeConn(upstreamConn)
 		_ = upstreamConn.Close()
 		_ = clientConn.Close()
 		return
 	}
 
+	idleTimeout := p.tunnelIdleTimeout
+	maxBytes := p.maxTransferBytes
+
 	go func() {
 		defer p.tunnelWG.Done()
+		defer sess.removeConn(clientConn)
+		defer sess.removeConn(upstreamConn)
 		defer p.untrackConn(clientConn)
 		defer p.untrackConn(upstreamConn)
 		defer upstreamConn.Close()
@@ -1039,33 +1194,73 @@ func (p *TransparentProxy) handleConnect(w http.ResponseWriter, r *http.Request,
 		// 客户端 -> 上游（先排空 Hijack 前可能已缓冲的字节）
 		go func() {
 			defer wg.Done()
+			var sent int64
 			if bufRW != nil && bufRW.Reader.Buffered() > 0 {
 				buffered := make([]byte, bufRW.Reader.Buffered())
 				n, readErr := io.ReadFull(bufRW.Reader, buffered)
 				if n > 0 {
+					if maxBytes > 0 && int64(n) > maxBytes {
+						closeWrite(upstreamConn)
+						return
+					}
+					if idleTimeout > 0 {
+						_ = upstreamConn.SetWriteDeadline(time.Now().Add(idleTimeout))
+					}
 					if _, writeErr := upstreamConn.Write(buffered[:n]); writeErr != nil {
 						closeWrite(upstreamConn)
 						return
 					}
+					sent += int64(n)
 				}
 				if readErr != nil {
 					closeWrite(upstreamConn)
 					return
 				}
 			}
-			_, _ = io.Copy(upstreamConn, clientConn)
+			remaining := int64(0)
+			if maxBytes > 0 {
+				remaining = maxBytes - sent
+			}
+			copyWithIdleAndLimit(upstreamConn, clientConn, idleTimeout, remaining)
 			closeWrite(upstreamConn)
 		}()
 
 		// 上游 -> 客户端
 		go func() {
 			defer wg.Done()
-			_, _ = io.Copy(clientConn, upstreamConn)
+			copyWithIdleAndLimit(clientConn, upstreamConn, idleTimeout, maxBytes)
 			closeWrite(clientConn)
 		}()
 
 		wg.Wait()
 	}()
+}
+
+func copyWithIdleAndLimit(dst, src net.Conn, idleTimeout time.Duration, maxBytes int64) {
+	buf := make([]byte, 32*1024)
+	var total int64
+	for {
+		if idleTimeout > 0 {
+			_ = src.SetReadDeadline(time.Now().Add(idleTimeout))
+		}
+		nr, rErr := src.Read(buf)
+		if nr > 0 {
+			if maxBytes > 0 && total+int64(nr) > maxBytes {
+				return
+			}
+			if idleTimeout > 0 {
+				_ = dst.SetWriteDeadline(time.Now().Add(idleTimeout))
+			}
+			nw, wErr := dst.Write(buf[:nr])
+			total += int64(nw)
+			if wErr != nil || nw != nr {
+				return
+			}
+		}
+		if rErr != nil {
+			return
+		}
+	}
 }
 
 func closeWrite(c net.Conn) {
@@ -1083,7 +1278,7 @@ var hopByHopHeaders = map[string]bool{
 	"Proxy-Authenticate":  true,
 	"Proxy-Authorization": true,
 	"Te":                  true,
-	"Trailers":            true,
+	"Trailer":             true,
 	"Transfer-Encoding":   true,
 	"Upgrade":             true,
 }

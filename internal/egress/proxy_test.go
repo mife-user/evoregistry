@@ -642,3 +642,180 @@ func TestTransparentProxyConnectBufferedDrainAndTunnelClose(t *testing.T) {
 		t.Fatalf("proxy close with active tunnel failed: %v", err)
 	}
 }
+
+func TestEndSessionClosesActiveConnectTunnel(t *testing.T) {
+	proxyLn := newPipeListener("127.0.0.1:18085")
+	upstreamClosed := make(chan struct{})
+	proxy := NewTransparentProxy(NewVCRStore(), WithDialContext(func(_ context.Context, _, _ string) (net.Conn, error) {
+		clientSide, serverSide := net.Pipe()
+		go func() {
+			defer serverSide.Close()
+			defer close(upstreamClosed)
+			_, _ = io.ReadAll(serverSide)
+		}()
+		return clientSide, nil
+	}))
+	if err := proxy.Serve(proxyLn); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = proxy.Close(ctx)
+	}()
+
+	art := v1.ToolArtifact{
+		Name:             "tool:tunnel_kill",
+		SideEffectLevel:  v1.SideEffectReadOnly,
+		SecurityManifest: v1.SecurityManifest{EgressAllowlist: []string{`^https://api\.example\.com/.*`}},
+	}
+	sessID, _, err := proxy.StartSession(art, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn, err := proxyLn.Dial()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	auth := base64.StdEncoding.EncodeToString([]byte("evoreg:" + sessID))
+	rawReq := fmt.Sprintf("CONNECT api.example.com:443 HTTP/1.1\r\nHost: api.example.com:443\r\nProxy-Authorization: Basic %s\r\n\r\n", auth)
+	if _, err := io.WriteString(conn, rawReq); err != nil {
+		t.Fatal(err)
+	}
+	br := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodConnect})
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 CONNECT, got resp=%+v err=%v", resp, err)
+	}
+
+	_ = proxy.EndSession(sessID)
+	select {
+	case <-upstreamClosed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected EndSession to close active CONNECT tunnel immediately")
+	}
+	buf := make([]byte, 1)
+	_ = conn.SetReadDeadline(time.Now().Add(time.Second))
+	if _, err := br.Read(buf); err == nil {
+		t.Fatal("expected client side of CONNECT tunnel to be closed after EndSession")
+	}
+}
+
+func TestValidateConnectAuthorityRejectsRegexPortBypass(t *testing.T) {
+	allow := []string{`^https://api\.example\.com:[0-9]{2,4}/.*`}
+	for _, port := range []string{"22", "80", "3306", "6379", "8080", "8443"} {
+		if err := ValidateConnectAuthority("api.example.com:"+port, allow); err == nil {
+			t.Fatalf("expected regex port rule to block port %s", port)
+		}
+	}
+	explicitAllow := []string{`^https://api\.example\.com:8443/.*`}
+	if err := ValidateConnectAuthority("api.example.com:8443", explicitAllow); err != nil {
+		t.Fatalf("expected explicit :8443 rule to pass, got %v", err)
+	}
+	if err := ValidateConnectAuthority("api.example.com:844", explicitAllow); err == nil {
+		t.Fatalf("expected :844 not to match explicit :8443 rule")
+	}
+}
+
+func TestHopByHopTrailerHeaderSpelling(t *testing.T) {
+	if !hopByHopHeaders["Trailer"] {
+		t.Fatal("expected RFC 7230/9110 singular Trailer in hopByHopHeaders")
+	}
+	src := http.Header{
+		"Trailer":     []string{"X-Checksum"},
+		"X-Custom-Ok": []string{"1"},
+	}
+	dst := make(http.Header)
+	copyHeadersWithoutHopByHop(dst, src)
+	if dst.Get("Trailer") != "" {
+		t.Fatalf("expected Trailer header stripped, got %q", dst.Get("Trailer"))
+	}
+	if dst.Get("X-Custom-Ok") != "1" {
+		t.Fatalf("expected non-hop header preserved")
+	}
+}
+
+func TestControlledProxyBlocksRedirectAndLoopbackSSRF(t *testing.T) {
+	// 1. 默认 ControlledProxy 拦截 127.0.0.1 / 169.254.169.254
+	cp := NewControlledProxy(NewVCRStore())
+	for _, target := range []string{
+		"http://127.0.0.1:8080/health",
+		"http://169.254.169.254/latest/meta-data/",
+		"http://100.64.0.1/internal",
+		"http://[::ffff:127.0.0.1]/secret",
+	} {
+		req, _ := http.NewRequest(http.MethodGet, target, nil)
+		_, err := cp.Do(req, []string{`^http://.*`}, v1.SideEffectReadOnly, false)
+		if err == nil {
+			t.Fatalf("expected ControlledProxy to block SSRF target %s", target)
+		}
+	}
+
+	// 2. allowPrivate=true 仅用于本地测试验证 302 重定向不被自动跟随
+	metaHit := atomic.Bool{}
+	metaLn, stopMeta := startMemoryUpstreamHTTP(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		metaHit.Store(true)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer stopMeta()
+	redirectLn, stopRedir := startMemoryUpstreamHTTP(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "http://"+metaLn.Addr().String()+"/meta", http.StatusFound)
+	}))
+	defer stopRedir()
+
+	cpLocal := NewControlledProxyWithOptions(NewVCRStore(), true)
+	cpLocal.client.Transport = &http.Transport{
+		Proxy: nil,
+		DialContext: func(_ context.Context, _, addr string) (net.Conn, error) {
+			if addr == redirectLn.Addr().String() {
+				return redirectLn.Dial()
+			}
+			return metaLn.Dial()
+		},
+	}
+	req, _ := http.NewRequest(http.MethodGet, "http://"+redirectLn.Addr().String()+"/start", nil)
+	ex, err := cpLocal.Do(req, []string{`^http://.*`}, v1.SideEffectReadOnly, false)
+	if err != nil {
+		t.Fatalf("expected 302 returned without following, got err=%v", err)
+	}
+	if ex.ResponseStatus != http.StatusFound {
+		t.Fatalf("expected 302 status, got %d", ex.ResponseStatus)
+	}
+	if metaHit.Load() {
+		t.Fatal("ControlledProxy must not follow 302 redirect")
+	}
+}
+
+func TestTransparentProxyMaxSessions(t *testing.T) {
+	proxyLn := newPipeListener("127.0.0.1:18086")
+	proxy := NewTransparentProxy(NewVCRStore(), WithMaxSessions(2))
+	if err := proxy.Serve(proxyLn); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = proxy.Close(ctx)
+	}()
+
+	art := v1.ToolArtifact{Name: "tool:cap", SideEffectLevel: v1.SideEffectReadOnly}
+	s1, _, err := proxy.StartSession(art, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s2, _, err := proxy.StartSession(art, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := proxy.StartSession(art, false); err == nil {
+		t.Fatal("expected 3rd session rejected when maxSessions=2")
+	}
+	proxy.EndSession(s1)
+	s3, _, err := proxy.StartSession(art, false)
+	if err != nil {
+		t.Fatalf("expected session allowed after EndSession, got %v", err)
+	}
+	proxy.EndSession(s2)
+	proxy.EndSession(s3)
+}

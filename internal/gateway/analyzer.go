@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"sync"
+	"sync/atomic"
 
 	"github.com/evoregistry/evoregistry/internal/events"
 	"github.com/evoregistry/evoregistry/internal/ledger"
@@ -41,7 +43,7 @@ type SecurityGateway struct {
 	store            store.Store
 	ledger           *ledger.Service
 	pythonAST        *PythonASTAnalyzer
-	requirePythonAST bool
+	requirePythonAST atomic.Bool
 }
 
 func NewSecurityGateway(st store.Store, led *ledger.Service) *SecurityGateway {
@@ -54,7 +56,7 @@ func NewSecurityGateway(st store.Store, led *ledger.Service) *SecurityGateway {
 
 // SetRequirePythonAST 控制提交 Python 制品时若宿主缺失 python3 是否 Fail-Closed 拒绝过审。
 func (g *SecurityGateway) SetRequirePythonAST(req bool) {
-	g.requirePythonAST = req
+	g.requirePythonAST.Store(req)
 }
 
 // RegisterSubscriptions 挂载事件总线监听新提交的 draft 制品。
@@ -197,6 +199,7 @@ func (g *SecurityGateway) Audit(parent, candidate v1.ToolArtifact) AuditResult {
 	}
 
 	// 4. 隔离态 Python AST 深度静态扫描（拦截别名导入、反射绕过、原始 socket 与语法错误）
+	reqAST := g.requirePythonAST.Load()
 	if g.pythonAST != nil {
 		astViolations, ran := g.pythonAST.Inspect(candidate)
 		if ran {
@@ -205,17 +208,19 @@ func (g *SecurityGateway) Audit(parent, candidate v1.ToolArtifact) AuditResult {
 				res.Passed = false
 				res.Violations = append(res.Violations, astViolations...)
 			}
-		} else if g.requirePythonAST && isPythonArtifact(candidate) {
+		} else if reqAST && isPythonArtifact(candidate) {
 			res.Passed = false
 			res.Violations = append(res.Violations, "[python_ast] python3 interpreter unavailable in fail-closed mode")
 		}
-	} else if g.requirePythonAST && isPythonArtifact(candidate) {
+	} else if reqAST && isPythonArtifact(candidate) {
 		res.Passed = false
 		res.Violations = append(res.Violations, "[python_ast] python AST analyzer unavailable in fail-closed mode")
 	}
 
 	return res
 }
+
+var bareTokenRegexCache sync.Map
 
 // matchesForbiddenToken 区分裸函数名（如 eval/exec 须匹配调用形态 \beval\s*\(）与路径/模块前缀规则，避免误杀 execute 等正常标识符。
 func matchesForbiddenToken(code, token string) bool {
@@ -227,7 +232,11 @@ func matchesForbiddenToken(code, token string) bool {
 		}
 	}
 	if isBareIdent {
+		if cached, ok := bareTokenRegexCache.Load(token); ok {
+			return cached.(*regexp.Regexp).MatchString(code)
+		}
 		re := regexp.MustCompile(`\b` + regexp.QuoteMeta(token) + `\s*\(`)
+		bareTokenRegexCache.Store(token, re)
 		return re.MatchString(code)
 	}
 	return strings.Contains(code, token)

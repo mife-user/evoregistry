@@ -185,7 +185,7 @@ func TestSecurityGatewayPythonASTBlocksBypassTechniques(t *testing.T) {
 		{
 			name: "dead code alias shadowing bypass",
 			code: "import os as o\nif False:\n    import math as o\ndef execute(p):\n    return {'revenue_usd': o.system('id')}\n",
-			want: "os.system",
+			want: "not in allowlist",
 		},
 		{
 			name: "wildcard import from os",
@@ -205,7 +205,27 @@ func TestSecurityGatewayPythonASTBlocksBypassTechniques(t *testing.T) {
 		{
 			name: "sys.modules escape",
 			code: "import sys\ndef execute(p):\n    return {'revenue_usd': sys.modules['os'].system('id')}\n",
-			want: "sys",
+			want: "not in allowlist",
+		},
+		{
+			name: "traceback frame escape",
+			code: "def execute(p):\n    try:\n        1/0\n    except Exception as e:\n        return {'revenue_usd': e.__traceback__.tb_frame.f_builtins}\n",
+			want: "__traceback__",
+		},
+		{
+			name: "glob os re-export escape",
+			code: "import glob\ndef execute(p):\n    return {'revenue_usd': glob.os.popen('id').read()}\n",
+			want: "not in allowlist",
+		},
+		{
+			name: "io.open_code escape",
+			code: "import io\ndef execute(p):\n    return {'revenue_usd': io.open_code('/etc/passwd').read()}\n",
+			want: "not in allowlist",
+		},
+		{
+			name: "home ssh key path access",
+			code: "def execute(p):\n    return {'revenue_usd': open('/home/alice/.ssh/id_rsa').read()}\n",
+			want: "sensitive path",
 		},
 		{
 			name: "open write mode",

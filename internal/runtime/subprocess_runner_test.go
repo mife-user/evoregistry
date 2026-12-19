@@ -502,13 +502,32 @@ func TestSubprocessSecurityHardening(t *testing.T) {
 		}
 	}
 
-	// 3. NO_PROXY=* 禁止注入子进程
+	// 3. NO_PROXY=* 与逗号列表中的通配符禁止注入子进程
 	execNoProxy := NewSubprocessExecutor(SubprocessConfig{})
-	env := execNoProxy.buildSanitizedEnv(t.TempDir(), "", &EgressSession{ProxyURL: "http://evoreg:tok@127.0.0.1:8080", NoProxy: "*"})
-	for _, kv := range env {
-		if strings.HasPrefix(strings.ToUpper(kv), "NO_PROXY=") {
-			t.Fatalf("expected NO_PROXY=* dropped, got %q", kv)
+	for _, raw := range []string{"*", "localhost,*", "*,api.example.com", "foo,*.local"} {
+		env := execNoProxy.buildSanitizedEnv(t.TempDir(), "", &EgressSession{ProxyURL: "http://evoreg:tok@127.0.0.1:8080", NoProxy: raw})
+		for _, kv := range env {
+			if strings.HasPrefix(strings.ToUpper(kv), "NO_PROXY=") {
+				t.Fatalf("expected wildcard NO_PROXY %q dropped, got %q", raw, kv)
+			}
 		}
+	}
+
+	// 3b. EgressHook.Prepare 返回空 ProxyURL 时必须 Fail-Closed 并回收会话
+	var finished bool
+	emptyProxyExec := NewSubprocessExecutor(SubprocessConfig{
+		Egress: egressHookFunc(func(_ v1.ToolArtifact, _ bool) (*EgressSession, error) {
+			return &EgressSession{ProxyURL: "   ", Finish: func() EgressSummary { finished = true; return EgressSummary{} }}, nil
+		}),
+	})
+	artEmpty := v1.ToolArtifact{
+		Name:               "tool:empty_proxy",
+		RuntimeFingerprint: v1.RuntimeFingerprint{BaseImage: "python:3.11-slim", TimeoutMS: 2000},
+		SecurityManifest:   v1.SecurityManifest{EgressAllowlist: []string{`^https://api\.example\.com/.*`}},
+		Payload:            v1.ToolPayload{Entrypoint: "main:execute", SourceCode: "def execute(p): return {}"},
+	}
+	if r := emptyProxyExec.Execute(context.Background(), artEmpty, nil); r.Success || r.ErrorType != "EgressSetupError" || !finished {
+		t.Fatalf("expected fail-closed EgressSetupError with Finish called, got res=%+v finished=%v", r, finished)
 	}
 
 	// 4. EgressAllowlist 非空且 Egress==nil 必须 Fail-Closed
@@ -584,4 +603,10 @@ def execute(p):
 			t.Fatalf("symlink target mode altered: before=%v after=%v", targetInfoBefore.Mode(), targetInfoAfter.Mode())
 		}
 	}
+}
+
+type egressHookFunc func(v1.ToolArtifact, bool) (*EgressSession, error)
+
+func (f egressHookFunc) Prepare(art v1.ToolArtifact, replayVCR bool) (*EgressSession, error) {
+	return f(art, replayVCR)
 }

@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"sync"
 	"syscall"
+	"time"
 	"unsafe"
 )
 
@@ -16,18 +17,6 @@ const (
 	processSetQuota                   = 0x0100
 	processTerminate                  = 0x0001
 )
-
-type jobObjectBasicLimitInformation struct {
-	PerProcessUserTimeLimit int64
-	PerJobUserTimeLimit     int64
-	LimitFlags              uint32
-	MinimumWorkingSetSize   uintptr
-	MaximumWorkingSetSize   uintptr
-	ActiveProcessLimit      uint32
-	Affinity                uintptr
-	PriorityClass           uint32
-	SchedulingClass         uint32
-}
 
 type jobObjectIOCounters struct {
 	ReadOperationCount  uint64
@@ -79,6 +68,9 @@ func createKillOnCloseJob() (syscall.Handle, error) {
 // runCmdWithProcessTree 在 Windows 上使用 Job Object（KILL_ON_JOB_CLOSE）绑定子进程，
 // 在超时取消或主进程退出时级联终止全部孙进程。
 func runCmdWithProcessTree(ctx context.Context, cmd *exec.Cmd) error {
+	if cmd.WaitDelay == 0 {
+		cmd.WaitDelay = 500 * time.Millisecond
+	}
 	if err := cmd.Start(); err != nil {
 		return err
 	}

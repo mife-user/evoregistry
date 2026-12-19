@@ -104,10 +104,21 @@ func ValidateMutationLocks(parent, candidate v1.ToolArtifact) error {
 	if strings.TrimSpace(candidate.Payload.Entrypoint) != strings.TrimSpace(parent.Payload.Entrypoint) {
 		return fmt.Errorf("privilege lock violation: darwin cannot alter payload.entrypoint (%s -> %s)", parent.Payload.Entrypoint, candidate.Payload.Entrypoint)
 	}
+	if strings.TrimSpace(candidate.Description) != strings.TrimSpace(parent.Description) {
+		return fmt.Errorf("privilege lock violation: darwin cannot alter description")
+	}
 
-	// 1. 副作用等级锁定
-	if parent.SideEffectLevel != candidate.SideEffectLevel {
-		return fmt.Errorf("privilege lock violation: darwin cannot alter side_effect_level (%s -> %s)", parent.SideEffectLevel, candidate.SideEffectLevel)
+	// 1. 副作用等级锁定（空值规范化为 read_only，避免 SeedActiveArtifact 基线差异误杀合法自愈）
+	parentSE := parent.SideEffectLevel
+	if parentSE == "" {
+		parentSE = v1.SideEffectReadOnly
+	}
+	candSE := candidate.SideEffectLevel
+	if candSE == "" {
+		candSE = v1.SideEffectReadOnly
+	}
+	if parentSE != candSE {
+		return fmt.Errorf("privilege lock violation: darwin cannot alter side_effect_level (%s -> %s)", parentSE, candSE)
 	}
 
 	// 2. 安全清单锁定（防止 LLM 自行放宽 egress_allowlist 或删除 forbidden_syscalls）
@@ -162,15 +173,17 @@ func ValidateAliasRef(ref string) error {
 		return fmt.Errorf("invalid alias ref %q: contains whitespace", ref)
 	}
 	lower := strings.ToLower(trimmed)
-	if strings.Contains(lower, "sha256:") || strings.Contains(lower, "sha512:") {
-		return fmt.Errorf("alias ref %q violates alias-only rule (content hash forbidden)", ref)
+	for _, algo := range []string{"sha256:", "sha512:", "sha384:", "sha3-256:", "sha1:", "blake3:", "md5:"} {
+		if strings.Contains(lower, algo) {
+			return fmt.Errorf("alias ref %q violates alias-only rule (content hash forbidden)", ref)
+		}
 	}
 	parts := strings.Split(trimmed, "@")
 	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
 		return fmt.Errorf("invalid alias ref %q: expected <tool>@<tag>", ref)
 	}
 	if strings.HasSuffix(parts[0], ":") {
-		return fmt.Errorf("invalid alias ref %q: missing tool name before ':'", ref)
+		return fmt.Errorf("invalid alias ref %q: missing tool name after ':'", ref)
 	}
 	return nil
 }

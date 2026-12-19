@@ -665,9 +665,9 @@ func (e *MicroVMExecutor) executeFirecracker(
 		envMap["HTTPS_PROXY"] = rewritten
 		envMap["http_proxy"] = rewritten
 		envMap["https_proxy"] = rewritten
-		if egressSess.NoProxy != "" {
-			envMap["NO_PROXY"] = egressSess.NoProxy
-			envMap["no_proxy"] = egressSess.NoProxy
+		if noProxy := sanitizeNoProxy(egressSess.NoProxy); noProxy != "" {
+			envMap["NO_PROXY"] = noProxy
+			envMap["no_proxy"] = noProxy
 		}
 	}
 
@@ -1120,9 +1120,13 @@ func (e *MicroVMExecutor) executeWasmtime(
 			"--env", "HTTPS_PROXY="+egressSess.ProxyURL,
 			"--env", "http_proxy="+egressSess.ProxyURL,
 			"--env", "https_proxy="+egressSess.ProxyURL,
-			"--env", "NO_PROXY="+egressSess.NoProxy,
-			"--env", "no_proxy="+egressSess.NoProxy,
 		)
+		if noProxy := sanitizeNoProxy(egressSess.NoProxy); noProxy != "" {
+			args = append(args,
+				"--env", "NO_PROXY="+noProxy,
+				"--env", "no_proxy="+noProxy,
+			)
+		}
 	}
 	args = append(args, wasmModulePath)
 	args = append(args, guestArgs...)

@@ -16,6 +16,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	goruntime "runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -639,9 +640,13 @@ func (e *ContainerExecutor) buildDockerArgs(
 			"HTTPS_PROXY="+rewritten,
 			"http_proxy="+rewritten,
 			"https_proxy="+rewritten,
-			"NO_PROXY="+egressSess.NoProxy,
-			"no_proxy="+egressSess.NoProxy,
 		)
+		if noProxy := sanitizeNoProxy(egressSess.NoProxy); noProxy != "" {
+			envVars = append(envVars,
+				"NO_PROXY="+noProxy,
+				"no_proxy="+noProxy,
+			)
+		}
 	}
 	for _, kv := range envVars {
 		args = append(args, "-e", kv)
@@ -727,7 +732,7 @@ func removeTempDirBestEffort(tmpDir string) {
 		}
 		if typ.IsDir() {
 			_ = os.Chmod(path, 0o700)
-		} else if typ.IsRegular() {
+		} else if typ.IsRegular() && goruntime.GOOS == "windows" {
 			_ = os.Chmod(path, 0o600)
 		}
 		return nil

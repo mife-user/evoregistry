@@ -240,9 +240,13 @@ func (e *SubprocessExecutor) Execute(ctx context.Context, artifact v1.ToolArtifa
 			DurationMS:   MeasureExecution(start),
 		}
 	}
+	if absTmp, absErr := filepath.Abs(tmpDir); absErr == nil {
+		tmpDir = absTmp
+	}
 	defer removeTempDirBestEffort(tmpDir)
 
-	if len(artifact.SecurityManifest.EgressAllowlist) > 0 && e.cfg.Egress == nil {
+	hasAllowlist := len(artifact.SecurityManifest.EgressAllowlist) > 0
+	if hasAllowlist && e.cfg.Egress == nil {
 		return ExecutionResult{
 			Success:      false,
 			ErrorType:    "EgressSetupError",
@@ -255,10 +259,24 @@ func (e *SubprocessExecutor) Execute(ctx context.Context, artifact v1.ToolArtifa
 	if e.cfg.Egress != nil {
 		sess, err := e.cfg.Egress.Prepare(artifact, e.cfg.ReplayVCR)
 		if err != nil {
+			if sess != nil && sess.Finish != nil {
+				_ = sess.Finish()
+			}
 			return ExecutionResult{
 				Success:      false,
 				ErrorType:    "EgressSetupError",
 				ErrorMessage: err.Error(),
+				DurationMS:   MeasureExecution(start),
+			}
+		}
+		if hasAllowlist && (sess == nil || strings.TrimSpace(sess.ProxyURL) == "") {
+			if sess != nil && sess.Finish != nil {
+				_ = sess.Finish()
+			}
+			return ExecutionResult{
+				Success:      false,
+				ErrorType:    "EgressSetupError",
+				ErrorMessage: "egress hook returned empty proxy URL for non-empty egress_allowlist (fail-closed)",
 				DurationMS:   MeasureExecution(start),
 			}
 		}
@@ -512,11 +530,7 @@ func (e *SubprocessExecutor) buildSanitizedEnv(tmpDir, binDir string, sess *Egre
 		envMap["HTTPS_PROXY"] = sess.ProxyURL
 		envMap["http_proxy"] = sess.ProxyURL
 		envMap["https_proxy"] = sess.ProxyURL
-		noProxy := strings.TrimSpace(sess.NoProxy)
-		if noProxy == "*" {
-			noProxy = ""
-		}
-		if noProxy != "" {
+		if noProxy := sanitizeNoProxy(sess.NoProxy); noProxy != "" {
 			envMap["NO_PROXY"] = noProxy
 			envMap["no_proxy"] = noProxy
 		}
@@ -535,16 +549,40 @@ func (e *SubprocessExecutor) buildSanitizedEnv(tmpDir, binDir string, sess *Egre
 	return env
 }
 
+// sanitizeNoProxy 过滤包含 "*" 通配符的 NO_PROXY 逗号列表，防止旁路受控出向代理。
+func sanitizeNoProxy(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	parts := strings.Split(trimmed, ",")
+	cleaned := make([]string, 0, len(parts))
+	for _, p := range parts {
+		tok := strings.TrimSpace(p)
+		if tok == "" {
+			continue
+		}
+		if tok == "*" || strings.Contains(tok, "*") {
+			return ""
+		}
+		cleaned = append(cleaned, tok)
+	}
+	return strings.Join(cleaned, ",")
+}
+
 func isReservedEnvKey(k string) bool {
-	switch strings.ToUpper(k) {
-	case "PATH", "HOME", "USERPROFILE", "TMPDIR", "TEMP", "TMP",
+	up := strings.ToUpper(k)
+	if strings.HasPrefix(up, "LD_") || strings.HasPrefix(up, "DYLD_") || strings.HasPrefix(up, "PYTHON") {
+		return true
+	}
+	switch up {
+	case "PATH", "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "TMPDIR", "TEMP", "TMP",
 		"COMSPEC", "PATHEXT", "SYSTEMROOT", "WINDIR",
-		"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "SOCKS_PROXY", "FTP_PROXY", "NO_PROXY",
-		"PYTHONDONTWRITEBYTECODE", "PYTHONNOUSERSITE", "PYTHONUTF8",
-		"PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP", "PYTHONINSPECT",
-		"NODE_OPTIONS", "NODE_PATH", "NODE_EXTRA_CA_CERTS",
-		"LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT", "LD_DEBUG", "GLIBC_TUNABLES",
-		"DYLD_INSERT_LIBRARIES", "DYLD_LIBRARY_PATH",
+		"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "SOCKS_PROXY", "SOCKS5_PROXY", "FTP_PROXY", "NO_PROXY",
+		"GLOBAL_AGENT_HTTP_PROXY", "NPM_CONFIG_PROXY", "NPM_CONFIG_HTTPS_PROXY",
+		"NODE_OPTIONS", "NODE_PATH", "NODE_EXTRA_CA_CERTS", "NODE_TLS_REJECT_UNAUTHORIZED",
+		"REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "SSL_CERT_FILE", "SSL_CERT_DIR",
+		"GLIBC_TUNABLES", "GCONV_PATH", "HOSTALIASES",
 		"BASH_ENV", "ENV", "SHELLOPTS", "PS4":
 		return true
 	default:

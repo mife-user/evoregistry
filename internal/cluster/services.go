@@ -970,6 +970,7 @@ type ComponentServiceConfig struct {
 	InternalToken       string
 	WebhookSecret       string
 	AllowInsecureNoAuth bool
+	RequirePythonAST    bool
 	NodeID              string
 	HTTPClient          *http.Client
 	Bus                 events.EventBus // 可选直接注入 NATSBus 等
@@ -992,6 +993,7 @@ func NewGatewayService(cfg ComponentServiceConfig) (*GatewayService, error) {
 	}
 	led := ledger.NewService(st, bus)
 	gw := gateway.NewSecurityGateway(st, led)
+	gw.SetRequirePythonAST(cfg.RequirePythonAST)
 	gw.RegisterSubscriptions(bus)
 	stopReg, err := startWebhookSubscriptionLoop(rbus, cfg.AdvertiseURL, []string{cloudevents.EventArtifactDraftCreated}, true)
 	if err != nil {

@@ -1057,8 +1057,8 @@ func TestH202DSNTLSTxRollbackCancelAndFrameBounds(t *testing.T) {
 
 	hangCtx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
 	defer cancel()
-	if _, err := conn.ExecContext(hangCtx, "HANG", nil); err == nil {
-		t.Fatal("expected timeout error on HANG")
+	if _, err := conn.ExecContext(hangCtx, "HANG", nil); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected context.DeadlineExceeded on HANG, got %v", err)
 	}
 	select {
 	case <-cancelCh:

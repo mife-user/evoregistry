@@ -887,6 +887,13 @@ func (c *Conn) runQuery(ctx context.Context, query string, args []driver.NamedVa
 				c.spawnCancelRequest()
 				return nil, nil, 0, ctx.Err()
 			}
+			var ne net.Error
+			if errors.As(err, &ne) && ne.Timeout() {
+				c.spawnCancelRequest()
+				if _, hasCtxDL := ctx.Deadline(); hasCtxDL {
+					return nil, nil, 0, context.DeadlineExceeded
+				}
+			}
 			return nil, nil, 0, driver.ErrBadConn
 		}
 		switch msgType {

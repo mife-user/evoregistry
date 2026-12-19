@@ -164,14 +164,30 @@ FORBIDDEN_MODULES = {
     "pty",
     "importlib",
     "socket",
+    "ssl",
     "multiprocessing",
     "marshal",
     "pickle",
     "telnetlib",
     "ftplib",
+    "smtplib",
+    "xmlrpc",
+    "webbrowser",
+    "shutil",
+    "pathlib",
+    "codecs",
+    "asyncio",
+    "operator",
+    "fcntl",
+    "resource",
+    "signal",
+    "tempfile",
     "http.server",
+    "http.client",
+    "urllib",
     "posix",
     "nt",
+    "sys",
     "runpy",
     "code",
     "codeop",
@@ -185,10 +201,20 @@ FORBIDDEN_OS_ATTRS = {
     "system", "popen", "execl", "execle", "execlp", "execlpe",
     "execv", "execve", "execvp", "execvpe", "spawnl", "spawnle",
     "spawnlp", "spawnlpe", "spawnv", "spawnve", "spawnvp", "spawnvpe",
-    "fork", "forkpty", "kill", "killpg", "startfile",
+    "posix_spawn", "posix_spawnp", "fork", "forkpty", "kill", "killpg",
+    "startfile", "open", "remove", "unlink", "rmdir", "rename", "chmod", "chown",
 }
 
-FORBIDDEN_BUILTINS = {"eval", "exec", "__import__", "compile", "breakpoint"}
+FORBIDDEN_BUILTINS = {
+    "eval", "exec", "__import__", "compile", "breakpoint",
+    "globals", "locals", "vars", "getattr", "setattr", "delattr", "memoryview",
+}
+
+FORBIDDEN_DUNDER_ATTRS = {
+    "__subclasses__", "__globals__", "__builtins__", "__dict__",
+    "__getattribute__", "__import__", "__loader__", "__spec__",
+    "__code__", "__closure__", "__bases__", "__mro__",
+}
 
 SENSITIVE_PATH_PREFIXES = ("/etc/", "/proc/", "/sys/", "~/.ssh", "/root/.ssh")
 
@@ -220,27 +246,42 @@ def is_forbidden_module_dotted(name):
             return True
     return False
 
+def is_dangerous_symbol(name, custom_forbidden):
+    if not name:
+        return False
+    if is_forbidden_builtin_dotted(name) or is_forbidden_os_dotted(name) or is_forbidden_module_dotted(name):
+        return True
+    if name in OS_MODULES or name in ("builtins", "__builtins__", "io.FileIO"):
+        return True
+    for cf in custom_forbidden:
+        if name == cf or name.endswith("." + cf):
+            return True
+    return False
+
 class ImportPreCollector(ast.NodeVisitor):
-    """首遍扫描：预先收集所有顶层及函数内 Import / ImportFrom 别名，拦截后置 import 绕过。"""
+    """首遍扫描：收集全部导入别名集合（采用集合保守合并，防止死代码 if False: import math as o 覆写危险别名）。"""
     def __init__(self):
         self.aliases = {}
+
+    def _add(self, asname, target):
+        self.aliases.setdefault(asname, set()).add(target)
 
     def visit_Import(self, node):
         for alias in node.names:
             mod = alias.name
             asname = alias.asname or mod.split(".")[0]
-            self.aliases[asname] = mod if alias.asname else mod.split(".")[0]
+            self._add(asname, mod if alias.asname else mod.split(".")[0])
 
     def visit_ImportFrom(self, node):
         mod = node.module or ""
         for alias in node.names:
             target = f"{mod}.{alias.name}" if mod else alias.name
             asname = alias.asname or alias.name
-            self.aliases[asname] = target
+            self._add(asname, target)
 
 class SecurityVisitor(ast.NodeVisitor):
     def __init__(self, initial_aliases, custom_forbidden):
-        self.aliases = dict(initial_aliases)
+        self.aliases = {k: set(v) for k, v in initial_aliases.items()}
         self.violations = []
         self.seen = set()
         self.custom_forbidden = {s.strip() for s in custom_forbidden if isinstance(s, str) and s.strip()}
@@ -250,16 +291,28 @@ class SecurityVisitor(ast.NodeVisitor):
             self.seen.add(msg)
             self.violations.append("[python_ast] " + msg)
 
-    def resolve(self, name):
+    def _bind_alias(self, name, target):
+        if name and target:
+            self.aliases.setdefault(name, set()).add(target)
+
+    def resolve_all(self, name):
+        """保守展开所有可能的别名目标集合，避免死代码分支遮蔽真实危险引用。"""
         if not name:
-            return ""
-        parts = name.split(".")
-        seen_heads = set()
-        while parts[0] in self.aliases and parts[0] not in seen_heads:
-            seen_heads.add(parts[0])
-            mapped = self.aliases[parts[0]].split(".")
-            parts = mapped + parts[1:]
-        return ".".join(parts)
+            return set()
+        results = set()
+        work = [(name, frozenset())]
+        while work and len(results) < 32:
+            cur, visited = work.pop()
+            results.add(cur)
+            parts = cur.split(".")
+            head = parts[0]
+            if head in self.aliases and head not in visited:
+                next_visited = visited | {head}
+                for mapped in self.aliases[head]:
+                    expanded = mapped + ("." + ".".join(parts[1:]) if len(parts) > 1 else "")
+                    if expanded != cur:
+                        work.append((expanded, next_visited))
+        return results
 
     def check_symbol(self, lineno, resolved, kind):
         if not resolved:
@@ -270,20 +323,30 @@ class SecurityVisitor(ast.NodeVisitor):
             self.add_violation(f"line {lineno}: forbidden os {kind} {resolved!r}")
         if is_forbidden_module_dotted(resolved):
             self.add_violation(f"line {lineno}: forbidden module {kind} {resolved!r}")
+        if resolved == "io.FileIO":
+            self.add_violation(f"line {lineno}: forbidden low-level file {kind} {resolved!r}")
         for cf in self.custom_forbidden:
             if resolved == cf or resolved.endswith("." + cf):
                 self.add_violation(f"line {lineno}: forbidden manifest {kind} {resolved!r}")
 
+    def check_all_targets(self, lineno, raw, kind):
+        for resolved in self.resolve_all(raw):
+            self.check_symbol(lineno, resolved, kind)
+
     def record_target_alias(self, target, value):
-        rhs = self.resolve(dotted_name(value))
-        if rhs and isinstance(target, ast.Name):
-            self.aliases[target.id] = rhs
+        if not isinstance(target, ast.Name):
+            return
+        raw = dotted_name(value)
+        if not raw:
+            return
+        for rhs in self.resolve_all(raw):
+            self._bind_alias(target.id, rhs)
 
     def visit_Import(self, node):
         for alias in node.names:
             mod = alias.name
             asname = alias.asname or mod.split(".")[0]
-            self.aliases[asname] = mod if alias.asname else mod.split(".")[0]
+            self._bind_alias(asname, mod if alias.asname else mod.split(".")[0])
             top = mod.split(".")[0]
             if mod in FORBIDDEN_MODULES or top in FORBIDDEN_MODULES:
                 self.add_violation(f"line {node.lineno}: forbidden module import {mod!r}")
@@ -295,10 +358,14 @@ class SecurityVisitor(ast.NodeVisitor):
         if mod in FORBIDDEN_MODULES or top in FORBIDDEN_MODULES:
             self.add_violation(f"line {node.lineno}: forbidden import from {mod!r}")
         for alias in node.names:
+            if alias.name == "*":
+                if not mod or mod in OS_MODULES or mod in ("builtins", "io") or mod in FORBIDDEN_MODULES or top in FORBIDDEN_MODULES:
+                    self.add_violation(f"line {node.lineno}: wildcard import from {mod or '<relative>'!r} is forbidden")
+                continue
             target = f"{mod}.{alias.name}" if mod else alias.name
             asname = alias.asname or alias.name
-            self.aliases[asname] = target
-            if target in FORBIDDEN_MODULES:
+            self._bind_alias(asname, target)
+            if target in FORBIDDEN_MODULES or target == "io.FileIO":
                 self.add_violation(f"line {node.lineno}: forbidden import {target!r}")
             if mod in OS_MODULES and alias.name in FORBIDDEN_OS_ATTRS:
                 self.add_violation(f"line {node.lineno}: forbidden os call import {target!r}")
@@ -325,61 +392,69 @@ class SecurityVisitor(ast.NodeVisitor):
 
     def visit_Name(self, node):
         if isinstance(node.ctx, ast.Load):
-            resolved = self.resolve(node.id)
-            if resolved != node.id:
-                self.check_symbol(node.lineno, resolved, "reference")
+            # 无条件校验裸内建危险符号（拦截 [eval][0](...) / {"e": eval}["e"](...) / fn = eval）
+            self.check_all_targets(node.lineno, node.id, "reference")
         self.generic_visit(node)
 
     def visit_Attribute(self, node):
+        if node.attr in FORBIDDEN_DUNDER_ATTRS:
+            self.add_violation(f"line {node.lineno}: forbidden reflection attribute {node.attr!r}")
         raw = dotted_name(node)
         if raw:
-            self.check_symbol(node.lineno, self.resolve(raw), "attribute")
+            self.check_all_targets(node.lineno, raw, "attribute")
         self.generic_visit(node)
 
     def visit_Call(self, node):
         raw = dotted_name(node.func)
-        resolved = self.resolve(raw)
-        self.check_symbol(node.lineno, resolved, "call")
+        resolved_set = self.resolve_all(raw)
+        for resolved in resolved_set:
+            self.check_symbol(node.lineno, resolved, "call")
 
-        # 反射绕过拦截: getattr(__builtins__, "eval") / getattr(os, "system") 或动态拼接属性名
-        if resolved in ("getattr", "builtins.getattr") and len(node.args) >= 2:
-            target_obj = self.resolve(dotted_name(node.args[0]))
-            attr_node = node.args[1]
-            if isinstance(attr_node, ast.Constant) and isinstance(attr_node.value, str):
-                attr_name = attr_node.value
-                if (target_obj in ("__builtins__", "builtins") and attr_name in FORBIDDEN_BUILTINS) or (
-                    target_obj in OS_MODULES and attr_name in FORBIDDEN_OS_ATTRS
-                ) or (f"{target_obj}.{attr_name}" in self.custom_forbidden):
-                    self.add_violation(f"line {node.lineno}: reflection bypass getattr({target_obj}, {attr_name!r}) is forbidden")
-            elif target_obj in ("__builtins__", "builtins") or target_obj in OS_MODULES:
-                self.add_violation(f"line {node.lineno}: dynamic reflection getattr({target_obj}, <expr>) is forbidden")
-
-        # 敏感系统路径读取拦截: open('/etc/passwd') 或 open(file='/etc/passwd')
-        if resolved in ("open", "builtins.open", "io.open"):
-            path_nodes = []
-            if node.args:
-                path_nodes.append(node.args[0])
-            for kw in node.keywords:
-                if kw.arg == "file":
-                    path_nodes.append(kw.value)
-            for arg0 in path_nodes:
-                if isinstance(arg0, ast.Constant) and isinstance(arg0.value, str):
-                    for p in SENSITIVE_PATH_PREFIXES:
-                        if arg0.value.startswith(p) or p in arg0.value:
-                            self.add_violation(f"line {node.lineno}: sensitive path access {arg0.value!r} is forbidden")
+            # 敏感系统路径与动态/写入 open() 拦截
+            if resolved in ("open", "builtins.open", "io.open"):
+                path_node = None
+                if node.args:
+                    path_node = node.args[0]
+                else:
+                    for kw in node.keywords:
+                        if kw.arg == "file":
+                            path_node = kw.value
                             break
+                if path_node is None or not (isinstance(path_node, ast.Constant) and isinstance(path_node.value, str)):
+                    self.add_violation(f"line {node.lineno}: dynamic path in open() is forbidden")
+                else:
+                    for p in SENSITIVE_PATH_PREFIXES:
+                        if path_node.value.startswith(p) or p in path_node.value:
+                            self.add_violation(f"line {node.lineno}: sensitive path access {path_node.value!r} is forbidden")
+                            break
+                mode_node = None
+                if len(node.args) >= 2:
+                    mode_node = node.args[1]
+                else:
+                    for kw in node.keywords:
+                        if kw.arg == "mode":
+                            mode_node = kw.value
+                            break
+                if mode_node is not None:
+                    if not (isinstance(mode_node, ast.Constant) and isinstance(mode_node.value, str)):
+                        self.add_violation(f"line {node.lineno}: dynamic mode in open() is forbidden")
+                    elif any(ch in mode_node.value for ch in ("w", "a", "x", "+")):
+                        self.add_violation(f"line {node.lineno}: write mode {mode_node.value!r} in open() is forbidden")
 
         self.generic_visit(node)
 
     def visit_Subscript(self, node):
-        base = self.resolve(dotted_name(node.value))
+        base_set = self.resolve_all(dotted_name(node.value))
         key = node.slice.value if isinstance(node.slice, ast.Constant) and isinstance(node.slice.value, str) else None
-        if base in ("__builtins__", "builtins", "__builtins__.__dict__", "builtins.__dict__"):
-            if key is None or key in FORBIDDEN_BUILTINS:
-                self.add_violation(f"line {node.lineno}: {base}[{key!r}] lookup is forbidden")
-        elif base in ("os.__dict__", "posix.__dict__", "nt.__dict__"):
-            if key is None or key in FORBIDDEN_OS_ATTRS:
-                self.add_violation(f"line {node.lineno}: {base}[{key!r}] lookup is forbidden")
+        for base in base_set:
+            if base in ("__builtins__", "builtins", "__builtins__.__dict__", "builtins.__dict__"):
+                if key is None or key in FORBIDDEN_BUILTINS:
+                    self.add_violation(f"line {node.lineno}: {base}[{key!r}] lookup is forbidden")
+            elif base in ("os.__dict__", "posix.__dict__", "nt.__dict__"):
+                if key is None or key in FORBIDDEN_OS_ATTRS:
+                    self.add_violation(f"line {node.lineno}: {base}[{key!r}] lookup is forbidden")
+            elif base == "sys.modules":
+                self.add_violation(f"line {node.lineno}: sys.modules[{key!r}] access is forbidden")
         self.generic_visit(node)
 
 def main():

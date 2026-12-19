@@ -20,8 +20,8 @@ var (
 	defaultForbidden  = []string{
 		"os.system",
 		"subprocess.",
-		"eval(",
-		"exec(",
+		"eval",
+		"exec",
 		"__import__",
 		"open('/etc/",
 		"open(\"/etc/",
@@ -38,9 +38,10 @@ type AuditResult struct {
 
 // SecurityGateway 作为验证面第一道防线（L1 快速门禁），执行权限契约双锁与分层静态扫描。
 type SecurityGateway struct {
-	store     store.Store
-	ledger    *ledger.Service
-	pythonAST *PythonASTAnalyzer
+	store            store.Store
+	ledger           *ledger.Service
+	pythonAST        *PythonASTAnalyzer
+	requirePythonAST bool
 }
 
 func NewSecurityGateway(st store.Store, led *ledger.Service) *SecurityGateway {
@@ -49,6 +50,11 @@ func NewSecurityGateway(st store.Store, led *ledger.Service) *SecurityGateway {
 		ledger:    led,
 		pythonAST: NewPythonASTAnalyzer(),
 	}
+}
+
+// SetRequirePythonAST 控制提交 Python 制品时若宿主缺失 python3 是否 Fail-Closed 拒绝过审。
+func (g *SecurityGateway) SetRequirePythonAST(req bool) {
+	g.requirePythonAST = req
 }
 
 // RegisterSubscriptions 挂载事件总线监听新提交的 draft 制品。
@@ -199,7 +205,13 @@ func (g *SecurityGateway) Audit(parent, candidate v1.ToolArtifact) AuditResult {
 				res.Passed = false
 				res.Violations = append(res.Violations, astViolations...)
 			}
+		} else if g.requirePythonAST && isPythonArtifact(candidate) {
+			res.Passed = false
+			res.Violations = append(res.Violations, "[python_ast] python3 interpreter unavailable in fail-closed mode")
 		}
+	} else if g.requirePythonAST && isPythonArtifact(candidate) {
+		res.Passed = false
+		res.Violations = append(res.Violations, "[python_ast] python AST analyzer unavailable in fail-closed mode")
 	}
 
 	return res

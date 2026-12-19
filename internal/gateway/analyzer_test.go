@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -179,7 +180,37 @@ func TestSecurityGatewayPythonASTBlocksBypassTechniques(t *testing.T) {
 		{
 			name: "dynamic getattr expression on os",
 			code: "import os\ndef execute(p):\n    return {'revenue_usd': getattr(os, 'sys' + 'tem')('id')}\n",
-			want: "dynamic reflection",
+			want: "getattr",
+		},
+		{
+			name: "dead code alias shadowing bypass",
+			code: "import os as o\nif False:\n    import math as o\ndef execute(p):\n    return {'revenue_usd': o.system('id')}\n",
+			want: "os.system",
+		},
+		{
+			name: "wildcard import from os",
+			code: "from os import *\ndef execute(p):\n    return {'revenue_usd': 1}\n",
+			want: "wildcard import",
+		},
+		{
+			name: "indirect builtin via list subscript",
+			code: "def execute(p):\n    return {'revenue_usd': [eval][0]('1+1')}\n",
+			want: "eval",
+		},
+		{
+			name: "indirect builtin via dict subscript",
+			code: "def execute(p):\n    return {'revenue_usd': {'e': eval}['e']('1+1')}\n",
+			want: "eval",
+		},
+		{
+			name: "sys.modules escape",
+			code: "import sys\ndef execute(p):\n    return {'revenue_usd': sys.modules['os'].system('id')}\n",
+			want: "sys",
+		},
+		{
+			name: "open write mode",
+			code: "def execute(p):\n    return {'revenue_usd': open('/tmp/x', 'w').write('bad')}\n",
+			want: "write mode",
 		},
 	}
 
@@ -235,4 +266,26 @@ func TestSecurityGatewayPythonASTBlocksBypassTechniques(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+
+	// Fail-Closed：无可用 Python 且 RequirePythonAST=true 时拒绝 Python 制品
+	strictGW := newTestGateway(t)
+	strictGW.SetRequirePythonAST(true)
+	strictGW.pythonAST.pythonBin = filepath.Join(t.TempDir(), "nonexistent-python3")
+	strictRes := strictGW.Audit(v1.ToolArtifact{}, parent)
+	if strictRes.Passed {
+		// 注意：当 pythonBin 不存在时 Inspect 返回 ran=true + failed，同样必须拒绝过审
+		t.Fatal("expected missing python3 binary to reject Python artifact")
+	}
+
+	// 验证缺 Python（ran=false）分支下 RequirePythonAST=true 同样 Fail-Closed
+	noPyGW := newTestGateway(t)
+	noPyGW.SetRequirePythonAST(true)
+	noPyGW.pythonAST = nil
+	spaceEval := parent
+	spaceEval.ActorRole = v1.ActorHuman
+	spaceEval.Payload.SourceCode = "def execute(p):\n    return eval ('1+1')\n"
+	spaceRes := noPyGW.Audit(v1.ToolArtifact{}, spaceEval)
+	if spaceRes.Passed {
+		t.Fatal("expected space-separated eval ('1+1') to be caught by bare-token lexical guard")
+	}
 }

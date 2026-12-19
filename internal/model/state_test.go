@@ -43,9 +43,41 @@ func TestValidateMutationLocksBlocksDarwinEscalation(t *testing.T) {
 	// 场景 1: Darwin 仅修改源码 -> 必须放行
 	safeCand := parent
 	safeCand.ActorRole = v1.ActorDarwin
+	safeCand.ParentHash = parent.ContentHash
 	safeCand.Payload.SourceCode = "v2"
 	if err := ValidateMutationLocks(parent, safeCand); err != nil {
 		t.Fatalf("expected code-only darwin mutation to pass, got %v", err)
+	}
+
+	// 场景 1b: Darwin 篡改 entrypoint / name / parent_hash 或大小写角色 -> 必须拒绝
+	badEP := safeCand
+	badEP.Payload.Entrypoint = "main.js:execute"
+	if err := ValidateMutationLocks(parent, badEP); err == nil || !strings.Contains(err.Error(), "entrypoint") {
+		t.Fatalf("expected entrypoint lock violation, got %v", err)
+	}
+	badName := safeCand
+	badName.Name = "tool:evil"
+	if err := ValidateMutationLocks(parent, badName); err == nil || !strings.Contains(err.Error(), "tool name") {
+		t.Fatalf("expected tool name lock violation, got %v", err)
+	}
+	badParent := safeCand
+	badParent.ParentHash = "sha256:other"
+	if err := ValidateMutationLocks(parent, badParent); err == nil || !strings.Contains(err.Error(), "parent_hash") {
+		t.Fatalf("expected parent_hash lock violation, got %v", err)
+	}
+	upperRole := badEP
+	upperRole.ActorRole = v1.ActorRole(" DARWIN ")
+	if err := ValidateMutationLocks(parent, upperRole); err == nil {
+		t.Fatal("expected normalized darwin role to still be locked")
+	}
+
+	// 场景 1c: ValidateAliasRef 阻断内嵌 sha512: 哈希硬编码
+	if err := ValidateAliasRef("tool:foo@sha512:deadbeef"); err == nil {
+		t.Fatal("expected embedded sha512: alias ref rejected")
+	}
+	// 终态自流转拒绝
+	if err := ValidateArtifactTransition(ArtifactAuditRejected, ArtifactAuditRejected); err == nil {
+		t.Fatal("expected terminal self transition audit_rejected->audit_rejected rejected")
 	}
 
 	// 场景 2: Darwin 企图篡改 egress_allowlist 越权放行全网 -> 必须拒绝

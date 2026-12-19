@@ -406,6 +406,7 @@ func NewAllInOneWithDeps(cfg config.Config, customStore store.Store, customBus e
 	}
 
 	gw := gateway.NewSecurityGateway(st, led)
+	gw.SetRequirePythonAST(!strings.EqualFold(strings.TrimSpace(cfg.Mode), "dev"))
 	sb := sandbox.NewRunner(sbDriver, st, led, rt)
 	tel := telemetry.NewCollector(cfg.Telemetry, st, led, rt, bus)
 

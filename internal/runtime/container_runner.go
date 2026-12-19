@@ -58,7 +58,7 @@ func (execCommandRunner) Run(ctx context.Context, name string, args []string, st
 	}
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
-	return cmd.Run()
+	return runCmdWithProcessTree(ctx, cmd)
 }
 
 // ContainerConfig 配置基于 Docker / Rootless Podman 的 Tier 1 强隔离容器执行器。
@@ -720,10 +720,15 @@ func removeTempDirBestEffort(tmpDir string) {
 		if err != nil {
 			return nil
 		}
-		if d.IsDir() {
-			_ = os.Chmod(path, 0o755)
-		} else {
-			_ = os.Chmod(path, 0o644)
+		// 严禁跟随符号链接或修改设备/FIFO 文件权限，防止容器/Wasm 通过软链篡改宿主机敏感文件为全局可读
+		typ := d.Type()
+		if typ&os.ModeSymlink != 0 {
+			return nil
+		}
+		if typ.IsDir() {
+			_ = os.Chmod(path, 0o700)
+		} else if typ.IsRegular() {
+			_ = os.Chmod(path, 0o600)
 		}
 		return nil
 	})

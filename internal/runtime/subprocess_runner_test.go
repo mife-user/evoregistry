@@ -3,6 +3,7 @@ package runtime
 import (
 	"context"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -483,5 +484,104 @@ def execute(params):
 	cRes := exec.Execute(cCtx, art, nil)
 	if cRes.Success || cRes.ErrorType != "ContextCanceled" {
 		t.Fatalf("expected ContextCanceled, got %+v", cRes)
+	}
+}
+
+func TestSubprocessSecurityHardening(t *testing.T) {
+	// 1. Windows 保留设备名拒绝
+	for _, ep := range []string{"CON:execute", "nul.py:execute", "COM1:execute", "lpt9.js:execute"} {
+		if _, _, _, err := parseEntrypoint(ep); err == nil {
+			t.Fatalf("expected reserved device name entrypoint %q rejected", ep)
+		}
+	}
+
+	// 2. 新增敏感环境变量黑名单
+	for _, k := range []string{"COMSPEC", "LD_AUDIT", "GLIBC_TUNABLES", "NODE_EXTRA_CA_CERTS", "SOCKS_PROXY", "ALL_PROXY", "NO_PROXY", "FTP_PROXY"} {
+		if !isReservedEnvKey(k) {
+			t.Fatalf("expected env key %q reserved", k)
+		}
+	}
+
+	// 3. NO_PROXY=* 禁止注入子进程
+	execNoProxy := NewSubprocessExecutor(SubprocessConfig{})
+	env := execNoProxy.buildSanitizedEnv(t.TempDir(), "", &EgressSession{ProxyURL: "http://evoreg:tok@127.0.0.1:8080", NoProxy: "*"})
+	for _, kv := range env {
+		if strings.HasPrefix(strings.ToUpper(kv), "NO_PROXY=") {
+			t.Fatalf("expected NO_PROXY=* dropped, got %q", kv)
+		}
+	}
+
+	// 4. EgressAllowlist 非空且 Egress==nil 必须 Fail-Closed
+	artEgress := v1.ToolArtifact{
+		Name:               "tool:needs_egress",
+		RuntimeFingerprint: v1.RuntimeFingerprint{BaseImage: "python:3.11-slim", TimeoutMS: 2000},
+		SecurityManifest:   v1.SecurityManifest{EgressAllowlist: []string{`^https://api\.example\.com/.*`}},
+		Payload:            v1.ToolPayload{Entrypoint: "main:execute", SourceCode: "def execute(p): return {}"},
+	}
+	res := execNoProxy.Execute(context.Background(), artEgress, nil)
+	if res.Success || res.ErrorType != "EgressSetupError" {
+		t.Fatalf("expected EgressSetupError fail-closed, got %+v", res)
+	}
+
+	// 5. 相对 WorkBaseDir 不得因 cmd.Dir 双拼而失败
+	if _, err := FindPythonBinary(); err == nil {
+		relExec := NewSubprocessExecutor(SubprocessConfig{WorkBaseDir: filepath.Join(".", "rel-test-work-"+t.Name())})
+		defer os.RemoveAll(relExec.cfg.WorkBaseDir)
+		okArt := v1.ToolArtifact{
+			Name:               "tool:rel_workdir",
+			RuntimeFingerprint: v1.RuntimeFingerprint{BaseImage: "python:3.11-slim", TimeoutMS: 3000},
+			Payload:            v1.ToolPayload{Entrypoint: "main:execute", SourceCode: "def execute(p): return {'ok': True}"},
+		}
+		r := relExec.Execute(context.Background(), okArt, nil)
+		if !r.Success || r.Output["ok"] != true {
+			t.Fatalf("expected relative WorkBaseDir to work, got %+v", r)
+		}
+	}
+
+	// 6. 超时强杀进程树不挂起（含孙进程）
+	if _, err := FindPythonBinary(); err == nil {
+		treeExec := NewSubprocessExecutor(SubprocessConfig{})
+		treeArt := v1.ToolArtifact{
+			Name:               "tool:grandchild_timeout",
+			RuntimeFingerprint: v1.RuntimeFingerprint{BaseImage: "python:3.11-slim", TimeoutMS: 400},
+			Payload: v1.ToolPayload{
+				Entrypoint: "main:execute",
+				SourceCode: `import subprocess, sys, time
+def execute(p):
+    subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    time.sleep(30)
+    return {}
+`,
+			},
+		}
+		start := time.Now()
+		r := treeExec.Execute(context.Background(), treeArt, nil)
+		elapsed := time.Since(start)
+		if r.Success || r.ErrorType != "TimeoutError" {
+			t.Fatalf("expected TimeoutError, got %+v", r)
+		}
+		if elapsed > 4*time.Second {
+			t.Fatalf("expected process tree killed promptly, took %s", elapsed)
+		}
+	}
+
+	// 7. removeTempDirBestEffort 绝不跟随 symlink 修改宿主机目标文件权限
+	targetDir := t.TempDir()
+	targetFile := filepath.Join(targetDir, "secret.key")
+	if err := os.WriteFile(targetFile, []byte("secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	targetInfoBefore, _ := os.Stat(targetFile)
+	sandboxTmp := t.TempDir()
+	linkPath := filepath.Join(sandboxTmp, "escape-link")
+	if err := os.Symlink(targetFile, linkPath); err == nil {
+		removeTempDirBestEffort(sandboxTmp)
+		targetInfoAfter, err := os.Stat(targetFile)
+		if err != nil {
+			t.Fatalf("target file disappeared: %v", err)
+		}
+		if targetInfoAfter.Mode() != targetInfoBefore.Mode() {
+			t.Fatalf("symlink target mode altered: before=%v after=%v", targetInfoBefore.Mode(), targetInfoAfter.Mode())
+		}
 	}
 }

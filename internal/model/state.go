@@ -68,10 +68,15 @@ var allowedArtifactTransitions = map[ArtifactState]map[ArtifactState]bool{
 	},
 }
 
-// ValidateArtifactTransition 严格校验制品状态流转，杜绝跳过审计或沙盒直接上线。
+// ValidateArtifactTransition 严格校验制品状态流转，杜绝跳过审计或沙盒直接上线，并禁止未知态与终态自流转。
 func ValidateArtifactTransition(from, to ArtifactState) error {
 	if from == to {
-		return nil
+		switch from {
+		case ArtifactDraft, ArtifactPendingAudit, ArtifactTesting, ArtifactActive, ArtifactDeprecated:
+			return nil
+		default:
+			return fmt.Errorf("illegal artifact state transition: %s -> %s", from, to)
+		}
 	}
 	targets, ok := allowedArtifactTransitions[from]
 	if !ok || !targets[to] {
@@ -81,13 +86,23 @@ func ValidateArtifactTransition(from, to ArtifactState) error {
 }
 
 // ValidateMutationLocks 实现 v4.0 权限与契约双锁：
-// 当提交主体为 Darwin 自动演化引擎时，严禁修改安全清单、输入输出契约、副作用等级与运行时指纹，仅允许重写 payload.source_code。
+// 当提交主体为 Darwin 自动演化引擎时，严禁修改安全清单、输入输出契约、副作用等级、入口点、工具名、父哈希与运行时指纹，仅允许重写 payload.source_code。
 func ValidateMutationLocks(parent, candidate v1.ToolArtifact) error {
-	if candidate.ActorRole != v1.ActorDarwin {
+	normalizedRole := strings.ToLower(strings.TrimSpace(string(candidate.ActorRole)))
+	if normalizedRole != string(v1.ActorDarwin) {
 		return nil
 	}
 	if parent.ContentHash == "" {
 		return errors.New("darwin mutation requires a valid parent artifact")
+	}
+	if candidate.ParentHash != parent.ContentHash {
+		return fmt.Errorf("privilege lock violation: darwin parent_hash mismatch (%s != %s)", candidate.ParentHash, parent.ContentHash)
+	}
+	if candidate.Name != parent.Name {
+		return fmt.Errorf("privilege lock violation: darwin cannot alter tool name (%s -> %s)", parent.Name, candidate.Name)
+	}
+	if strings.TrimSpace(candidate.Payload.Entrypoint) != strings.TrimSpace(parent.Payload.Entrypoint) {
+		return fmt.Errorf("privilege lock violation: darwin cannot alter payload.entrypoint (%s -> %s)", parent.Payload.Entrypoint, candidate.Payload.Entrypoint)
 	}
 
 	// 1. 副作用等级锁定
@@ -147,7 +162,7 @@ func ValidateAliasRef(ref string) error {
 		return fmt.Errorf("invalid alias ref %q: contains whitespace", ref)
 	}
 	lower := strings.ToLower(trimmed)
-	if strings.Contains(lower, "sha256:") || strings.HasPrefix(lower, "sha512:") {
+	if strings.Contains(lower, "sha256:") || strings.Contains(lower, "sha512:") {
 		return fmt.Errorf("alias ref %q violates alias-only rule (content hash forbidden)", ref)
 	}
 	parts := strings.Split(trimmed, "@")

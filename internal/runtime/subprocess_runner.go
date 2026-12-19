@@ -209,8 +209,19 @@ func (e *SubprocessExecutor) Execute(ctx context.Context, artifact v1.ToolArtifa
 	// 将实际执行与临时沙盒准备起点放在冷二进制探测之后，避免首次探测计入工具超时阈值。
 	start := time.Now()
 
-	if e.cfg.WorkBaseDir != "" {
-		if err := os.MkdirAll(e.cfg.WorkBaseDir, 0o700); err != nil {
+	workBase := e.cfg.WorkBaseDir
+	if workBase != "" {
+		absBase, absErr := filepath.Abs(workBase)
+		if absErr != nil {
+			return ExecutionResult{
+				Success:      false,
+				ErrorType:    "SandboxSetupError",
+				ErrorMessage: fmt.Sprintf("resolve work base dir: %v", absErr),
+				DurationMS:   MeasureExecution(start),
+			}
+		}
+		workBase = absBase
+		if err := os.MkdirAll(workBase, 0o700); err != nil {
 			return ExecutionResult{
 				Success:      false,
 				ErrorType:    "SandboxSetupError",
@@ -220,7 +231,7 @@ func (e *SubprocessExecutor) Execute(ctx context.Context, artifact v1.ToolArtifa
 		}
 	}
 
-	tmpDir, err := os.MkdirTemp(e.cfg.WorkBaseDir, "evoreg-run-*")
+	tmpDir, err := os.MkdirTemp(workBase, "evoreg-run-*")
 	if err != nil {
 		return ExecutionResult{
 			Success:      false,
@@ -229,7 +240,16 @@ func (e *SubprocessExecutor) Execute(ctx context.Context, artifact v1.ToolArtifa
 			DurationMS:   MeasureExecution(start),
 		}
 	}
-	defer os.RemoveAll(tmpDir)
+	defer removeTempDirBestEffort(tmpDir)
+
+	if len(artifact.SecurityManifest.EgressAllowlist) > 0 && e.cfg.Egress == nil {
+		return ExecutionResult{
+			Success:      false,
+			ErrorType:    "EgressSetupError",
+			ErrorMessage: "egress allowlist configured but no egress proxy hook attached (fail-closed)",
+			DurationMS:   MeasureExecution(start),
+		}
+	}
 
 	var egressSess *EgressSession
 	if e.cfg.Egress != nil {
@@ -297,7 +317,7 @@ func (e *SubprocessExecutor) Execute(ctx context.Context, artifact v1.ToolArtifa
 	cmd.Stdout = stdoutBuf
 	cmd.Stderr = stderrBuf
 
-	runErr := cmd.Run()
+	runErr := runCmdWithProcessTree(runCtx, cmd)
 	durationMS := MeasureExecution(start)
 	summary := finishEgress()
 
@@ -492,8 +512,14 @@ func (e *SubprocessExecutor) buildSanitizedEnv(tmpDir, binDir string, sess *Egre
 		envMap["HTTPS_PROXY"] = sess.ProxyURL
 		envMap["http_proxy"] = sess.ProxyURL
 		envMap["https_proxy"] = sess.ProxyURL
-		envMap["NO_PROXY"] = sess.NoProxy
-		envMap["no_proxy"] = sess.NoProxy
+		noProxy := strings.TrimSpace(sess.NoProxy)
+		if noProxy == "*" {
+			noProxy = ""
+		}
+		if noProxy != "" {
+			envMap["NO_PROXY"] = noProxy
+			envMap["no_proxy"] = noProxy
+		}
 	}
 
 	keys := make([]string, 0, len(envMap))
@@ -512,12 +538,25 @@ func (e *SubprocessExecutor) buildSanitizedEnv(tmpDir, binDir string, sess *Egre
 func isReservedEnvKey(k string) bool {
 	switch strings.ToUpper(k) {
 	case "PATH", "HOME", "USERPROFILE", "TMPDIR", "TEMP", "TMP",
-		"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+		"COMSPEC", "PATHEXT", "SYSTEMROOT", "WINDIR",
+		"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "SOCKS_PROXY", "FTP_PROXY", "NO_PROXY",
 		"PYTHONDONTWRITEBYTECODE", "PYTHONNOUSERSITE", "PYTHONUTF8",
-		"PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP",
-		"NODE_OPTIONS", "NODE_PATH",
-		"LD_PRELOAD", "LD_LIBRARY_PATH", "DYLD_INSERT_LIBRARIES", "DYLD_LIBRARY_PATH",
-		"BASH_ENV", "ENV":
+		"PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP", "PYTHONINSPECT",
+		"NODE_OPTIONS", "NODE_PATH", "NODE_EXTRA_CA_CERTS",
+		"LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT", "LD_DEBUG", "GLIBC_TUNABLES",
+		"DYLD_INSERT_LIBRARIES", "DYLD_LIBRARY_PATH",
+		"BASH_ENV", "ENV", "SHELLOPTS", "PS4":
+		return true
+	default:
+		return false
+	}
+}
+
+func isWindowsReservedDeviceName(name string) bool {
+	switch strings.ToUpper(name) {
+	case "CON", "PRN", "AUX", "NUL",
+		"COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+		"LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9":
 		return true
 	default:
 		return false
@@ -549,6 +588,9 @@ func parseEntrypoint(ep string) (modName, funcName, extHint string, err error) {
 
 	if !identPattern.MatchString(rawMod) {
 		return "", "", "", fmt.Errorf("invalid entrypoint module %q", parts[0])
+	}
+	if isWindowsReservedDeviceName(rawMod) {
+		return "", "", "", fmt.Errorf("invalid entrypoint module %q: reserved device name", parts[0])
 	}
 	if strings.HasPrefix(strings.ToLower(rawMod), "_evoreg_") {
 		return "", "", "", fmt.Errorf("invalid entrypoint module %q: reserved _evoreg_ prefix", parts[0])
@@ -604,23 +646,33 @@ func prepareRuntimeFiles(tmpDir, lang, modName, funcName, extHint, sourceCode st
 }
 
 func readLimitedFile(path string, maxBytes int64) ([]byte, error) {
-	info, err := os.Lstat(path)
+	dir := filepath.Dir(path)
+	base := filepath.Base(path)
+	if base == "" || base == "." || base == string(filepath.Separator) {
+		return nil, fmt.Errorf("invalid result path %q", path)
+	}
+	// 使用 Go 1.24 原生 os.OpenRoot 限制打开操作在目标目录内且不跟随目录外软链，消除 Lstat->Open TOCTOU。
+	root, err := os.OpenRoot(dir)
 	if err != nil {
 		return nil, err
 	}
-	// 严禁打开符号链接、FIFO 命名管道或设备文件，防止阻塞挂起协程或宿主机文件越权读取。
+	defer root.Close()
+	info, err := root.Lstat(base)
+	if err != nil {
+		return nil, err
+	}
 	if !info.Mode().IsRegular() {
 		return nil, fmt.Errorf("result path %q is not a regular file (mode=%s)", path, info.Mode())
 	}
-	f, err := os.Open(path)
+	f, err := root.Open(base)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
 	if stat, statErr := f.Stat(); statErr != nil {
 		return nil, statErr
-	} else if !stat.Mode().IsRegular() {
-		return nil, fmt.Errorf("result file %q changed to non-regular mode", path)
+	} else if !stat.Mode().IsRegular() || !os.SameFile(info, stat) {
+		return nil, fmt.Errorf("result file %q changed during open (TOCTOU rejected)", path)
 	}
 	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
 	if err != nil {

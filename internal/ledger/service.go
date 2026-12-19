@@ -235,11 +235,17 @@ func (s *Service) RecordAttestation(
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if att.ID == "" {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if strings.TrimSpace(att.ID) == "" {
 		att.ID = newAttestationID()
 	}
 	if att.IssuedAt.IsZero() {
 		att.IssuedAt = time.Now().UTC()
+	}
+	if att.ContentHash != "" && att.ContentHash != contentHash {
+		return fmt.Errorf("attestation content_hash %q does not match %q", att.ContentHash, contentHash)
 	}
 	att.ContentHash = contentHash
 	if ar, ok := s.store.(store.AttestationRecorder); ok {

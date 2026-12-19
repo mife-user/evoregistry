@@ -156,4 +156,45 @@ func TestCanonicalJSONRFC8785Compliance(t *testing.T) {
 	if _, err := CanonicalJSON(deep); err == nil {
 		t.Fatal("expected depth > 128 rejected")
 	}
+
+	// 6. 循环指针引用必须报错而非栈溢出崩溃
+	type cycNode struct {
+		Next *cycNode
+	}
+	c := &cycNode{}
+	c.Next = c
+	if _, err := CanonicalJSON(c); err == nil {
+		t.Fatal("expected cyclic pointer rejected")
+	}
+
+	// 7. json.RawMessage 重复键与孤立代理拒绝
+	if _, err := CanonicalJSON(json.RawMessage(`{"a":1,"a":2}`)); err == nil {
+		t.Fatal("expected duplicate key in json.RawMessage rejected")
+	}
+	if _, err := CanonicalJSON(json.RawMessage(`"\ud800"`)); err == nil {
+		t.Fatal("expected lone high surrogate rejected")
+	}
+	if _, err := CanonicalJSON(json.RawMessage(`"\udc00"`)); err == nil {
+		t.Fatal("expected lone low surrogate rejected")
+	}
+	if out, err := CanonicalJSON(json.RawMessage(`"\uD83D\uDE00"`)); err != nil || string(out) != `"😀"` {
+		t.Fatalf("expected valid surrogate pair accepted, got out=%q err=%v", string(out), err)
+	}
+
+	// 8. 数值下溢规整为 0，上溢拒绝
+	if out, err := CanonicalJSON(json.Number("1e-400")); err != nil || string(out) != "0" {
+		t.Fatalf("expected underflow 1e-400 normalized to 0, got out=%q err=%v", string(out), err)
+	}
+	if _, err := CanonicalJSON(json.Number("1e400")); err == nil {
+		t.Fatal("expected overflow 1e400 rejected")
+	}
+
+	// 9. json:"-" 字段应跳过校验
+	type withIgnored struct {
+		Name string  `json:"name"`
+		Skip float64 `json:"-"`
+	}
+	if out, err := CanonicalJSON(withIgnored{Name: "ok", Skip: math.NaN()}); err != nil || string(out) != `{"name":"ok"}` {
+		t.Fatalf("expected json:\"-\" field skipped, got out=%q err=%v", string(out), err)
+	}
 }

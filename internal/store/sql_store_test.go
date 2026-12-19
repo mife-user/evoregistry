@@ -28,6 +28,7 @@ type stubDBState struct {
 	mu            sync.Mutex
 	queries       []string
 	pgColsPresent bool
+	pgColsErr     error
 	artifacts     map[string]stubArtifactRow
 	attestations []stubAttRow
 	routes       map[string]v1.AliasRoute
@@ -389,6 +390,13 @@ func (c *stubConn) QueryContext(_ context.Context, query string, args []driver.N
 
 	q := strings.TrimSpace(query)
 	switch {
+	case strings.HasPrefix(q, "SELECT created_at FROM approvals WHERE id"):
+		id := args[0].Value.(string)
+		wantStatus := args[1].Value.(string)
+		if ap, ok := c.state.approvals[id]; ok && ap.Status == wantStatus {
+			return &stubRows{cols: []string{"created_at"}, rows: [][]driver.Value{{ap.CreatedAt}}}, nil
+		}
+		return &stubRows{cols: []string{"created_at"}}, nil
 	case strings.HasPrefix(q, "SELECT state FROM artifacts WHERE content_hash"):
 		h := args[0].Value.(string)
 		if r, ok := c.state.artifacts[h]; ok {
@@ -396,6 +404,9 @@ func (c *stubConn) QueryContext(_ context.Context, query string, args []driver.N
 		}
 		return &stubRows{cols: []string{"state"}}, nil
 	case strings.HasPrefix(q, "SELECT column_name FROM information_schema.columns"):
+		if c.state.pgColsErr != nil {
+			return nil, c.state.pgColsErr
+		}
 		var rows [][]driver.Value
 		if c.state.pgColsPresent {
 			rows = append(rows, []driver.Value{"claimed_until"}, []driver.Value{"claimed_by"})
@@ -1006,6 +1017,12 @@ func TestH207SQLStoreContextCASAttestationAndPGMigration(t *testing.T) {
 	if alterCount != 2 {
 		t.Fatalf("expected 2 conditional ALTER TABLE statements when columns missing, got %d", alterCount)
 	}
+	// information_schema 查询失败必须 Fail-Closed 报错
+	pgState.pgColsErr = errors.New("permission denied for information_schema")
+	if err := pgStore.InitSchema(ctx); err == nil {
+		t.Fatal("expected InitSchema to fail closed when information_schema query errors")
+	}
+	pgState.pgColsErr = nil
 
 	// 2. ApprovalStoreExt CAS 与 PutApproval 全列更新
 	ap := v1.ApprovalRequest{ID: "apr-cas-1", ToolName: "tool:a", AliasURI: "tool:a@stable", TargetHash: "sha256:a1", Action: "promote_write_tool", Status: "pending"}
@@ -1040,6 +1057,23 @@ func TestH207SQLStoreContextCASAttestationAndPGMigration(t *testing.T) {
 	}
 	if err := pgStore.RecordAttestationContext(ctx, art.ContentHash, model.ArtifactActive, att); !errors.Is(err, ErrArtifactTransitionConflict) {
 		t.Fatalf("expected ErrArtifactTransitionConflict on wrong expectedState, got %v", err)
+	}
+	if err := pgStore.RecordAttestationContext(ctx, art.ContentHash, model.ArtifactTesting, v1.Attestation{}); err == nil {
+		t.Fatal("expected empty attestation ID rejected")
+	}
+	if err := pgStore.RecordAttestationContext(ctx, art.ContentHash, model.ArtifactTesting, v1.Attestation{ID: "att-bad", ContentHash: "sha256:other"}); err == nil {
+		t.Fatal("expected mismatched attestation content_hash rejected")
+	}
+	// UpdateApprovalCAS 零值 CreatedAt 必须保留原值且拒绝空 Status
+	apZero := v1.ApprovalRequest{ID: "apr-cas-1", ToolName: "tool:a-upd", Status: "rejected"}
+	if err := pgStore.UpdateApprovalCAS("approved", apZero); err != nil {
+		t.Fatalf("UpdateApprovalCAS zero CreatedAt failed: %v", err)
+	}
+	if err := pgStore.UpdateApprovalCAS("rejected", v1.ApprovalRequest{ID: "apr-cas-1", Status: ""}); err == nil {
+		t.Fatal("expected empty status rejected by UpdateApprovalCAS")
+	}
+	if gotAfter, ok, err := pgStore.GetApprovalContext(ctx, "apr-cas-1"); err != nil || !ok || !gotAfter.CreatedAt.Equal(gotAp.CreatedAt) {
+		t.Fatalf("expected CreatedAt preserved across UpdateApprovalCAS, got %v want %v err=%v", gotAfter.CreatedAt, gotAp.CreatedAt, err)
 	}
 	atts, err := pgStore.ListAttestationsContext(ctx, art.ContentHash)
 	if err != nil || len(atts) != 1 || atts[0].Verdict != "pending_approval" {

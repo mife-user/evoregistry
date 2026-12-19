@@ -510,7 +510,7 @@ func (s *RemoteStore) GetApprovalErr(id string) (v1.ApprovalRequest, bool, error
 	}
 	var ap v1.ApprovalRequest
 	status, _, err := s.caller.doJSON(context.Background(), http.MethodGet, "/v1/internal/store/approvals/"+url.PathEscape(id), nil, &ap)
-	if status == http.StatusNotFound {
+	if status == http.StatusNotFound && err != nil && strings.HasPrefix(err.Error(), "http 404") {
 		return v1.ApprovalRequest{}, false, nil
 	}
 	if err != nil {
@@ -540,6 +540,12 @@ func (s *RemoteStore) ListApprovalsErr() ([]v1.ApprovalRequest, error) {
 func (s *RemoteStore) UpdateApprovalCAS(expectedStatus string, updated v1.ApprovalRequest) error {
 	if strings.TrimSpace(updated.ID) == "" {
 		return errors.New("approval id is required")
+	}
+	if strings.TrimSpace(expectedStatus) == "" {
+		return errors.New("expected approval status is required")
+	}
+	if strings.TrimSpace(updated.Status) == "" {
+		return errors.New("approval status is required")
 	}
 	status, msg, err := s.caller.doJSON(context.Background(), http.MethodPut, "/v1/internal/store/approvals/"+url.PathEscape(updated.ID)+"/cas", approvalCASReq{
 		ExpectedStatus: expectedStatus,

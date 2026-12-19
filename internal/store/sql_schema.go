@@ -39,7 +39,6 @@ func SchemaStatements(dialect SQLDialect) []string {
     issued_by           TEXT NOT NULL,
     issued_at           ` + tsType + ` NOT NULL
 )`,
-		`CREATE INDEX IF NOT EXISTS idx_attestations_hash ON attestations(content_hash)`,
 		`CREATE INDEX IF NOT EXISTS idx_attestations_hash_issued ON attestations(content_hash, issued_at ASC)`,
 		`CREATE TABLE IF NOT EXISTS alias_routes (
     alias_uri           TEXT PRIMARY KEY,
@@ -96,7 +95,7 @@ func SchemaStatements(dialect SQLDialect) []string {
     dispatched_at       ` + tsType + `
 )`,
 		`CREATE INDEX IF NOT EXISTS idx_outbox_pending ON outbox_events(status, created_at)`,
-		`CREATE INDEX IF NOT EXISTS idx_outbox_pending_ready ON outbox_events(created_at, event_id) WHERE status = 'pending'`,
+		`CREATE INDEX IF NOT EXISTS idx_outbox_pending_ready ON outbox_events(status, created_at, event_id)`,
 		`CREATE TABLE IF NOT EXISTS skills (
     name                TEXT PRIMARY KEY,
     content_hash        TEXT NOT NULL,

@@ -1046,6 +1046,9 @@ func (s *MemoryWALStore) UpdateApprovalCAS(expectedStatus string, updated v1.App
 	if strings.TrimSpace(expectedStatus) == "" {
 		return errors.New("expected approval status is required")
 	}
+	if strings.TrimSpace(updated.Status) == "" {
+		return errors.New("approval status is required")
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	cur, ok := s.approvals[updated.ID]
@@ -1067,6 +1070,12 @@ func (s *MemoryWALStore) RecordAttestation(contentHash string, expectedState mod
 	if strings.TrimSpace(contentHash) == "" {
 		return errors.New("content_hash is required")
 	}
+	if strings.TrimSpace(att.ID) == "" {
+		return errors.New("attestation id is required")
+	}
+	if att.ContentHash != "" && att.ContentHash != contentHash {
+		return fmt.Errorf("attestation content_hash %q does not match %q", att.ContentHash, contentHash)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	rec, ok := s.artifacts[contentHash]
@@ -1075,6 +1084,13 @@ func (s *MemoryWALStore) RecordAttestation(contentHash string, expectedState mod
 	}
 	if expectedState != "" && rec.State != expectedState {
 		return fmt.Errorf("%w: artifact %s in state %s, want %s", ErrArtifactTransitionConflict, contentHash, rec.State, expectedState)
+	}
+	for _, list := range s.attestations {
+		for _, existing := range list {
+			if existing.ID == att.ID {
+				return fmt.Errorf("attestation %s already exists", att.ID)
+			}
+		}
 	}
 	cp := cloneAttestation(att)
 	cp.ContentHash = contentHash

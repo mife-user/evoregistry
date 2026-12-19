@@ -90,7 +90,8 @@ func (s *SQLStore) InitSchema(ctx context.Context) error {
 		}
 	}
 	if s.dialect == DialectSQLite {
-		// 注：SQLite PRAGMA foreign_keys 为连接级开关，生产 DSN 仍建议携带 _foreign_keys=on 覆盖连接池全部连接。
+		// 限制单连接避免多连接池上连接级 PRAGMA foreign_keys 漂移。
+		s.db.SetMaxOpenConns(1)
 		if _, err := s.db.ExecContext(ctx, `PRAGMA foreign_keys = ON`); err != nil {
 			return fmt.Errorf("enable sqlite foreign_keys: %w", err)
 		}
@@ -107,10 +108,9 @@ func (s *SQLStore) InitSchema(ctx context.Context) error {
 }
 
 func (s *SQLStore) ensurePostgresOutboxColumns(ctx context.Context) error {
-	rows, err := s.db.QueryContext(ctx, `SELECT column_name FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'outbox_events' AND column_name IN ('claimed_until', 'claimed_by')`)
+	rows, err := s.db.QueryContext(ctx, `SELECT column_name FROM information_schema.columns WHERE table_schema = COALESCE(current_schema(), 'public') AND table_name = 'outbox_events' AND column_name IN ('claimed_until', 'claimed_by')`)
 	if err != nil {
-		// 轻量级内存 stub 驱动未实现 information_schema 时安全跳过
-		return nil
+		return fmt.Errorf("check postgres outbox_events columns: %w", err)
 	}
 	defer rows.Close()
 	cols := make(map[string]bool)
@@ -379,7 +379,7 @@ func (s *SQLStore) ListArtifactsContext(ctx context.Context) ([]ArtifactRecord, 
 	}
 	defer rows.Close()
 
-	var out []ArtifactRecord
+	out := make([]ArtifactRecord, 0)
 	for rows.Next() {
 		var artJSON, stateStr string
 		var updatedAt time.Time
@@ -511,6 +511,12 @@ func (s *SQLStore) RecordAttestationContext(ctx context.Context, contentHash str
 	if strings.TrimSpace(contentHash) == "" {
 		return errors.New("content_hash is required")
 	}
+	if strings.TrimSpace(att.ID) == "" {
+		return errors.New("attestation id is required")
+	}
+	if att.ContentHash != "" && att.ContentHash != contentHash {
+		return fmt.Errorf("attestation content_hash %q does not match %q", att.ContentHash, contentHash)
+	}
 	attCopy := cloneAttestation(att)
 	attCopy.ContentHash = contentHash
 	if attCopy.IssuedAt.IsZero() {
@@ -570,7 +576,7 @@ func (s *SQLStore) ListAttestationsContext(ctx context.Context, contentHash stri
 	}
 	defer rows.Close()
 
-	var out []v1.Attestation
+	out := make([]v1.Attestation, 0)
 	for rows.Next() {
 		var a v1.Attestation
 		var detailsJSON sql.NullString
@@ -671,7 +677,7 @@ func (s *SQLStore) ListRoutesContext(ctx context.Context) ([]v1.AliasRoute, erro
 	}
 	defer rows.Close()
 
-	var out []v1.AliasRoute
+	out := make([]v1.AliasRoute, 0)
 	for rows.Next() {
 		var r v1.AliasRoute
 		var candHash, fallHash, sideEffect sql.NullString
@@ -813,7 +819,7 @@ func (s *SQLStore) ListSnapshotsContext(ctx context.Context) ([]v1.ForensicSnaps
 	}
 	defer rows.Close()
 
-	var out []v1.ForensicSnapshot
+	out := make([]v1.ForensicSnapshot, 0)
 	for rows.Next() {
 		snap, err := scanSnapshot(rows)
 		if err != nil {
@@ -925,7 +931,7 @@ func (s *SQLStore) ListEvolutionRunsContext(ctx context.Context) ([]v1.Evolution
 	}
 	defer rows.Close()
 
-	var out []v1.EvolutionRun
+	out := make([]v1.EvolutionRun, 0)
 	for rows.Next() {
 		r, err := scanEvolutionRun(rows)
 		if err != nil {
@@ -1004,7 +1010,7 @@ func (s *SQLStore) ListSkillsContext(ctx context.Context) ([]v1.SkillSpec, error
 	}
 	defer rows.Close()
 
-	var out []v1.SkillSpec
+	out := make([]v1.SkillSpec, 0)
 	for rows.Next() {
 		var specJSON string
 		if err := rows.Scan(&specJSON); err != nil {
@@ -1066,7 +1072,7 @@ func (s *SQLStore) ListOutboxContext(ctx context.Context) ([]OutboxRecord, error
 	}
 	defer rows.Close()
 
-	var out []OutboxRecord
+	out := make([]OutboxRecord, 0)
 	for rows.Next() {
 		rec, err := scanOutboxRecord(rows)
 		if err != nil {
@@ -1128,7 +1134,7 @@ func (s *SQLStore) ListPendingOutboxContext(ctx context.Context, now time.Time) 
 	}
 	defer rows.Close()
 
-	var out []OutboxRecord
+	out := make([]OutboxRecord, 0)
 	for rows.Next() {
 		rec, err := scanOutboxRecord(rows)
 		if err != nil {
@@ -1398,7 +1404,7 @@ func (s *SQLStore) ListVCRCassettesContext(ctx context.Context) ([]v1.VCRCassett
 		return nil, err
 	}
 	defer rows.Close()
-	var out []v1.VCRCassette
+	out := make([]v1.VCRCassette, 0)
 	for rows.Next() {
 		var raw string
 		if err := rows.Scan(&raw); err != nil {
@@ -1465,15 +1471,35 @@ func (s *SQLStore) UpdateApprovalCASContext(ctx context.Context, expectedStatus 
 	if strings.TrimSpace(expectedStatus) == "" {
 		return errors.New("expected approval status is required")
 	}
+	if strings.TrimSpace(updated.Status) == "" {
+		return errors.New("approval status is required")
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
 	cp := cloneApprovalRequest(updated)
 	if cp.CreatedAt.IsZero() {
-		cp.CreatedAt = time.Now().UTC()
+		selQ := `SELECT created_at FROM approvals WHERE id = ? AND status = ?`
+		if s.dialect == DialectPostgres {
+			selQ += ` FOR UPDATE`
+		}
+		var existingCreatedAt time.Time
+		if err := tx.QueryRowContext(ctx, s.rebind(selQ), cp.ID, expectedStatus).Scan(&existingCreatedAt); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return ErrApprovalConflict
+			}
+			return err
+		}
+		cp.CreatedAt = existingCreatedAt.UTC()
 	}
 	raw, err := json.Marshal(cp)
 	if err != nil {
 		return err
 	}
-	res, err := s.db.ExecContext(ctx, s.rebind(`UPDATE approvals SET
+	res, err := tx.ExecContext(ctx, s.rebind(`UPDATE approvals SET
 		tool_name = ?,
 		alias_uri = ?,
 		target_hash = ?,
@@ -1493,7 +1519,7 @@ func (s *SQLStore) UpdateApprovalCASContext(ctx context.Context, expectedStatus 
 	if aff == 0 {
 		return ErrApprovalConflict
 	}
-	return nil
+	return tx.Commit()
 }
 
 func (s *SQLStore) GetApproval(id string) (v1.ApprovalRequest, bool) {
@@ -1551,7 +1577,7 @@ func (s *SQLStore) ListApprovalsContext(ctx context.Context) ([]v1.ApprovalReque
 		return nil, err
 	}
 	defer rows.Close()
-	var out []v1.ApprovalRequest
+	out := make([]v1.ApprovalRequest, 0)
 	for rows.Next() {
 		var raw string
 		if err := rows.Scan(&raw); err != nil {

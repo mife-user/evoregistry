@@ -441,15 +441,26 @@ func (s *CoreService) Handler() http.Handler {
 		if !decodeInternalJSON(w, r, &req) {
 			return
 		}
+		if strings.TrimSpace(req.Attestation.ID) == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "attestation id is required"})
+			return
+		}
+		targetHash := r.PathValue("hash")
+		if req.Attestation.ContentHash != "" && req.Attestation.ContentHash != targetHash {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "attestation content_hash mismatch"})
+			return
+		}
 		ar, ok := s.Store.(store.AttestationRecorder)
 		if !ok {
 			writeJSON(w, http.StatusNotImplemented, map[string]any{"error": "store does not support RecordAttestation"})
 			return
 		}
-		if err := ar.RecordAttestation(r.PathValue("hash"), req.ExpectedState, req.Attestation); err != nil {
-			status := http.StatusBadRequest
+		if err := ar.RecordAttestation(targetHash, req.ExpectedState, req.Attestation); err != nil {
+			status := http.StatusInternalServerError
 			if errors.Is(err, store.ErrArtifactTransitionConflict) {
 				status = http.StatusConflict
+			} else if strings.Contains(err.Error(), "not found") || strings.Contains(err.Error(), "already exists") || strings.Contains(err.Error(), "required") || strings.Contains(err.Error(), "mismatch") {
+				status = http.StatusBadRequest
 			}
 			writeJSON(w, status, map[string]any{"error": err.Error()})
 			return
@@ -841,15 +852,21 @@ func (s *CoreService) Handler() http.Handler {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "approval id mismatch"})
 			return
 		}
+		if strings.TrimSpace(req.ExpectedStatus) == "" || strings.TrimSpace(req.Approval.Status) == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "expected_status and approval.status are required"})
+			return
+		}
 		ext, ok := s.Store.(store.ApprovalStoreExt)
 		if !ok {
 			writeJSON(w, http.StatusNotImplemented, map[string]any{"error": "store does not support UpdateApprovalCAS"})
 			return
 		}
 		if err := ext.UpdateApprovalCAS(req.ExpectedStatus, req.Approval); err != nil {
-			status := http.StatusBadRequest
+			status := http.StatusInternalServerError
 			if errors.Is(err, store.ErrApprovalConflict) {
 				status = http.StatusConflict
+			} else if strings.Contains(err.Error(), "required") {
+				status = http.StatusBadRequest
 			}
 			writeJSON(w, status, map[string]any{"error": err.Error()})
 			return

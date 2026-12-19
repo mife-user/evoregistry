@@ -194,7 +194,18 @@ func (r *Runner) HandleAuditPassed(ctx context.Context, evt cloudevents.Event) e
 			}
 		}
 		detID := deterministicApprovalID(contentHash)
-		if existing, exists := r.store.GetApproval(detID); !exists {
+		var existing v1.ApprovalRequest
+		var exists bool
+		if ext, ok := r.store.(store.ApprovalStoreExt); ok {
+			var gErr error
+			existing, exists, gErr = ext.GetApprovalErr(detID)
+			if gErr != nil {
+				return fmt.Errorf("get approval %s for D5 gate: %w", detID, gErr)
+			}
+		} else {
+			existing, exists = r.store.GetApproval(detID)
+		}
+		if !exists {
 			ap := v1.ApprovalRequest{
 				ID:          detID,
 				ToolName:    rec.Artifact.Name,
@@ -248,6 +259,11 @@ func (r *Runner) HandleAuditPassed(ctx context.Context, evt cloudevents.Event) e
 			IssuedBy: "evoregistry-sandbox",
 		}
 		if err := r.ledger.RecordAttestation(ctx, contentHash, model.ArtifactTesting, *att); err != nil {
+			if errors.Is(err, store.ErrArtifactTransitionConflict) {
+				if cur, found := r.store.GetArtifact(contentHash); found && cur.State != model.ArtifactTesting {
+					return nil
+				}
+			}
 			return err
 		}
 		if bus := r.getBus(); bus != nil && pendingApproval != nil {

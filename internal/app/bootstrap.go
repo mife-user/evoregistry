@@ -2119,7 +2119,11 @@ func (a *Application) Handler() http.Handler {
 				writeJSON(w, http.StatusForbidden, map[string]any{"error": authz.ErrForbidden.Error()})
 				return
 			}
-			all := a.Store.ListApprovals()
+			all, listErr := listApprovalsFailClosed(a.Store)
+			if listErr != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": listErr.Error()})
+				return
+			}
 			filtered := make([]v1.ApprovalRequest, 0, len(all))
 			for _, ap := range all {
 				if authz.HasNamespaceAccess(p, authz.ExtractNamespace(ap.ToolName)) {
@@ -2129,7 +2133,12 @@ func (a *Application) Handler() http.Handler {
 			writeJSON(w, http.StatusOK, map[string]any{"approvals": filtered})
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"approvals": a.Store.ListApprovals()})
+		all, listErr := listApprovalsFailClosed(a.Store)
+		if listErr != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": listErr.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"approvals": all})
 	})
 
 	mux.HandleFunc("POST /v1/approvals/{id}/approve", func(w http.ResponseWriter, r *http.Request) {
@@ -2163,7 +2172,7 @@ func (a *Application) Handler() http.Handler {
 			return
 		}
 		// 强制职责分离（SoD）：禁止自提自批
-		if a.Authz != nil && a.Authz.Enabled() && ap.RequestedBy != "" && ap.RequestedBy == p.ID {
+		if a.Authz != nil && a.Authz.Enabled() && ap.RequestedBy != "" && strings.EqualFold(ap.RequestedBy, p.ID) {
 			a.recordAudit(p, apNS, "approval.approve", ap.ID, "denied", map[string]any{"reason": "self-approval forbidden (SoD)"})
 			writeJSON(w, http.StatusForbidden, map[string]any{"error": "self-approval is forbidden (segregation of duties)"})
 			return
@@ -2205,6 +2214,7 @@ func (a *Application) Handler() http.Handler {
 
 		var updatedRoute *v1.AliasRoute
 		var routeErr error
+		var internalErr error
 		switch ap.Action {
 		case "unquarantine":
 			var rt v1.AliasRoute
@@ -2216,9 +2226,12 @@ func (a *Application) Handler() http.Handler {
 			if ap.TargetHash != "" {
 				blocked, blkErr := hasOtherPendingApproval(a.Store, ap.TargetHash, ap.ID)
 				if blkErr != nil {
-					routeErr = blkErr
+					internalErr = blkErr
 				} else if !blocked {
-					if rec, exists := a.Store.GetArtifact(ap.TargetHash); exists && rec.State == model.ArtifactTesting {
+					rec, exists, getErr := getArtifactFailClosed(a.Store, ap.TargetHash)
+					if getErr != nil {
+						internalErr = getErr
+					} else if exists && rec.State == model.ArtifactTesting {
 						att := &v1.Attestation{
 							ContentHash: ap.TargetHash,
 							Stage:       "security_manifest_approval",
@@ -2235,9 +2248,12 @@ func (a *Application) Handler() http.Handler {
 			if ap.TargetHash != "" {
 				blocked, blkErr := hasOtherPendingApproval(a.Store, ap.TargetHash, ap.ID)
 				if blkErr != nil {
-					routeErr = blkErr
+					internalErr = blkErr
 				} else if !blocked {
-					if rec, exists := a.Store.GetArtifact(ap.TargetHash); exists {
+					rec, exists, getErr := getArtifactFailClosed(a.Store, ap.TargetHash)
+					if getErr != nil {
+						internalErr = getErr
+					} else if exists {
 						if rec.State == model.ArtifactTesting {
 							att := &v1.Attestation{
 								ContentHash: ap.TargetHash,
@@ -2255,23 +2271,35 @@ func (a *Application) Handler() http.Handler {
 					}
 				}
 			}
-			if routeErr == nil && canRollout && ap.AliasURI != "" {
+			if internalErr == nil && routeErr == nil && canRollout && ap.AliasURI != "" {
 				primaryHealthy := true
-				if curRt, found := a.Store.GetRoute(ap.AliasURI); found {
-					if pRec, exists := a.Store.GetArtifact(curRt.PrimaryHash); exists && pRec.State != model.ArtifactActive {
+				curRt, found, rtErr := getRouteFailClosed(a.Store, ap.AliasURI)
+				if rtErr != nil {
+					internalErr = rtErr
+				} else if found {
+					pRec, exists, pErr := getArtifactFailClosed(a.Store, curRt.PrimaryHash)
+					if pErr != nil {
+						internalErr = pErr
+					} else if exists && pRec.State != model.ArtifactActive {
 						primaryHealthy = false
 					}
 				}
-				var rt v1.AliasRoute
-				rt, routeErr = a.Router.StartCandidateRollout(r.Context(), ap.AliasURI, ap.TargetHash, primaryHealthy, 5)
-				if routeErr == nil {
-					updatedRoute = &rt
+				if internalErr == nil {
+					var rt v1.AliasRoute
+					rt, routeErr = a.Router.StartCandidateRollout(r.Context(), ap.AliasURI, ap.TargetHash, primaryHealthy, 5)
+					if routeErr == nil {
+						updatedRoute = &rt
+					}
 				}
 			}
 		}
-		if routeErr != nil {
-			if rbErr := a.Store.PutApproval(prevAp); rbErr != nil {
+		if internalErr != nil || routeErr != nil {
+			if rbErr := rollbackApprovalCAS(a.Store, ap.Status, prevAp); rbErr != nil {
 				slog.Error("failed to rollback approval after route/ledger error", "approval_id", ap.ID, "error", rbErr)
+			}
+			if internalErr != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": internalErr.Error()})
+				return
 			}
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": routeErr.Error()})
 			return
@@ -2337,7 +2365,7 @@ func (a *Application) Handler() http.Handler {
 		if !allowed {
 			return
 		}
-		if a.Authz != nil && a.Authz.Enabled() && ap.RequestedBy != "" && ap.RequestedBy == p.ID {
+		if a.Authz != nil && a.Authz.Enabled() && ap.RequestedBy != "" && strings.EqualFold(ap.RequestedBy, p.ID) {
 			a.recordAudit(p, apNS, "approval.reject", ap.ID, "denied", map[string]any{"reason": "self-reject forbidden (SoD)"})
 			writeJSON(w, http.StatusForbidden, map[string]any{"error": "self-review is forbidden (segregation of duties)"})
 			return
@@ -2380,7 +2408,7 @@ func (a *Application) Handler() http.Handler {
 			"alias_uri":   ap.AliasURI,
 			"comment":     ap.Comment,
 		}) {
-			if rbErr := a.Store.PutApproval(prevAp); rbErr != nil {
+			if rbErr := rollbackApprovalCAS(a.Store, ap.Status, prevAp); rbErr != nil {
 				slog.Error("failed to rollback approval after strict audit failure", "approval_id", ap.ID, "error", rbErr)
 			}
 			return
@@ -2413,7 +2441,13 @@ func (a *Application) Handler() http.Handler {
 			return
 		}
 		id := r.PathValue("id")
-		ap, ok := a.Store.GetApproval(id)
+		a.approvalMu.Lock()
+		defer a.approvalMu.Unlock()
+		ap, ok, apErr := getApprovalFailClosed(a.Store, id)
+		if apErr != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": apErr.Error()})
+			return
+		}
 		if !ok {
 			writeJSON(w, http.StatusNotFound, map[string]any{"error": "approval not found"})
 			return
@@ -2509,15 +2543,21 @@ func (a *Application) Handler() http.Handler {
 			slog.Error("route unquarantined before strict audit failure", "alias_uri", req.AliasURI, "target_hash", req.TargetHash)
 			return
 		}
-		// 精确关闭匹配 rt.PrimaryHash 的 pending unquarantine 工单（防止 req.TargetHash=="" 误关他哈希工单）
+		// 精确关闭匹配 rt.PrimaryHash 的 pending unquarantine 工单（防止 req.TargetHash=="" 误关他哈希工单，并采用 CAS 避免覆盖并发 rejected）
 		now := time.Now().UTC()
-		for _, ap := range a.Store.ListApprovals() {
-			if ap.Status == "pending" && ap.Action == "unquarantine" && ap.AliasURI == req.AliasURI && ap.TargetHash == rt.PrimaryHash {
-				ap.Status = "approved"
-				ap.ReviewedBy = approver
-				ap.Comment = req.Reason
-				ap.ReviewedAt = &now
-				_ = a.Store.PutApproval(ap)
+		if closeApprovals, listErr := listApprovalsFailClosed(a.Store); listErr != nil {
+			slog.Error("failed to list approvals while closing unquarantine tickets", "alias_uri", req.AliasURI, "error", listErr)
+		} else {
+			for _, ap := range closeApprovals {
+				if ap.Status == "pending" && ap.Action == "unquarantine" && ap.AliasURI == req.AliasURI && ap.TargetHash == rt.PrimaryHash {
+					ap.Status = "approved"
+					ap.ReviewedBy = approver
+					ap.Comment = req.Reason
+					ap.ReviewedAt = &now
+					if casErr := updateApprovalPendingCAS(a.Store, ap); casErr != nil && !errors.Is(casErr, store.ErrApprovalConflict) {
+						slog.Error("failed to close pending unquarantine approval via CAS", "approval_id", ap.ID, "error", casErr)
+					}
+				}
 			}
 		}
 		for _, run := range a.Store.ListEvolutionRuns() {
@@ -3019,6 +3059,33 @@ func authErrStatus(err error) int {
 		return http.StatusForbidden
 	}
 	return http.StatusUnauthorized
+}
+
+func getArtifactFailClosed(st store.Store, contentHash string) (store.ArtifactRecord, bool, error) {
+	if ext, ok := st.(interface {
+		GetArtifactErr(string) (store.ArtifactRecord, bool, error)
+	}); ok {
+		return ext.GetArtifactErr(contentHash)
+	}
+	rec, found := st.GetArtifact(contentHash)
+	return rec, found, nil
+}
+
+func getRouteFailClosed(st store.Store, aliasURI string) (v1.AliasRoute, bool, error) {
+	if ext, ok := st.(interface {
+		GetRouteErr(string) (v1.AliasRoute, bool, error)
+	}); ok {
+		return ext.GetRouteErr(aliasURI)
+	}
+	rt, found := st.GetRoute(aliasURI)
+	return rt, found, nil
+}
+
+func rollbackApprovalCAS(st store.Store, expectedStatus string, prev v1.ApprovalRequest) error {
+	if ext, ok := st.(store.ApprovalStoreExt); ok {
+		return ext.UpdateApprovalCAS(expectedStatus, prev)
+	}
+	return st.PutApproval(prev)
 }
 
 func getApprovalFailClosed(st store.Store, id string) (v1.ApprovalRequest, bool, error) {

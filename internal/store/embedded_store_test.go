@@ -546,6 +546,15 @@ func TestEmbeddedStoreLockNonMonotonicSeqAndDeadLetterMonotonicity(t *testing.T)
 	if err := stFO.RecordAttestation(artT.ContentHash, model.ArtifactActive, v1.Attestation{ID: "em-att-2"}); !errors.Is(err, ErrArtifactTransitionConflict) {
 		t.Fatalf("expected ErrArtifactTransitionConflict, got %v", err)
 	}
+	if err := stFO.RecordAttestation(artT.ContentHash, model.ArtifactTesting, v1.Attestation{ID: "em-att-1"}); err == nil {
+		t.Fatal("expected duplicate attestation ID rejected")
+	}
+	if err := stFO.RecordAttestation(artT.ContentHash, model.ArtifactTesting, v1.Attestation{}); err == nil {
+		t.Fatal("expected empty attestation ID rejected")
+	}
+	if err := stFO.RecordAttestation(artT.ContentHash, model.ArtifactTesting, v1.Attestation{ID: "em-att-bad", ContentHash: "sha256:other"}); err == nil {
+		t.Fatal("expected mismatched attestation content_hash rejected")
+	}
 }
 
 func mustJSON(v any) json.RawMessage {

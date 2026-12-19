@@ -1356,6 +1356,9 @@ func (s *EmbeddedStore) UpdateApprovalCAS(expectedStatus string, updated v1.Appr
 	if strings.TrimSpace(expectedStatus) == "" {
 		return errors.New("expected approval status is required")
 	}
+	if strings.TrimSpace(updated.Status) == "" {
+		return errors.New("approval status is required")
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	cur, ok := s.approvals[updated.ID]
@@ -1378,6 +1381,12 @@ func (s *EmbeddedStore) RecordAttestation(contentHash string, expectedState mode
 	if strings.TrimSpace(contentHash) == "" {
 		return errors.New("content_hash is required")
 	}
+	if strings.TrimSpace(att.ID) == "" {
+		return errors.New("attestation id is required")
+	}
+	if att.ContentHash != "" && att.ContentHash != contentHash {
+		return fmt.Errorf("attestation content_hash %q does not match %q", att.ContentHash, contentHash)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	rec, ok := s.artifacts[contentHash]
@@ -1387,6 +1396,9 @@ func (s *EmbeddedStore) RecordAttestation(contentHash string, expectedState mode
 	if expectedState != "" && rec.State != expectedState {
 		return fmt.Errorf("%w: artifact %s in state %s, want %s", ErrArtifactTransitionConflict, contentHash, rec.State, expectedState)
 	}
+	if s.seenAtt[att.ID] {
+		return fmt.Errorf("attestation %s already exists", att.ID)
+	}
 	cp := cloneAttestation(att)
 	cp.ContentHash = contentHash
 	if cp.IssuedAt.IsZero() {
@@ -1395,6 +1407,7 @@ func (s *EmbeddedStore) RecordAttestation(contentHash string, expectedState mode
 	if err := s.commitDeltaLocked(walRecord{kind: "attestation", payload: cp}); err != nil {
 		return err
 	}
+	s.seenAtt[cp.ID] = true
 	s.attestations[contentHash] = append(s.attestations[contentHash], cp)
 	s.maybeAutoCompactLocked()
 	return nil

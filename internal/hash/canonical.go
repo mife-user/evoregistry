@@ -3,10 +3,12 @@ package hash
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"reflect"
 	"sort"
@@ -20,12 +22,24 @@ import (
 
 const maxCanonicalDepth = 128
 
-var jsonRawMessageType = reflect.TypeOf(json.RawMessage(nil))
+var (
+	jsonRawMessageType = reflect.TypeOf(json.RawMessage(nil))
+	jsonMarshalerType  = reflect.TypeOf((*json.Marshaler)(nil)).Elem()
+	textMarshalerType  = reflect.TypeOf((*encoding.TextMarshaler)(nil)).Elem()
+	jsonNumberType     = reflect.TypeOf(json.Number(""))
+)
+
+type visitKey struct {
+	ptr uintptr
+	typ reflect.Type
+}
 
 // CanonicalJSON 将任意可序列化对象按 RFC 8785 (JCS) 规整为确定性 JSON 字节流：
-// 禁用 HTML 转义、拒绝非法 UTF-8 与 NaN/Inf、按 UTF-16 码元排序对象键、按 ES6/RFC 8785 规整数值字面量。
+// 禁用 HTML 转义、拒绝非法 UTF-8/孤立代理/重复键/循环引用与 NaN/Inf、按 UTF-16 码元排序对象键、按 ES6/RFC 8785 规整数值字面量。
+// 注：遵循 RFC 8785 binary64 语义，超过 ±2^53 的整数按 IEEE-754 双精度规整。
 func CanonicalJSON(v any) ([]byte, error) {
-	if err := validateCanonicalInput(reflect.ValueOf(v), 0); err != nil {
+	visited := make(map[visitKey]struct{})
+	if err := validateCanonicalInput(reflect.ValueOf(v), 0, visited); err != nil {
 		return nil, err
 	}
 	var rawBuf bytes.Buffer
@@ -34,8 +48,12 @@ func CanonicalJSON(v any) ([]byte, error) {
 	if err := enc.Encode(v); err != nil {
 		return nil, fmt.Errorf("marshal input: %w", err)
 	}
+	rawBytes := bytes.TrimSpace(rawBuf.Bytes())
+	if err := validateStrictJSONTokens(rawBytes); err != nil {
+		return nil, err
+	}
 	var generic any
-	dec := json.NewDecoder(bytes.NewReader(rawBuf.Bytes()))
+	dec := json.NewDecoder(bytes.NewReader(rawBytes))
 	dec.UseNumber()
 	if err := dec.Decode(&generic); err != nil {
 		return nil, fmt.Errorf("decode generic: %w", err)
@@ -47,19 +65,62 @@ func CanonicalJSON(v any) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
-func validateCanonicalInput(rv reflect.Value, depth int) error {
+func jsonFieldSkipped(tag string) bool {
+	return tag == "-"
+}
+
+func validateCanonicalInput(rv reflect.Value, depth int, visited map[visitKey]struct{}) error {
 	if !rv.IsValid() {
 		return nil
 	}
 	if depth > maxCanonicalDepth {
 		return fmt.Errorf("canonical json exceeds maximum nesting depth (%d)", maxCanonicalDepth)
 	}
+	rt := rv.Type()
+	// 检查自定义 json.Marshaler 输出（排除 stdlib 安全类型 json.Number）
+	if rt != jsonNumberType {
+		if rt.Implements(jsonMarshalerType) {
+			if (rv.Kind() == reflect.Pointer || rv.Kind() == reflect.Interface || rv.Kind() == reflect.Slice || rv.Kind() == reflect.Map) && rv.IsNil() {
+				return nil
+			}
+			m := rv.Interface().(json.Marshaler)
+			out, err := m.MarshalJSON()
+			if err != nil {
+				return fmt.Errorf("canonical json marshal check failed: %w", err)
+			}
+			if !utf8.Valid(out) {
+				return errors.New("canonical json rejects invalid UTF-8 from json.Marshaler")
+			}
+			return validateStrictJSONTokens(out)
+		} else if rv.CanAddr() && reflect.PointerTo(rt).Implements(jsonMarshalerType) {
+			m := rv.Addr().Interface().(json.Marshaler)
+			out, err := m.MarshalJSON()
+			if err != nil {
+				return fmt.Errorf("canonical json marshal check failed: %w", err)
+			}
+			if !utf8.Valid(out) {
+				return errors.New("canonical json rejects invalid UTF-8 from json.Marshaler")
+			}
+			return validateStrictJSONTokens(out)
+		}
+	}
 	switch rv.Kind() {
-	case reflect.Interface, reflect.Pointer:
+	case reflect.Interface:
 		if rv.IsNil() {
 			return nil
 		}
-		return validateCanonicalInput(rv.Elem(), depth)
+		return validateCanonicalInput(rv.Elem(), depth+1, visited)
+	case reflect.Pointer:
+		if rv.IsNil() {
+			return nil
+		}
+		k := visitKey{ptr: rv.Pointer(), typ: rt}
+		if _, seen := visited[k]; seen {
+			return errors.New("canonical json rejects cyclic pointer reference")
+		}
+		visited[k] = struct{}{}
+		defer delete(visited, k)
+		return validateCanonicalInput(rv.Elem(), depth+1, visited)
 	case reflect.String:
 		if !utf8.ValidString(rv.String()) {
 			return errors.New("canonical json rejects invalid UTF-8 string")
@@ -70,21 +131,29 @@ func validateCanonicalInput(rv reflect.Value, depth int) error {
 			return fmt.Errorf("canonical json rejects non-finite float: %v", f)
 		}
 	case reflect.Slice:
+		if rv.IsNil() {
+			return nil
+		}
 		if rv.Type() == jsonRawMessageType {
-			if !rv.IsNil() && !utf8.Valid(rv.Bytes()) {
+			if !utf8.Valid(rv.Bytes()) {
 				return errors.New("canonical json rejects invalid UTF-8 json.RawMessage")
 			}
-			return nil
+			return validateStrictJSONTokens(rv.Bytes())
 		}
 		if rv.Type().Elem().Kind() == reflect.Uint8 {
 			// 普通 []byte 由 encoding/json 进行 Base64 编码，不要求为 UTF-8
 			return nil
 		}
-		if rv.IsNil() {
-			return nil
+		k := visitKey{ptr: rv.Pointer(), typ: rt}
+		if rv.Len() > 0 {
+			if _, seen := visited[k]; seen {
+				return errors.New("canonical json rejects cyclic slice reference")
+			}
+			visited[k] = struct{}{}
+			defer delete(visited, k)
 		}
 		for i := 0; i < rv.Len(); i++ {
-			if err := validateCanonicalInput(rv.Index(i), depth+1); err != nil {
+			if err := validateCanonicalInput(rv.Index(i), depth+1, visited); err != nil {
 				return err
 			}
 		}
@@ -93,7 +162,7 @@ func validateCanonicalInput(rv reflect.Value, depth int) error {
 			return nil
 		}
 		for i := 0; i < rv.Len(); i++ {
-			if err := validateCanonicalInput(rv.Index(i), depth+1); err != nil {
+			if err := validateCanonicalInput(rv.Index(i), depth+1, visited); err != nil {
 				return err
 			}
 		}
@@ -101,25 +170,167 @@ func validateCanonicalInput(rv reflect.Value, depth int) error {
 		if rv.IsNil() {
 			return nil
 		}
+		k := visitKey{ptr: rv.Pointer(), typ: rt}
+		if _, seen := visited[k]; seen {
+			return errors.New("canonical json rejects cyclic map reference")
+		}
+		visited[k] = struct{}{}
+		defer delete(visited, k)
 		iter := rv.MapRange()
 		for iter.Next() {
-			if err := validateCanonicalInput(iter.Key(), depth+1); err != nil {
+			mk := iter.Key()
+			if mk.Kind() != reflect.String && mk.Type().Implements(textMarshalerType) {
+				if (mk.Kind() == reflect.Pointer || mk.Kind() == reflect.Interface) && mk.IsNil() {
+					return errors.New("canonical json rejects nil TextMarshaler map key")
+				}
+				tb, err := mk.Interface().(encoding.TextMarshaler).MarshalText()
+				if err != nil {
+					return fmt.Errorf("canonical json TextMarshaler key failed: %w", err)
+				}
+				if !utf8.Valid(tb) {
+					return errors.New("canonical json rejects invalid UTF-8 map key")
+				}
+			} else if err := validateCanonicalInput(mk, depth+1, visited); err != nil {
 				return err
 			}
-			if err := validateCanonicalInput(iter.Value(), depth+1); err != nil {
+			if err := validateCanonicalInput(iter.Value(), depth+1, visited); err != nil {
 				return err
 			}
 		}
 	case reflect.Struct:
-		rt := rv.Type()
 		for i := 0; i < rt.NumField(); i++ {
-			if !rt.Field(i).IsExported() {
+			sf := rt.Field(i)
+			if !sf.IsExported() {
 				continue
 			}
-			if err := validateCanonicalInput(rv.Field(i), depth+1); err != nil {
+			if jsonFieldSkipped(sf.Tag.Get("json")) {
+				continue
+			}
+			if err := validateCanonicalInput(rv.Field(i), depth+1, visited); err != nil {
 				return err
 			}
 		}
+	}
+	return nil
+}
+
+// validateStrictJSONTokens 校验原始 JSON 字节流：拒绝重复对象键、孤立 UTF-16 代理转义、非法 UTF-8 及超深嵌套。
+func validateStrictJSONTokens(data []byte) error {
+	if !utf8.Valid(data) {
+		return errors.New("canonical json rejects invalid UTF-8 bytes")
+	}
+	if err := checkNoLoneSurrogates(data); err != nil {
+		return err
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	if err := checkTokenValue(dec, 0); err != nil {
+		return err
+	}
+	if tok, err := dec.Token(); err != io.EOF {
+		if err != nil {
+			return err
+		}
+		return fmt.Errorf("canonical json unexpected trailing token: %v", tok)
+	}
+	return nil
+}
+
+func checkNoLoneSurrogates(data []byte) error {
+	inString := false
+	for i := 0; i < len(data); i++ {
+		c := data[i]
+		if !inString {
+			if c == '"' {
+				inString = true
+			}
+			continue
+		}
+		if c == '"' {
+			inString = false
+			continue
+		}
+		if c != '\\' {
+			continue
+		}
+		i++
+		if i >= len(data) {
+			return errors.New("canonical json unterminated escape")
+		}
+		if data[i] != 'u' {
+			continue
+		}
+		if i+4 >= len(data) {
+			return errors.New("canonical json truncated unicode escape")
+		}
+		u1, err := strconv.ParseUint(string(data[i+1:i+5]), 16, 16)
+		if err != nil {
+			return fmt.Errorf("canonical json invalid unicode escape: %w", err)
+		}
+		i += 4
+		if u1 >= 0xD800 && u1 <= 0xDBFF {
+			// 高代理必须紧跟合法低代理 \uDC00..\uDFFF
+			if i+6 >= len(data) || data[i+1] != '\\' || data[i+2] != 'u' {
+				return errors.New("canonical json rejects lone high surrogate escape")
+			}
+			u2, err := strconv.ParseUint(string(data[i+3:i+7]), 16, 16)
+			if err != nil || u2 < 0xDC00 || u2 > 0xDFFF {
+				return errors.New("canonical json rejects invalid surrogate pair")
+			}
+			i += 6
+		} else if u1 >= 0xDC00 && u1 <= 0xDFFF {
+			return errors.New("canonical json rejects lone low surrogate escape")
+		}
+	}
+	return nil
+}
+
+func checkTokenValue(dec *json.Decoder, depth int) error {
+	if depth > maxCanonicalDepth {
+		return fmt.Errorf("canonical json exceeds maximum nesting depth (%d)", maxCanonicalDepth)
+	}
+	tok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok {
+		return nil
+	}
+	switch delim {
+	case '{':
+		seen := make(map[string]struct{})
+		for dec.More() {
+			kTok, err := dec.Token()
+			if err != nil {
+				return err
+			}
+			key, ok := kTok.(string)
+			if !ok {
+				return fmt.Errorf("canonical json expected object key string, got %T", kTok)
+			}
+			if _, dup := seen[key]; dup {
+				return fmt.Errorf("canonical json rejects duplicate object key %q", key)
+			}
+			seen[key] = struct{}{}
+			if err := checkTokenValue(dec, depth+1); err != nil {
+				return err
+			}
+		}
+		if _, err := dec.Token(); err != nil {
+			return err
+		}
+	case '[':
+		for dec.More() {
+			if err := checkTokenValue(dec, depth+1); err != nil {
+				return err
+			}
+		}
+		if _, err := dec.Token(); err != nil {
+			return err
+		}
+	default:
+		return fmt.Errorf("canonical json unexpected delimiter: %q", delim)
 	}
 	return nil
 }
@@ -217,6 +428,10 @@ func writeCanonicalString(buf *bytes.Buffer, s string) error {
 func writeCanonicalNumber(buf *bytes.Buffer, num json.Number) error {
 	f, err := strconv.ParseFloat(string(num), 64)
 	if err != nil {
+		if errors.Is(err, strconv.ErrRange) && f == 0 {
+			buf.WriteByte('0')
+			return nil
+		}
 		return fmt.Errorf("canonical json invalid number %q: %w", num, err)
 	}
 	if math.IsNaN(f) || math.IsInf(f, 0) {

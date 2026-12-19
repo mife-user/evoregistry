@@ -609,4 +609,13 @@ func TestMemoryWALFencedOutboxAndCloneHardening(t *testing.T) {
 	if err := st.RecordAttestation(artT.ContentHash, model.ArtifactActive, v1.Attestation{ID: "mw-att-2"}); !errors.Is(err, ErrArtifactTransitionConflict) {
 		t.Fatalf("expected ErrArtifactTransitionConflict, got %v", err)
 	}
+	if err := st.RecordAttestation(artT.ContentHash, model.ArtifactTesting, v1.Attestation{ID: "mw-att-1"}); err == nil {
+		t.Fatal("expected duplicate attestation ID rejected")
+	}
+	if err := st.RecordAttestation(artT.ContentHash, model.ArtifactTesting, v1.Attestation{}); err == nil {
+		t.Fatal("expected empty attestation ID rejected")
+	}
+	if err := st.RecordAttestation(artT.ContentHash, model.ArtifactTesting, v1.Attestation{ID: "mw-att-bad", ContentHash: "sha256:other"}); err == nil {
+		t.Fatal("expected mismatched attestation content_hash rejected")
+	}
 }

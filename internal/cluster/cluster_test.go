@@ -691,4 +691,13 @@ func TestClusterFencedOutboxHardening(t *testing.T) {
 	if atts := rs.ListAttestations(artT.ContentHash); len(atts) != 1 || atts[0].Verdict != "pending_approval" {
 		t.Fatalf("expected persisted pending_approval attestation, got %+v", atts)
 	}
+	if err := rs.RecordAttestation(artT.ContentHash, model.ArtifactTesting, v1.Attestation{ID: "cl-att-dup", ContentHash: "sha256:other"}); err == nil {
+		t.Fatal("expected mismatched content_hash rejected over cluster RPC")
+	}
+	if err := rs.UpdateApprovalCAS("", ap); err == nil {
+		t.Fatal("expected empty expectedStatus rejected")
+	}
+	if err := rs.UpdateApprovalCAS("approved", v1.ApprovalRequest{ID: "cl-apr-1", Status: ""}); err == nil {
+		t.Fatal("expected empty approval status rejected")
+	}
 }

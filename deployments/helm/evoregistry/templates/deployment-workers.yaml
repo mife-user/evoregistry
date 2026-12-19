@@ -1,11 +1,12 @@
 {{- $fullname := include "evoregistry.fullname" . -}}
 {{- $coreURL := printf "http://%s:%v" $fullname .Values.service.port -}}
+{{- $ebArgs := list "--event-bus" .Values.eventBus.driver "--nats-url" .Values.eventBus.url "--nats-stream" .Values.eventBus.stream -}}
 {{- $workerList := list
-  (dict "name" "runtime" "enabled" .Values.workers.runtime.enabled "replicas" .Values.workers.runtime.replicaCount "args" (list "runtime" "--addr" (printf "0.0.0.0:%v" .Values.service.port) "--executor" .Values.workers.runtime.executor))
-  (dict "name" "gateway" "enabled" .Values.workers.gateway.enabled "replicas" .Values.workers.gateway.replicaCount "args" (list "gateway" "--addr" (printf "0.0.0.0:%v" .Values.service.port) "--target-core" $coreURL))
-  (dict "name" "sandbox" "enabled" .Values.workers.sandbox.enabled "replicas" .Values.workers.sandbox.replicaCount "args" (list "sandbox" "--addr" (printf "0.0.0.0:%v" .Values.service.port) "--target-core" $coreURL "--driver" .Values.workers.sandbox.driver))
-  (dict "name" "telemetry" "enabled" .Values.workers.telemetry.enabled "replicas" .Values.workers.telemetry.replicaCount "args" (list "telemetry" "--addr" (printf "0.0.0.0:%v" .Values.service.port) "--target-core" $coreURL))
-  (dict "name" "worker" "enabled" .Values.workers.darwinWorker.enabled "replicas" .Values.workers.darwinWorker.replicaCount "args" (list "worker" "--addr" (printf "0.0.0.0:%v" .Values.service.port) "--target-core" $coreURL "--max-attempts" (printf "%v" .Values.workers.darwinWorker.maxAttempts)))
+  (dict "name" "runtime" "enabled" .Values.workers.runtime.enabled "replicas" .Values.workers.runtime.replicaCount "args" (concat (list "runtime" "--addr" (printf "0.0.0.0:%v" .Values.service.port) "--executor" .Values.workers.runtime.executor) $ebArgs))
+  (dict "name" "gateway" "enabled" .Values.workers.gateway.enabled "replicas" .Values.workers.gateway.replicaCount "args" (concat (list "gateway" "--addr" (printf "0.0.0.0:%v" .Values.service.port) "--target-core" $coreURL) $ebArgs))
+  (dict "name" "sandbox" "enabled" .Values.workers.sandbox.enabled "replicas" .Values.workers.sandbox.replicaCount "args" (concat (list "sandbox" "--addr" (printf "0.0.0.0:%v" .Values.service.port) "--target-core" $coreURL "--driver" .Values.workers.sandbox.driver) $ebArgs))
+  (dict "name" "telemetry" "enabled" .Values.workers.telemetry.enabled "replicas" .Values.workers.telemetry.replicaCount "args" (concat (list "telemetry" "--addr" (printf "0.0.0.0:%v" .Values.service.port) "--target-core" $coreURL) $ebArgs))
+  (dict "name" "worker" "enabled" .Values.workers.darwinWorker.enabled "replicas" .Values.workers.darwinWorker.replicaCount "args" (concat (list "worker" "--addr" (printf "0.0.0.0:%v" .Values.service.port) "--target-core" $coreURL "--max-attempts" (printf "%v" .Values.workers.darwinWorker.maxAttempts)) $ebArgs))
 -}}
 {{- range $w := $workerList }}
 {{- if $w.enabled }}
@@ -32,6 +33,10 @@ spec:
       serviceAccountName: {{ include "evoregistry.serviceAccountName" $ }}
       securityContext:
         {{- toYaml $.Values.podSecurityContext | nindent 8 }}
+      {{- with $.Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       containers:
         - name: {{ $w.name }}
           image: "{{ $.Values.image.repository }}:{{ $.Values.image.tag }}"

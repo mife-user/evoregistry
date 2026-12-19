@@ -17,6 +17,7 @@ spec:
         {{- include "evoregistry.selectorLabels" . | nindent 8 }}
         app.kubernetes.io/component: core
       annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
         prometheus.io/scrape: "true"
         prometheus.io/path: "/metrics"
         prometheus.io/port: {{ .Values.service.port | quote }}
@@ -64,7 +65,9 @@ spec:
                 secretKeyRef:
                   name: {{ .Values.storage.existingSecret }}
                   key: {{ .Values.storage.dsnKey }}
+                  {{- if ne .Values.storage.driver "postgres" }}
                   optional: true
+                  {{- end }}
           livenessProbe:
             httpGet:
               path: /v1/health

@@ -1,7 +1,6 @@
 package app
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -83,7 +82,10 @@ func TestChaosRoutingSLAAvailability9999(t *testing.T) {
 				return
 			default:
 			}
-			_, _ = application.Router.StartCandidateRollout(context.Background(), aliasURI, candRec.Artifact.ContentHash, true, 10)
+			if _, err := application.Router.StartCandidateRollout(context.Background(), aliasURI, candRec.Artifact.ContentHash, true, 10); err != nil {
+				t.Errorf("StartCandidateRollout(%d) failed: %v", i, err)
+				continue
+			}
 			rbStart := time.Now()
 			_, err := application.Router.InstantRollback(context.Background(), aliasURI, fmt.Sprintf("chaos-rb-%d", i))
 			dur := time.Since(rbStart)
@@ -226,6 +228,13 @@ func TestChaosAuditChainAndMetricsUnderConcurrentLoad(t *testing.T) {
 				}
 				rec := httptest.NewRecorder()
 				h.ServeHTTP(rec, req)
+				wantCode := http.StatusOK
+				if (idx+j)%3 == 1 {
+					wantCode = http.StatusForbidden
+				}
+				if rec.Code != wantCode {
+					t.Errorf("unexpected status code: want %d got %d", wantCode, rec.Code)
+				}
 			}
 		}(i)
 	}
@@ -243,9 +252,11 @@ func TestChaosAuditChainAndMetricsUnderConcurrentLoad(t *testing.T) {
 		t.Fatalf("unexpected /metrics output: code=%d body=%s", mRec.Code, mRec.Body.String())
 	}
 
-	// 确认 OTLP JSON 导出有效
-	var buf bytes.Buffer
-	_ = json.NewEncoder(&buf).Encode(application.Audit.Query(authz.AuditFilter{Limit: 1}))
-	t.Logf("CHAOS_AUDIT_METRICS: chain_verified=%t total_audit_entries=%d metrics_bytes=%d",
-		ok, len(application.Audit.Query(authz.AuditFilter{})), mRec.Body.Len())
+	// 确认 OTLP Metrics JSON 导出有效
+	otlpRaw, err := application.Metrics.BuildOTLPMetricsPayload("evoregistry-chaos", Version)
+	if err != nil || !json.Valid(otlpRaw) {
+		t.Fatalf("expected valid OTLP metrics JSON, err=%v", err)
+	}
+	t.Logf("CHAOS_AUDIT_METRICS: chain_verified=%t total_audit_entries=%d metrics_bytes=%d otlp_bytes=%d",
+		ok, len(application.Audit.Query(authz.AuditFilter{})), mRec.Body.Len(), len(otlpRaw))
 }

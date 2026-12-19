@@ -17,6 +17,9 @@ spec:
         - podSelector:
             matchLabels:
               {{- include "evoregistry.selectorLabels" . | nindent 14 }}
+        {{- with .Values.networkPolicy.ingressFrom }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
       ports:
         - protocol: TCP
           port: {{ .Values.service.port }}
@@ -39,4 +42,8 @@ spec:
           port: 5432
         - protocol: TCP
           port: 4222
+        - protocol: TCP
+          port: 4317
+        - protocol: TCP
+          port: 4318
 {{- end }}

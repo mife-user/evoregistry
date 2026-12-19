@@ -64,6 +64,7 @@ podDisruptionBudget:
 
 networkPolicy:
   enabled: true
+  ingressFrom: []
 
 storage:
   driver: postgres
@@ -99,14 +100,15 @@ workers:
   runtime:
     enabled: true
     replicaCount: 2
-    executor: container
+    # 默认使用无特权 subprocess 以兼容非 root 只读根盘 Pod；若需 container 驱动请额外挂载 Docker/Podman socket 或 sidecar
+    executor: subprocess
   gateway:
     enabled: true
     replicaCount: 2
   sandbox:
     enabled: true
     replicaCount: 2
-    driver: container
+    driver: subprocess
   telemetry:
     enabled: true
     replicaCount: 2

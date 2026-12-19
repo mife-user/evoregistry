@@ -1,6 +1,7 @@
 package config
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -409,5 +410,60 @@ audit:
 	}
 	if _, err := LoadConfigFile(badNSPath); err == nil {
 		t.Fatal("expected invalid RBAC namespace rejected")
+	}
+}
+
+func TestObservabilityConfigAndTemplates(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "obs.yaml")
+	obsYAML := `
+observability:
+  service_name: evoregistry-prod
+  otlp_traces_endpoint: http://otel:4318/v1/traces
+  otlp_metrics_endpoint: http://otel:4318/v1/metrics
+  flush_interval_sec: 10
+`
+	if err := os.WriteFile(cfgPath, []byte(obsYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadConfigFile(cfgPath)
+	if err != nil {
+		t.Fatalf("LoadConfigFile observability failed: %v", err)
+	}
+	if cfg.OTelServiceName != "evoregistry-prod" ||
+		cfg.OTelTracesEndpoint != "http://otel:4318/v1/traces" ||
+		cfg.OTelMetricsEndpoint != "http://otel:4318/v1/metrics" ||
+		cfg.OTelFlushIntervalSec != 10 {
+		t.Fatalf("unexpected observability config: %+v", cfg)
+	}
+
+	// 校验 Grafana Dashboard JSON 模板合法
+	dashRaw, err := os.ReadFile(filepath.Join("..", "..", "deployments", "observability", "grafana-dashboard.json"))
+	if err != nil {
+		t.Fatalf("read grafana-dashboard.json failed: %v", err)
+	}
+	var dash map[string]any
+	if err := json.Unmarshal(dashRaw, &dash); err != nil {
+		t.Fatalf("invalid grafana-dashboard.json: %v", err)
+	}
+	if panels, ok := dash["panels"].([]any); !ok || len(panels) < 4 {
+		t.Fatalf("expected grafana panels array, got %+v", dash["panels"])
+	}
+
+	// 校验 Prometheus Alert Rules YAML 模板合法
+	alertsRaw, err := os.ReadFile(filepath.Join("..", "..", "deployments", "observability", "prometheus-alerts.yaml"))
+	if err != nil {
+		t.Fatalf("read prometheus-alerts.yaml failed: %v", err)
+	}
+	parsedAlerts, err := ParseYAML(string(alertsRaw))
+	if err != nil {
+		t.Fatalf("ParseYAML(prometheus-alerts.yaml) failed: %v", err)
+	}
+	root, ok := parsedAlerts.(map[string]any)
+	if !ok {
+		t.Fatalf("expected mapping root in prometheus-alerts.yaml")
+	}
+	if groups, ok := root["groups"].([]any); !ok || len(groups) == 0 {
+		t.Fatalf("expected non-empty groups in prometheus-alerts.yaml")
 	}
 }

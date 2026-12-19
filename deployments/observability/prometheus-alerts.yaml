@@ -1,0 +1,57 @@
+groups:
+  - name: evoregistry-slo-alerts
+    interval: 30s
+    rules:
+      - alert: EvoRegistryRoutingSLABreach
+        expr: (1 - (sum(rate(evoregistry_http_requests_total{status=~"5.."}[5m])) / clamp_min(sum(rate(evoregistry_http_requests_total[5m])), 0.001))) < 0.9999
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "EvoRegistry routing SLA dropped below 99.99%"
+          description: "5xx error rate breached the 99.99% availability SLO over the last 5 minutes."
+
+      - alert: EvoRegistryRollbackMTTRHigh
+        expr: histogram_quantile(0.99, sum(rate(evoregistry_route_rollback_duration_seconds_bucket[15m])) by (le)) > 0.5
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "EvoRegistry rollback MTTR exceeded 500ms"
+          description: "P99 route rollback latency is above the 500ms GA target."
+
+      - alert: EvoRegistryRouteQuarantined
+        expr: evoregistry_routes_quarantined > 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "One or more EvoRegistry tool routes are quarantined"
+          description: "Darwin circuit breaker tripped after bounded retries; human unquarantine required."
+
+      - alert: EvoRegistryApprovalsBacklog
+        expr: evoregistry_approvals_pending > 10
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Pending human approvals backlog is growing"
+          description: "More than 10 pending write-tool or security-manifest approvals have waited > 15m."
+
+      - alert: EvoRegistryOutboxBacklog
+        expr: evoregistry_outbox_pending > 100
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Transactional Outbox pending queue exceeded 100 events"
+          description: "Verify event bus connectivity and OutboxRelay health."
+
+      - alert: EvoRegistryHTTPHighErrorRate
+        expr: (sum(rate(evoregistry_http_requests_total{status=~"5.."}[5m])) / clamp_min(sum(rate(evoregistry_http_requests_total[5m])), 0.001)) > 0.01
+        for: 3m
+        labels:
+          severity: critical
+        annotations:
+          summary: "EvoRegistry HTTP 5xx error rate > 1%"
+          description: "Investigate control plane or runtime pool logs and recent traces."

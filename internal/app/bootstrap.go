@@ -24,6 +24,7 @@ import (
 	"github.com/evoregistry/evoregistry/internal/ledger"
 	"github.com/evoregistry/evoregistry/internal/mcp"
 	"github.com/evoregistry/evoregistry/internal/model"
+	"github.com/evoregistry/evoregistry/internal/observability"
 	"github.com/evoregistry/evoregistry/internal/policy"
 	"github.com/evoregistry/evoregistry/internal/runtime"
 	"github.com/evoregistry/evoregistry/internal/sandbox"
@@ -65,6 +66,9 @@ type Application struct {
 	Policy         *policy.Engine
 	Authz          *authz.Authorizer
 	Audit          *authz.AuditLog
+	Metrics        *observability.MetricsRegistry
+	Tracer         *observability.Tracer
+	OTelExporter   *observability.OTLPExporter
 	MCP            *mcp.Server
 	mirrorMu       *sync.RWMutex
 	mirrorClosed   *bool
@@ -495,6 +499,20 @@ func NewAllInOneWithDeps(cfg config.Config, customStore store.Store, customBus e
 		return nil, fmt.Errorf("init audit log: %w", err)
 	}
 
+	metricsReg := observability.NewMetricsRegistry()
+	tracer := observability.NewTracer()
+	flushInterval := time.Duration(cfg.OTelFlushIntervalSec) * time.Second
+	if flushInterval <= 0 {
+		flushInterval = 15 * time.Second
+	}
+	otelExp := observability.NewOTLPExporter(observability.OTLPExporterConfig{
+		ServiceName:     cfg.OTelServiceName,
+		ServiceVersion:  Version,
+		TracesEndpoint:  cfg.OTelTracesEndpoint,
+		MetricsEndpoint: cfg.OTelMetricsEndpoint,
+		FlushInterval:   flushInterval,
+	}, metricsReg, tracer)
+
 	relay := ledger.NewOutboxRelay(st, bus, cfg.Outbox)
 
 	app := &Application{
@@ -521,6 +539,9 @@ func NewAllInOneWithDeps(cfg config.Config, customStore store.Store, customBus e
 		Policy:         pol,
 		Authz:          authzEngine,
 		Audit:          auditLog,
+		Metrics:        metricsReg,
+		Tracer:         tracer,
+		OTelExporter:   otelExp,
 		MCP:            mcpSrv,
 		mirrorMu:       mirrorMu,
 		mirrorClosed:   &mirrorClosed,
@@ -534,6 +555,7 @@ func NewAllInOneWithDeps(cfg config.Config, customStore store.Store, customBus e
 	}
 	// 所有订阅挂载且种子初始化完毕后再启动 Outbox 补偿，确保崩溃重启遗留的 pending 事件立刻闭环推进。
 	relay.Start(context.Background())
+	otelExp.Start(appCtx)
 	return app, nil
 }
 
@@ -542,6 +564,11 @@ func (a *Application) Close(ctx context.Context) error {
 	var errs []error
 	if a.OutboxRelay != nil {
 		if err := a.OutboxRelay.Stop(ctx); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if a.OTelExporter != nil {
+		if err := a.OTelExporter.Stop(ctx); err != nil {
 			errs = append(errs, err)
 		}
 	}
@@ -1578,7 +1605,52 @@ func (a *Application) Handler() http.Handler {
 	mux.Handle("/mcp", a.MCP)
 	mux.HandleFunc("GET /mcp/sse", a.MCP.ServeLegacySSE)
 
-	return mux
+	mux.HandleFunc("GET /metrics", a.Metrics.PrometheusHandler(a.refreshRuntimeGauges))
+	mux.HandleFunc("GET /v1/observability/traces", func(w http.ResponseWriter, r *http.Request) {
+		if _, ok := a.authorizeRBAC(w, r, authz.PermAuditRead, authz.DefaultNamespace, "observability.traces", "traces"); !ok {
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"spans": a.Tracer.RecentSpans(50)})
+	})
+
+	return observability.HTTPMiddleware(a.Metrics, a.Tracer, mux)
+}
+
+func (a *Application) refreshRuntimeGauges() {
+	if a.Metrics == nil {
+		return
+	}
+	var quarantined float64
+	for _, rt := range a.Router.ListRoutes() {
+		if rt.Mode == "quarantined_open" {
+			quarantined++
+		}
+	}
+	a.Metrics.SetGauge("evoregistry_routes_quarantined", "Number of routes currently in quarantined_open state.", nil, quarantined)
+
+	var pendingApprovals float64
+	for _, ap := range a.Store.ListApprovals() {
+		if ap.Status == "pending" {
+			pendingApprovals++
+		}
+	}
+	a.Metrics.SetGauge("evoregistry_approvals_pending", "Number of pending human approval requests.", nil, pendingApprovals)
+
+	var pendingOutbox float64
+	for _, ev := range a.Store.ListOutbox() {
+		if ev.Status == "pending" || ev.Status == "" {
+			pendingOutbox++
+		}
+	}
+	a.Metrics.SetGauge("evoregistry_outbox_pending", "Number of pending transactional outbox events.", nil, pendingOutbox)
+
+	runCounts := make(map[string]float64)
+	for _, run := range a.Store.ListEvolutionRuns() {
+		runCounts[run.State]++
+	}
+	for state, cnt := range runCounts {
+		a.Metrics.SetGauge("evoregistry_darwin_runs_total", "Current count of Darwin evolution runs by state.", map[string]string{"state": state}, cnt)
+	}
 }
 
 // TriggerDemoScenario 在本地 --dev 模式下通过真实 MCP 调用驱动全链路故障注入、脱敏自愈或 3 次熔断演示。

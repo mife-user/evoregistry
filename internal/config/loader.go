@@ -323,6 +323,20 @@ func LoadConfigFile(path string) (Config, error) {
 			cfg.PolicyAllowPrivateIPs = ap
 		}
 	}
+	if obsCfg, ok := asMap(root["observability"]); ok {
+		if sn, ok := asString(obsCfg["service_name"]); ok {
+			cfg.OTelServiceName = sn
+		}
+		if te, ok := asString(obsCfg["otlp_traces_endpoint"]); ok {
+			cfg.OTelTracesEndpoint = te
+		}
+		if me, ok := asString(obsCfg["otlp_metrics_endpoint"]); ok {
+			cfg.OTelMetricsEndpoint = me
+		}
+		if fi, ok := asInt(obsCfg["flush_interval_sec"]); ok && fi > 0 {
+			cfg.OTelFlushIntervalSec = fi
+		}
+	}
 	return cfg, nil
 }
 

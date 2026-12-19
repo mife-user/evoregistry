@@ -18,6 +18,7 @@ import (
 	"github.com/evoregistry/evoregistry/internal/gateway"
 	"github.com/evoregistry/evoregistry/internal/ledger"
 	"github.com/evoregistry/evoregistry/internal/mcp"
+	"github.com/evoregistry/evoregistry/internal/observability"
 	"github.com/evoregistry/evoregistry/internal/policy"
 	"github.com/evoregistry/evoregistry/internal/runtime"
 	"github.com/evoregistry/evoregistry/internal/sandbox"
@@ -48,9 +49,11 @@ type CoreService struct {
 	Bus    events.EventBus
 	Ledger *ledger.Service
 	Relay  *ledger.OutboxRelay
-	Router *alias.Router
-	Policy *policy.Engine
-	MCP    *mcp.Server
+	Router  *alias.Router
+	Policy  *policy.Engine
+	Metrics *observability.MetricsRegistry
+	Tracer  *observability.Tracer
+	MCP     *mcp.Server
 }
 
 // NewCoreService 创建并启动控制面 Core 微服务实例。
@@ -152,14 +155,16 @@ func NewCoreService(cfg CoreServiceConfig) (*CoreService, error) {
 
 	relay := ledger.NewOutboxRelay(st, bus, cfg.Config.Outbox)
 	svc := &CoreService{
-		cfg:    cfg,
-		Store:  st,
-		Bus:    bus,
-		Ledger: led,
-		Relay:  relay,
-		Router: rt,
-		Policy: pol,
-		MCP:    mcpSrv,
+		cfg:     cfg,
+		Store:   st,
+		Bus:     bus,
+		Ledger:  led,
+		Relay:   relay,
+		Router:  rt,
+		Policy:  pol,
+		Metrics: observability.NewMetricsRegistry(),
+		Tracer:  observability.NewTracer(),
+		MCP:     mcpSrv,
 	}
 
 	if cfg.SeedDemo && len(st.ListArtifacts()) == 0 {
@@ -709,7 +714,9 @@ func (s *CoreService) Handler() http.Handler {
 		writeJSON(w, http.StatusOK, map[string]any{"status": "subscribed", "url": req.URL})
 	})
 
-	return mux
+	mux.HandleFunc("GET /metrics", s.Metrics.PrometheusHandler(nil))
+
+	return observability.HTTPMiddleware(s.Metrics, s.Tracer, mux)
 }
 
 // RuntimeServiceConfig 配置独立的数据面 Runtime 执行池微服务。

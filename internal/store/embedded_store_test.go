@@ -2,6 +2,7 @@ package store
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -493,6 +494,28 @@ func TestEmbeddedStoreLockNonMonotonicSeqAndDeadLetterMonotonicity(t *testing.T)
 	stFO.ReleaseOutboxClaimOwned(evtFO.ID, "emb-a")
 	if stFO.TryClaimOutboxOwned(evtFO.ID, "emb-a", time.Second) {
 		t.Fatal("stale emb-a must not release emb-b lease")
+	}
+	if _, err := stFO.RecordOutboxFailureOwned(evtFO.ID, "emb-a", "stale", time.Now().UTC(), 3); !errors.Is(err, ErrOutboxLeaseLost) {
+		t.Fatalf("expected ErrOutboxLeaseLost on stale emb-a fail, got %v", err)
+	}
+	if recFail, err := stFO.RecordOutboxFailureOwned(evtFO.ID, "emb-b", "real", time.Now().UTC(), 3); err != nil || recFail.RetryCount != 1 {
+		t.Fatalf("expected emb-b RecordOutboxFailureOwned ok, got rec=%+v err=%v", recFail, err)
+	}
+	if !stFO.TryClaimOutboxOwned(evtFO.ID, "emb-a", time.Second) {
+		t.Fatal("expected lease cleared after RecordOutboxFailureOwned")
+	}
+	if err := stFO.MarkOutboxDispatched(evtFO.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, leased := stFO.outboxLeases[evtFO.ID]; leased {
+		t.Fatal("expected lease cleared after MarkOutboxDispatched")
+	}
+	evtEOU := cloudevents.NewEvent(cloudevents.EventArtifactAuditPassed, "test", "sha256:efo1", nil)
+	if _, err := stFO.UpdateArtifactStateWithOutboxClaim("sha256:efo1", model.ArtifactPendingAudit, nil, &evtEOU, "emb-upd", time.Second); err != nil {
+		t.Fatalf("EmbeddedStore UpdateArtifactStateWithOutboxClaim: %v", err)
+	}
+	if stFO.TryClaimOutboxOwned(evtEOU.ID, "emb-other", time.Second) {
+		t.Fatal("emb-other must not steal UpdateArtifactStateWithOutboxClaim lease")
 	}
 }
 

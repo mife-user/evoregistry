@@ -154,7 +154,7 @@ func (c *stubConn) ExecContext(_ context.Context, query string, args []driver.Na
 		return driver.RowsAffected(1), nil
 	case strings.HasPrefix(q, "INSERT INTO outbox_events"):
 		now := time.Now().UTC()
-		if strings.Contains(q, "INTERVAL '1 millisecond'") || strings.Contains(q, "datetime('now'") {
+		if strings.Contains(q, "INTERVAL '1 millisecond'") || strings.Contains(q, "julianday('now')") {
 			ttl := time.Duration(args[5].Value.(int64)) * time.Millisecond
 			until := now.Add(ttl)
 			c.state.outbox[args[0].Value.(string)] = stubOutboxRow{
@@ -234,9 +234,17 @@ func (c *stubConn) ExecContext(_ context.Context, query string, args []driver.Na
 		row.updatedAt = args[1].Value.(time.Time)
 		c.state.outbox[id] = row
 		return driver.RowsAffected(1), nil
-	case strings.HasPrefix(q, "UPDATE outbox_events SET status = ?, retry_count = ?, last_error = ?, next_attempt_at = ?"):
+	case strings.HasPrefix(q, "UPDATE outbox_events SET status = ?, retry_count = ?, last_error = ?, next_attempt_at = ?"),
+		strings.HasPrefix(q, "UPDATE outbox_events SET status = $1, retry_count = $2, last_error = $3, next_attempt_at = $4"):
 		id := args[5].Value.(string)
 		row := c.state.outbox[id]
+		if len(args) >= 7 {
+			owner := args[6].Value.(string)
+			now := time.Now().UTC()
+			if row.claimedBy != "" && row.claimedBy != owner && row.claimedUntil != nil && row.claimedUntil.After(now) {
+				return driver.RowsAffected(0), nil
+			}
+		}
 		row.status = args[0].Value.(string)
 		row.retryCount = int(args[1].Value.(int64))
 		row.lastError = args[2].Value.(string)
@@ -875,5 +883,52 @@ func TestSQLStoreCrossReplicaOutboxLease(t *testing.T) {
 	}
 	if sqStore.TryClaimOutboxOwned(evtSQ.ID, "sq-other", time.Second) {
 		t.Fatal("sqlite pre-claimed outbox must block second owner")
+	}
+
+	// 验证 UpdateArtifactStateWithOutboxClaim 原子预占与 RecordOutboxFailureOwned Fencing
+	evtUpd := cloudevents.NewEvent(cloudevents.EventArtifactAuditPassed, "test", "hupd", nil)
+	if _, err := replicaA.UpdateArtifactStateWithOutboxClaim(artPre.ContentHash, model.ArtifactPendingAudit, nil, &evtUpd, "upd-a", time.Second); err != nil {
+		t.Fatalf("UpdateArtifactStateWithOutboxClaim: %v", err)
+	}
+	if replicaB.TryClaimOutboxOwned(evtUpd.ID, "upd-b", time.Second) {
+		t.Fatal("replicaB must not claim UpdateArtifactStateWithOutboxClaim pre-claimed lease")
+	}
+	if _, err := replicaB.RecordOutboxFailureOwned(evtUpd.ID, "upd-b", "stale-err", time.Now().UTC(), 3); !errors.Is(err, ErrOutboxLeaseLost) {
+		t.Fatalf("expected ErrOutboxLeaseLost for stale owner failure, got %v", err)
+	}
+	recFail, err := replicaA.RecordOutboxFailureOwned(evtUpd.ID, "upd-a", "real-err", time.Now().UTC(), 3)
+	if err != nil || recFail.RetryCount != 1 {
+		t.Fatalf("expected owner RecordOutboxFailureOwned success, rec=%+v err=%v", recFail, err)
+	}
+
+	// 若宿主机有 python sqlite3，验证真实 SQLite 3 毫秒精度租约与旧格式/RFC3339 混用比较
+	if pyPath, err := runtime.FindPythonBinary(); err == nil {
+		script := `
+import sqlite3
+conn = sqlite3.connect(':memory:')
+conn.execute("""CREATE TABLE outbox_events (
+    event_id TEXT PRIMARY KEY,
+    status TEXT NOT NULL,
+    claimed_until TIMESTAMP
+)""")
+# 验证 legacy 迁移补齐 claimed_by
+cols = {r[1] for r in conn.execute("PRAGMA table_info(outbox_events)").fetchall()}
+assert 'claimed_until' in cols and 'claimed_by' not in cols
+conn.execute("ALTER TABLE outbox_events ADD COLUMN claimed_by TEXT NOT NULL DEFAULT ''")
+# 500ms 毫秒级租约写入后绝不得立即过期
+conn.execute("INSERT INTO outbox_events VALUES ('ms1', 'pending', strftime('%Y-%m-%dT%H:%M:%fZ', julianday('now') + (500 / 86400000.0)), 'owner-a')")
+expired_now = conn.execute("SELECT COUNT(*) FROM outbox_events WHERE event_id='ms1' AND julianday(claimed_until) <= julianday('now')").fetchone()[0]
+assert expired_now == 0, f"500ms lease expired immediately: {expired_now}"
+# 过去时间戳（无论是 CURRENT_TIMESTAMP 空格格式还是 RFC3339）都必须被判定为过期
+conn.execute("INSERT INTO outbox_events VALUES ('old_space', 'pending', '2020-01-01 00:00:00', 'owner-old')")
+conn.execute("INSERT INTO outbox_events VALUES ('old_rfc', 'pending', '2020-01-01T00:00:00Z', 'owner-old')")
+old_exp = conn.execute("SELECT COUNT(*) FROM outbox_events WHERE event_id IN ('old_space','old_rfc') AND julianday(claimed_until) <= julianday('now')").fetchone()[0]
+assert old_exp == 2, f"expected 2 expired legacy rows, got {old_exp}"
+print('SQLITE_LEASE_OK')
+`
+		cmd := exec.Command(pyPath, "-I", "-c", script)
+		if out, err := cmd.CombinedOutput(); err != nil || !strings.Contains(string(out), "SQLITE_LEASE_OK") {
+			t.Fatalf("real sqlite3 millisecond lease check failed: err=%v out=%s", err, string(out))
+		}
 	}
 }

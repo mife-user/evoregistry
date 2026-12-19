@@ -357,9 +357,17 @@ func (s *CoreService) Handler() http.Handler {
 		if !decodeInternalJSON(w, r, &req) {
 			return
 		}
+		if req.ClaimTTLMS < 0 {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "claim_ttl_ms must be non-negative"})
+			return
+		}
 		var err error
 		if fs, ok := s.Store.(store.OutboxFencedStore); ok && strings.TrimSpace(req.ClaimOwner) != "" && req.ClaimTTLMS > 0 {
-			err = fs.PutArtifactWithOutboxClaim(req.Record, req.Outbox, req.ClaimOwner, time.Duration(req.ClaimTTLMS)*time.Millisecond)
+			ttlMS := req.ClaimTTLMS
+			if ttlMS > maxOutboxClaimTTLMS {
+				ttlMS = maxOutboxClaimTTLMS
+			}
+			err = fs.PutArtifactWithOutboxClaim(req.Record, req.Outbox, req.ClaimOwner, time.Duration(ttlMS)*time.Millisecond)
 		} else {
 			err = s.Store.PutArtifact(req.Record, req.Outbox)
 		}
@@ -394,10 +402,18 @@ func (s *CoreService) Handler() http.Handler {
 		if !decodeInternalJSON(w, r, &req) {
 			return
 		}
+		if req.ClaimTTLMS < 0 {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "claim_ttl_ms must be non-negative"})
+			return
+		}
 		var rec store.ArtifactRecord
 		var err error
 		if fs, ok := s.Store.(store.OutboxFencedStore); ok && strings.TrimSpace(req.ClaimOwner) != "" && req.ClaimTTLMS > 0 {
-			rec, err = fs.UpdateArtifactStateWithOutboxClaim(r.PathValue("hash"), req.To, req.Att, req.Outbox, req.ClaimOwner, time.Duration(req.ClaimTTLMS)*time.Millisecond)
+			ttlMS := req.ClaimTTLMS
+			if ttlMS > maxOutboxClaimTTLMS {
+				ttlMS = maxOutboxClaimTTLMS
+			}
+			rec, err = fs.UpdateArtifactStateWithOutboxClaim(r.PathValue("hash"), req.To, req.Att, req.Outbox, req.ClaimOwner, time.Duration(ttlMS)*time.Millisecond)
 		} else {
 			rec, err = s.Store.UpdateArtifactState(r.PathValue("hash"), req.To, req.Att, req.Outbox)
 		}
@@ -605,8 +621,8 @@ func (s *CoreService) Handler() http.Handler {
 		ttlMS := req.TTLMS
 		if ttlMS < 1000 {
 			ttlMS = 1000
-		} else if ttlMS > 300000 {
-			ttlMS = 300000
+		} else if ttlMS > maxOutboxClaimTTLMS {
+			ttlMS = maxOutboxClaimTTLMS
 		}
 		var claimed bool
 		if fs, ok := s.Store.(store.OutboxFencedStore); ok && strings.TrimSpace(req.OwnerToken) != "" {
@@ -621,8 +637,23 @@ func (s *CoreService) Handler() http.Handler {
 			return
 		}
 		var req outboxReleaseReq
-		if r.Body != nil && r.ContentLength != 0 {
-			_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req)
+		if r.Body != nil {
+			raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 4096))
+			if err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid release request body"})
+				return
+			}
+			if trimmed := strings.TrimSpace(string(raw)); trimmed != "" {
+				dec := json.NewDecoder(strings.NewReader(trimmed))
+				if err := dec.Decode(&req); err != nil {
+					writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+					return
+				}
+				if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+					writeJSON(w, http.StatusBadRequest, map[string]any{"error": "unexpected trailing JSON payload"})
+					return
+				}
+			}
 		}
 		if fs, ok := s.Store.(store.OutboxFencedStore); ok && strings.TrimSpace(req.OwnerToken) != "" {
 			fs.ReleaseOutboxClaimOwned(r.PathValue("id"), req.OwnerToken)
@@ -649,9 +680,19 @@ func (s *CoreService) Handler() http.Handler {
 		if !decodeInternalJSON(w, r, &req) {
 			return
 		}
-		rec, err := s.Store.RecordOutboxFailure(r.PathValue("id"), req.LastError, req.NextAttempt, req.MaxRetries)
+		var rec store.OutboxRecord
+		var err error
+		if fs, ok := s.Store.(store.OutboxFencedStore); ok && strings.TrimSpace(req.OwnerToken) != "" {
+			rec, err = fs.RecordOutboxFailureOwned(r.PathValue("id"), req.OwnerToken, req.LastError, req.NextAttempt, req.MaxRetries)
+		} else {
+			rec, err = s.Store.RecordOutboxFailure(r.PathValue("id"), req.LastError, req.NextAttempt, req.MaxRetries)
+		}
 		if err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			status := http.StatusBadRequest
+			if errors.Is(err, store.ErrOutboxLeaseLost) {
+				status = http.StatusConflict
+			}
+			writeJSON(w, status, map[string]any{"error": err.Error()})
 			return
 		}
 		writeJSON(w, http.StatusOK, rec)
@@ -1571,6 +1612,8 @@ func componentMux(component string, bus events.EventBus, cfg ComponentServiceCon
 	}
 	return mux
 }
+
+const maxOutboxClaimTTLMS int64 = 300000
 
 func decodeInternalJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
 	r.Body = http.MaxBytesReader(w, r.Body, maxInternalBodyBytes)

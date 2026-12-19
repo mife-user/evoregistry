@@ -1165,11 +1165,16 @@ func (s *EmbeddedStore) MarkOutboxDispatched(eventID string) error {
 		return err
 	}
 	s.outbox[eventID] = cp
+	delete(s.outboxLeases, eventID)
 	s.maybeAutoCompactLocked()
 	return nil
 }
 
 func (s *EmbeddedStore) RecordOutboxFailure(eventID, lastErr string, nextAttempt time.Time, maxRetries int) (OutboxRecord, error) {
+	return s.RecordOutboxFailureOwned(eventID, "", lastErr, nextAttempt, maxRetries)
+}
+
+func (s *EmbeddedStore) RecordOutboxFailureOwned(eventID, ownerToken, lastErr string, nextAttempt time.Time, maxRetries int) (OutboxRecord, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	rec, ok := s.outbox[eventID]
@@ -1180,6 +1185,11 @@ func (s *EmbeddedStore) RecordOutboxFailure(eventID, lastErr string, nextAttempt
 		return cloneOutboxRecord(rec), nil
 	}
 	now := time.Now().UTC()
+	if owner := strings.TrimSpace(ownerToken); owner != "" {
+		if lease, leased := s.outboxLeases[eventID]; leased && lease.until.After(now) && lease.owner != "" && lease.owner != owner {
+			return OutboxRecord{}, ErrOutboxLeaseLost
+		}
+	}
 	if !now.After(rec.UpdatedAt) {
 		now = rec.UpdatedAt.Add(time.Nanosecond)
 	}
@@ -1199,6 +1209,7 @@ func (s *EmbeddedStore) RecordOutboxFailure(eventID, lastErr string, nextAttempt
 		return OutboxRecord{}, err
 	}
 	s.outbox[eventID] = cp
+	delete(s.outboxLeases, eventID)
 	s.maybeAutoCompactLocked()
 	return cloneOutboxRecord(cp), nil
 }
@@ -1227,6 +1238,7 @@ func (s *EmbeddedStore) RequeueDeadLetter(eventID string) (OutboxRecord, error) 
 		return OutboxRecord{}, err
 	}
 	s.outbox[eventID] = cp
+	delete(s.outboxLeases, eventID)
 	s.maybeAutoCompactLocked()
 	return cloneOutboxRecord(cp), nil
 }

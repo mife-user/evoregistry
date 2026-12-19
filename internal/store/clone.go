@@ -1,6 +1,8 @@
 package store
 
 import (
+	"encoding/json"
+
 	"github.com/evoregistry/evoregistry/pkg/api/v1"
 )
 
@@ -41,18 +43,56 @@ func cloneAnyValue(v any) any {
 		return cloneAnyMap(tv)
 	case []any:
 		return cloneAnySlice(tv)
+	case json.RawMessage:
+		if tv == nil {
+			return json.RawMessage(nil)
+		}
+		return json.RawMessage(cloneSlice([]byte(tv)))
 	case []byte:
 		return cloneSlice(tv)
 	case []string:
 		return cloneSlice(tv)
 	case []int:
 		return cloneSlice(tv)
+	case []int32:
+		return cloneSlice(tv)
 	case []int64:
+		return cloneSlice(tv)
+	case []uint64:
+		return cloneSlice(tv)
+	case []float32:
 		return cloneSlice(tv)
 	case []float64:
 		return cloneSlice(tv)
 	case []bool:
 		return cloneSlice(tv)
+	case [][]string:
+		if tv == nil {
+			return nil
+		}
+		cp := make([][]string, len(tv))
+		for i, s := range tv {
+			cp[i] = cloneSlice(s)
+		}
+		return cp
+	case [][]byte:
+		if tv == nil {
+			return nil
+		}
+		cp := make([][]byte, len(tv))
+		for i, b := range tv {
+			cp[i] = cloneSlice(b)
+		}
+		return cp
+	case [][]any:
+		if tv == nil {
+			return nil
+		}
+		cp := make([][]any, len(tv))
+		for i, s := range tv {
+			cp[i] = cloneAnySlice(s)
+		}
+		return cp
 	case []map[string]any:
 		if tv == nil {
 			return nil
@@ -68,25 +108,35 @@ func cloneAnyValue(v any) any {
 		}
 		cp := make([]map[string]string, len(tv))
 		for i, m := range tv {
+			cp[i] = cloneMap(m)
+		}
+		return cp
+	case []map[string][]string:
+		if tv == nil {
+			return nil
+		}
+		cp := make([]map[string][]string, len(tv))
+		for i, m := range tv {
 			if m == nil {
 				continue
 			}
-			sub := make(map[string]string, len(m))
-			for k, val := range m {
-				sub[k] = val
+			sub := make(map[string][]string, len(m))
+			for k, vals := range m {
+				sub[k] = cloneSlice(vals)
 			}
 			cp[i] = sub
 		}
 		return cp
 	case map[string]string:
-		if tv == nil {
-			return nil
-		}
-		cp := make(map[string]string, len(tv))
-		for k, val := range tv {
-			cp[k] = val
-		}
-		return cp
+		return cloneMap(tv)
+	case map[string]int:
+		return cloneMap(tv)
+	case map[string]int64:
+		return cloneMap(tv)
+	case map[string]float64:
+		return cloneMap(tv)
+	case map[string]bool:
+		return cloneMap(tv)
 	case map[string][]string:
 		if tv == nil {
 			return nil
@@ -96,9 +146,47 @@ func cloneAnyValue(v any) any {
 			cp[k] = cloneSlice(vals)
 		}
 		return cp
+	case map[string][]any:
+		if tv == nil {
+			return nil
+		}
+		cp := make(map[string][]any, len(tv))
+		for k, vals := range tv {
+			cp[k] = cloneAnySlice(vals)
+		}
+		return cp
+	case map[string]map[string]any:
+		if tv == nil {
+			return nil
+		}
+		cp := make(map[string]map[string]any, len(tv))
+		for k, sub := range tv {
+			cp[k] = cloneAnyMap(sub)
+		}
+		return cp
+	case map[string]map[string]string:
+		if tv == nil {
+			return nil
+		}
+		cp := make(map[string]map[string]string, len(tv))
+		for k, sub := range tv {
+			cp[k] = cloneMap(sub)
+		}
+		return cp
 	default:
 		return tv
 	}
+}
+
+func cloneMap[K comparable, V any](in map[K]V) map[K]V {
+	if in == nil {
+		return nil
+	}
+	cp := make(map[K]V, len(in))
+	for k, v := range in {
+		cp[k] = v
+	}
+	return cp
 }
 
 func cloneArtifactRecord(rec ArtifactRecord) ArtifactRecord {

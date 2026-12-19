@@ -38,6 +38,7 @@ type outboxFailureReq struct {
 	LastError   string    `json:"last_error"`
 	NextAttempt time.Time `json:"next_attempt"`
 	MaxRetries  int       `json:"max_retries"`
+	OwnerToken  string    `json:"owner_token,omitempty"`
 }
 
 // outboxClaimReq 是 POST /v1/internal/store/outbox/{id}/claim 的请求体。

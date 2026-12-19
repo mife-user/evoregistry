@@ -2,6 +2,8 @@ package store
 
 import (
 	"bufio"
+	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -518,5 +520,64 @@ func TestMemoryWALFencedOutboxAndCloneHardening(t *testing.T) {
 	}
 	if cloned["map_slices"].(map[string][]string)["tags"][0] != "a" {
 		t.Fatalf("map[string][]string mutated: %v", cloned["map_slices"])
+	}
+
+	// 验证 MemoryWALStore RecordOutboxFailureOwned、UpdateArtifactStateWithOutboxClaim 与空/重复 outbox.ID 校验
+	if _, err := st.RecordOutboxFailureOwned(evt.ID, "owner-a", "stale", time.Now().UTC(), 3); !errors.Is(err, ErrOutboxLeaseLost) {
+		t.Fatalf("expected ErrOutboxLeaseLost on stale owner fail, got %v", err)
+	}
+	if recFail, err := st.RecordOutboxFailureOwned(evt.ID, "owner-b", "real", time.Now().UTC(), 3); err != nil || recFail.RetryCount != 1 {
+		t.Fatalf("expected owner-b RecordOutboxFailureOwned ok, got rec=%+v err=%v", recFail, err)
+	}
+	// 失败后租约已释放，owner-a 可立即认领
+	if !st.TryClaimOutboxOwned(evt.ID, "owner-a", time.Second) {
+		t.Fatal("expected lease cleared after RecordOutboxFailureOwned")
+	}
+	if err := st.MarkOutboxDispatched(evt.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, leased := st.outboxLeases[evt.ID]; leased {
+		t.Fatal("expected lease cleared after MarkOutboxDispatched")
+	}
+	// 空 ID 与重复 ID 必须拒绝
+	emptyEvt := cloudevents.Event{Type: "t"}
+	art2 := v1.ToolArtifact{Name: "tool:fw2", ContentHash: "sha256:fw2", ActorRole: v1.ActorHuman, CreatedBy: "human:a"}
+	if err := st.PutArtifactWithOutboxClaim(ArtifactRecord{Artifact: art2, State: model.ArtifactDraft}, &emptyEvt, "o", time.Second); err == nil {
+		t.Fatal("expected empty outbox.ID rejected")
+	}
+	if err := st.PutArtifactWithOutboxClaim(ArtifactRecord{Artifact: art2, State: model.ArtifactDraft}, &evt, "o", time.Second); err == nil {
+		t.Fatal("expected duplicate outbox.ID rejected")
+	}
+	// UpdateArtifactStateWithOutboxClaim 原子预占
+	evtU := cloudevents.NewEvent(cloudevents.EventArtifactAuditPassed, "test", "sha256:fw1", nil)
+	if _, err := st.UpdateArtifactStateWithOutboxClaim(art.ContentHash, model.ArtifactPendingAudit, nil, &evtU, "upd-owner", time.Second); err != nil {
+		t.Fatalf("UpdateArtifactStateWithOutboxClaim: %v", err)
+	}
+	if st.TryClaimOutboxOwned(evtU.ID, "other", time.Second) {
+		t.Fatal("other owner must not steal UpdateArtifactStateWithOutboxClaim lease")
+	}
+
+	// clone.go 新增可变类型深拷贝验证
+	rawMsg := json.RawMessage(`{"a":1}`)
+	mInt := map[string]int{"x": 1}
+	mNested := map[string]map[string]any{"n": {"k": "v"}}
+	sNested := [][]string{{"p"}}
+	ext := map[string]any{"raw": rawMsg, "mint": mInt, "mnested": mNested, "snested": sNested}
+	extCp := cloneAnyMap(ext)
+	rawMsg[0] = '['
+	mInt["x"] = 99
+	mNested["n"]["k"] = "mut"
+	sNested[0][0] = "mut"
+	if string(extCp["raw"].(json.RawMessage)) != `{"a":1}` {
+		t.Fatalf("json.RawMessage mutated: %s", string(extCp["raw"].(json.RawMessage)))
+	}
+	if extCp["mint"].(map[string]int)["x"] != 1 {
+		t.Fatalf("map[string]int mutated: %v", extCp["mint"])
+	}
+	if extCp["mnested"].(map[string]map[string]any)["n"]["k"] != "v" {
+		t.Fatalf("nested map mutated: %v", extCp["mnested"])
+	}
+	if extCp["snested"].([][]string)[0][0] != "p" {
+		t.Fatalf("[][]string mutated: %v", extCp["snested"])
 	}
 }

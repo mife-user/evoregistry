@@ -90,21 +90,21 @@ func (s *SQLStore) InitSchema(ctx context.Context) error {
 		}
 	}
 	if s.dialect == DialectSQLite {
-		if err := s.ensureSQLiteClaimedUntil(ctx); err != nil {
+		if err := s.ensureSQLiteOutboxColumns(ctx); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (s *SQLStore) ensureSQLiteClaimedUntil(ctx context.Context) error {
+func (s *SQLStore) ensureSQLiteOutboxColumns(ctx context.Context) error {
 	rows, err := s.db.QueryContext(ctx, `PRAGMA table_info(outbox_events)`)
 	if err != nil {
 		// 轻量级内存 stub 驱动未实现 PRAGMA 时安全跳过
 		return nil
 	}
 	defer rows.Close()
-	hasCol := false
+	cols := make(map[string]bool)
 	hasAnyCol := false
 	for rows.Next() {
 		hasAnyCol = true
@@ -113,16 +113,27 @@ func (s *SQLStore) ensureSQLiteClaimedUntil(ctx context.Context) error {
 		var notNull int
 		var dflt sql.NullString
 		var pk int
-		if rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk) == nil && name == "claimed_until" {
-			hasCol = true
-			break
+		if rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk) == nil {
+			cols[name] = true
 		}
 	}
-	if !hasAnyCol || hasCol {
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if !hasAnyCol {
 		return nil
 	}
-	_, err = s.db.ExecContext(ctx, `ALTER TABLE outbox_events ADD COLUMN claimed_until TIMESTAMP`)
-	return err
+	if !cols["claimed_until"] {
+		if _, err := s.db.ExecContext(ctx, `ALTER TABLE outbox_events ADD COLUMN claimed_until TIMESTAMP`); err != nil {
+			return err
+		}
+	}
+	if !cols["claimed_by"] {
+		if _, err := s.db.ExecContext(ctx, `ALTER TABLE outbox_events ADD COLUMN claimed_by TEXT NOT NULL DEFAULT ''`); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *SQLStore) rebind(query string) string {
@@ -243,7 +254,7 @@ func (s *SQLStore) insertOutboxTx(ctx context.Context, tx *sql.Tx, evt cloudeven
 		} else {
 			q = `INSERT INTO outbox_events (
 		event_id, event_type, payload_json, status, retry_count, last_error, next_attempt_at, claimed_by, claimed_until, created_at, updated_at, dispatched_at
-	) VALUES (?, ?, ?, ?, 0, '', NULL, ?, datetime('now', '+' || ? || ' milliseconds'), ?, ?, NULL)`
+	) VALUES (?, ?, ?, ?, 0, '', NULL, ?, strftime('%Y-%m-%dT%H:%M:%fZ', julianday('now') + (? / 86400000.0)), ?, ?, NULL)`
 		}
 		_, err = tx.ExecContext(ctx, s.rebind(q),
 			evt.ID,
@@ -806,7 +817,7 @@ func (s *SQLStore) ListPendingOutbox(now time.Time) []OutboxRecord {
 	if s.dialect == DialectPostgres {
 		q = `SELECT payload_json, status, retry_count, last_error, next_attempt_at, created_at, updated_at, dispatched_at FROM outbox_events WHERE status = ? AND (next_attempt_at IS NULL OR next_attempt_at <= ?) AND (claimed_until IS NULL OR claimed_until <= NOW()) ORDER BY created_at ASC, event_id ASC`
 	} else {
-		q = `SELECT payload_json, status, retry_count, last_error, next_attempt_at, created_at, updated_at, dispatched_at FROM outbox_events WHERE status = ? AND (next_attempt_at IS NULL OR next_attempt_at <= ?) AND (claimed_until IS NULL OR claimed_until <= CURRENT_TIMESTAMP) ORDER BY created_at ASC, event_id ASC`
+		q = `SELECT payload_json, status, retry_count, last_error, next_attempt_at, created_at, updated_at, dispatched_at FROM outbox_events WHERE status = ? AND (next_attempt_at IS NULL OR next_attempt_at <= ?) AND (claimed_until IS NULL OR julianday(claimed_until) <= julianday('now')) ORDER BY created_at ASC, event_id ASC`
 	}
 	rows, err := s.db.Query(s.rebind(q), OutboxStatusPending, nowUTC)
 	if err != nil {
@@ -847,7 +858,7 @@ func (s *SQLStore) TryClaimOutboxOwned(eventID, ownerToken string, ttl time.Dura
 	if s.dialect == DialectPostgres {
 		q = `UPDATE outbox_events SET claimed_by = ?, claimed_until = NOW() + (? * INTERVAL '1 millisecond'), updated_at = NOW() WHERE event_id = ? AND status = ? AND (claimed_until IS NULL OR claimed_until <= NOW())`
 	} else {
-		q = `UPDATE outbox_events SET claimed_by = ?, claimed_until = datetime('now', '+' || ? || ' milliseconds'), updated_at = CURRENT_TIMESTAMP WHERE event_id = ? AND status = ? AND (claimed_until IS NULL OR claimed_until <= CURRENT_TIMESTAMP)`
+		q = `UPDATE outbox_events SET claimed_by = ?, claimed_until = strftime('%Y-%m-%dT%H:%M:%fZ', julianday('now') + (? / 86400000.0)), updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE event_id = ? AND status = ? AND (claimed_until IS NULL OR julianday(claimed_until) <= julianday('now'))`
 	}
 	res, err := s.db.Exec(s.rebind(q), strings.TrimSpace(ownerToken), ttlMS, eventID, OutboxStatusPending)
 	if err != nil {
@@ -906,6 +917,10 @@ func (s *SQLStore) MarkOutboxDispatched(eventID string) error {
 }
 
 func (s *SQLStore) RecordOutboxFailure(eventID, lastErr string, nextAttempt time.Time, maxRetries int) (OutboxRecord, error) {
+	return s.RecordOutboxFailureOwned(eventID, "", lastErr, nextAttempt, maxRetries)
+}
+
+func (s *SQLStore) RecordOutboxFailureOwned(eventID, ownerToken, lastErr string, nextAttempt time.Time, maxRetries int) (OutboxRecord, error) {
 	ctx := context.Background()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -941,9 +956,27 @@ func (s *SQLStore) RecordOutboxFailure(eventID, lastErr string, nextAttempt time
 		t := nextAttempt.UTC()
 		rec.NextAttemptAt = &t
 	}
-	if _, err := tx.ExecContext(ctx, s.rebind(`UPDATE outbox_events SET status = ?, retry_count = ?, last_error = ?, next_attempt_at = ?, claimed_by = '', claimed_until = NULL, updated_at = ? WHERE event_id = ?`),
-		rec.Status, rec.RetryCount, rec.LastError, rec.NextAttemptAt, now, eventID); err != nil {
+	owner := strings.TrimSpace(ownerToken)
+	var res sql.Result
+	if owner != "" {
+		var upd string
+		if s.dialect == DialectPostgres {
+			upd = `UPDATE outbox_events SET status = ?, retry_count = ?, last_error = ?, next_attempt_at = ?, claimed_by = '', claimed_until = NULL, updated_at = ? WHERE event_id = ? AND (claimed_by = '' OR claimed_by = ? OR claimed_until IS NULL OR claimed_until <= NOW())`
+		} else {
+			upd = `UPDATE outbox_events SET status = ?, retry_count = ?, last_error = ?, next_attempt_at = ?, claimed_by = '', claimed_until = NULL, updated_at = ? WHERE event_id = ? AND (claimed_by = '' OR claimed_by = ? OR claimed_until IS NULL OR julianday(claimed_until) <= julianday('now'))`
+		}
+		res, err = tx.ExecContext(ctx, s.rebind(upd), rec.Status, rec.RetryCount, rec.LastError, rec.NextAttemptAt, now, eventID, owner)
+	} else {
+		res, err = tx.ExecContext(ctx, s.rebind(`UPDATE outbox_events SET status = ?, retry_count = ?, last_error = ?, next_attempt_at = ?, claimed_by = '', claimed_until = NULL, updated_at = ? WHERE event_id = ?`),
+			rec.Status, rec.RetryCount, rec.LastError, rec.NextAttemptAt, now, eventID)
+	}
+	if err != nil {
 		return OutboxRecord{}, err
+	}
+	if owner != "" {
+		if aff, aErr := res.RowsAffected(); aErr == nil && aff == 0 {
+			return OutboxRecord{}, ErrOutboxLeaseLost
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return OutboxRecord{}, err

@@ -288,8 +288,8 @@ flowchart TB
 - [x] **H2-02** `✅ 已完成 (2026-12-19)`：加固 `pgwire` TLS（禁用隐式明文降级、修复 `verify-ca` 复用预加载 `RootCAs` 与 SNI）、严格校验 `SearchPath` 与 C-String `\x00`、在 `'Z'` 追踪事务状态并在 `ResetSession` 自动回滚脏事务、保存 `BackendKeyData` 支持 `CancelRequest`、限制 `resultRows`/`numCols`（解决 `P0-02`, `P1-02`, `P2-07`）
 - [x] **H2-03** `✅ 已完成 (2026-12-19)`：`EmbeddedStore` 增加跨平台 POSIX 父目录 `fsync`、写入/`Sync` 失败 `Truncate` 回滚偏移量并防 `seq` 复用、移除 `recover()` 的 `io.ReadAll(r)` 与无界 `ReadBytes`、引入进程排他文件锁与唯一临时文件名（解决 `P0-03`）
 - [x] **H2-04** `✅ 已完成 (2026-12-19)`：`MemoryWALStore` 补充 `f.Sync()`、单事务 CRC32 原子帧与短写 `Truncate` 回滚；补齐全量读写深拷贝并替换 4MB `Scanner` 为有界流式读；保护 `dead_letter` 单调性（解决 `P0-04`, `P1-03`）
-- [-] **H2-05** `🚧 进行中`：改造 Outbox 租约接口引入 `ownerToken` 与 DB 服务端时钟 `NOW()`；`ledger.Service` 改为事务插入 Outbox 行时原子预占，消除 `SQLStore` 先 Claim 后 Insert 失效与跨副本误释租约（解决 `P0-05`）
-- [-] **H2-06** `🚧 进行中`：`clone.go` 补全全部引用类型并保留非 nil 空切片；`AuditLog` 关键写路径改用 `RecordErr()` 并加 `fsync`/偏移回滚、流式读与流式导出、解除 4MB 行死锁并支持全量磁盘验链（解决 `P1-04`, `P1-08`）
+- [x] **H2-05** `✅ 已完成 (2026-12-19)`：改造 Outbox 租约接口引入 `ownerToken` 与 DB 服务端时钟 `NOW()`；`ledger.Service` 改为事务插入 Outbox 行时原子预占，消除 `SQLStore` 先 Claim 后 Insert 失效与跨副本误释租约（解决 `P0-05`）
+- [x] **H2-06** `✅ 已完成 (2026-12-19)`：`clone.go` 补全全部引用类型并保留非 nil 空切片；`AuditLog` 关键写路径改用 `RecordErr()` 并加 `fsync`/偏移回滚、流式读与流式导出、解除 4MB 行死锁并支持全量磁盘验链（解决 `P1-04`, `P1-08`）
 - [ ] **H2-07** `⏳ 待启动`：`SQLStore` 演进 `*Context` 方法并透传 DB 读错误、补充 `ListApprovalsErr`/`RecordAttestation` 消除 `RemoteStore` 吞错与 `ArtifactTesting` 重复回放、修正 `PutApproval` 全列更新与状态 CAS、补齐 SQLite `foreign_keys` 与复合/部分索引；按决策结果推进 `CanonicalJSON` RFC 8785 规范化（解决 `P1-05`, `P1-07`）
 
 ### Wave 3：高并发容错、自研解析器抗 DoS 与自治引擎闭环

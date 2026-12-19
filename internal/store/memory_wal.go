@@ -465,6 +465,12 @@ func (s *MemoryWALStore) PutArtifactWithOutboxClaim(rec ArtifactRecord, outbox *
 	batch := []walRecord{{kind: "artifact", payload: stored}}
 	var ob *OutboxRecord
 	if outbox != nil {
+		if strings.TrimSpace(outbox.ID) == "" {
+			return errors.New("outbox event id is required")
+		}
+		if _, exists := s.outbox[outbox.ID]; exists {
+			return fmt.Errorf("outbox event %s already exists", outbox.ID)
+		}
 		recOb := cloneOutboxRecord(OutboxRecord{
 			Event:     *outbox,
 			Status:    OutboxStatusPending,
@@ -542,6 +548,12 @@ func (s *MemoryWALStore) UpdateArtifactStateWithOutboxClaim(contentHash string, 
 	}
 	var ob *OutboxRecord
 	if outbox != nil {
+		if strings.TrimSpace(outbox.ID) == "" {
+			return ArtifactRecord{}, errors.New("outbox event id is required")
+		}
+		if _, exists := s.outbox[outbox.ID]; exists {
+			return ArtifactRecord{}, fmt.Errorf("outbox event %s already exists", outbox.ID)
+		}
 		recOb := cloneOutboxRecord(OutboxRecord{
 			Event:     *outbox,
 			Status:    OutboxStatusPending,
@@ -853,10 +865,15 @@ func (s *MemoryWALStore) MarkOutboxDispatched(eventID string) error {
 		return err
 	}
 	s.outbox[eventID] = rec
+	delete(s.outboxLeases, eventID)
 	return nil
 }
 
 func (s *MemoryWALStore) RecordOutboxFailure(eventID, lastErr string, nextAttempt time.Time, maxRetries int) (OutboxRecord, error) {
+	return s.RecordOutboxFailureOwned(eventID, "", lastErr, nextAttempt, maxRetries)
+}
+
+func (s *MemoryWALStore) RecordOutboxFailureOwned(eventID, ownerToken, lastErr string, nextAttempt time.Time, maxRetries int) (OutboxRecord, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	rec, ok := s.outbox[eventID]
@@ -867,6 +884,11 @@ func (s *MemoryWALStore) RecordOutboxFailure(eventID, lastErr string, nextAttemp
 		return cloneOutboxRecord(rec), nil
 	}
 	now := time.Now().UTC()
+	if owner := strings.TrimSpace(ownerToken); owner != "" {
+		if lease, leased := s.outboxLeases[eventID]; leased && lease.until.After(now) && lease.owner != "" && lease.owner != owner {
+			return OutboxRecord{}, ErrOutboxLeaseLost
+		}
+	}
 	rec.RetryCount++
 	rec.LastError = lastErr
 	rec.UpdatedAt = now
@@ -882,6 +904,7 @@ func (s *MemoryWALStore) RecordOutboxFailure(eventID, lastErr string, nextAttemp
 		return OutboxRecord{}, err
 	}
 	s.outbox[eventID] = rec
+	delete(s.outboxLeases, eventID)
 	return cloneOutboxRecord(rec), nil
 }
 
@@ -909,6 +932,7 @@ func (s *MemoryWALStore) RequeueDeadLetter(eventID string) (OutboxRecord, error)
 		return OutboxRecord{}, err
 	}
 	s.outbox[eventID] = cp
+	delete(s.outboxLeases, eventID)
 	return cloneOutboxRecord(cp), nil
 }
 

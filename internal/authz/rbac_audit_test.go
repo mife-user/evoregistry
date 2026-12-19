@@ -297,23 +297,59 @@ func TestAuditLogStreamingFullDiskAndHardening(t *testing.T) {
 		t.Fatalf("reloaded VerifyChain failed: ok=%v broken=%d err=%v", ok, broken, err)
 	}
 
-	// sanitizeCSVCell 强化校验
-	for _, sample := range []string{"\v=1+1", "\f+1+1", "\u00a0-1+1", "|cmd", "%COMSPEC%"} {
+	// sanitizeCSVCell 强化校验（含 BOM、零宽空格、全角空格与 ASCII 控制符）
+	for _, sample := range []string{"\v=1+1", "\f+1+1", "\u00a0-1+1", "|cmd", "%COMSPEC%", "\ufeff=1+1", "\u200b+1", "\u3000-1", "\x00=1"} {
 		got := sanitizeCSVCell(sample)
 		if !strings.HasPrefix(got, "'") {
 			t.Fatalf("expected sanitizeCSVCell(%q) to prefix single quote, got %q", sample, got)
 		}
 	}
 
-	// tainted 状态阻断后续写入
+	// CheckWritable 与 tainted 状态阻断后续写入/验链/导出
+	if err := reloaded.CheckWritable(); err != nil {
+		t.Fatalf("expected CheckWritable ok before taint, got %v", err)
+	}
 	reloaded.tainted = true
+	if err := reloaded.CheckWritable(); err == nil {
+		t.Fatal("expected CheckWritable error when tainted")
+	}
 	if _, err := reloaded.RecordErr(AuditEntry{Namespace: "tenant-a", ActorID: "x", Action: "a", Outcome: "allowed"}); err == nil {
 		t.Fatal("expected tainted AuditLog to reject RecordErr")
 	}
+	if ok, _, err := reloaded.VerifyChain(); ok || err == nil {
+		t.Fatalf("expected tainted VerifyChain to fail closed, ok=%v err=%v", ok, err)
+	}
+	var taintBuf bytes.Buffer
+	if _, err := reloaded.ExportNDJSON(&taintBuf, AuditFilter{}); err == nil {
+		t.Fatal("expected tainted ExportNDJSON to fail closed")
+	}
 
-	// 篡改早期已淘汰出内存的 seq=1 记录必须被 VerifyChain 检出
+	// 运行时并发 RecordErr + VerifyChain + ExportNDJSON (-race)
 	reloaded.tainted = false
-	_ = reloaded.Close()
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 10; i++ {
+			_, _ = reloaded.RecordErr(AuditEntry{Namespace: "tenant-a", ActorID: "conc", Action: "a", Outcome: "allowed", Details: map[string]any{"i": i}})
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 10; i++ {
+			ok, _, err := reloaded.VerifyChain()
+			if !ok || err != nil {
+				t.Errorf("concurrent VerifyChain failed: ok=%v err=%v", ok, err)
+			}
+			var b bytes.Buffer
+			if rc, err := reloaded.ExportNDJSON(&b, AuditFilter{}); err != nil || !rc.Verified {
+				t.Errorf("concurrent ExportNDJSON failed: err=%v rc=%+v", err, rc)
+			}
+		}
+	}()
+	wg.Wait()
+
+	// 篡改早期已淘汰出内存的 seq=1 记录：运行时 VerifyChain / ExportNDJSON / ExportCSV 与重启加载均必须检出
 	raw, err := os.ReadFile(logFile)
 	if err != nil {
 		t.Fatal(err)
@@ -329,7 +365,20 @@ func TestAuditLogStreamingFullDiskAndHardening(t *testing.T) {
 	if err := os.WriteFile(logFile, []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	// 用仅加载前 check 的内存场景验证运行时 VerifyChain 会读盘检出 seq=1
+	if ok, _, err := reloaded.VerifyChain(); ok || err == nil {
+		t.Fatalf("expected runtime VerifyChain to detect tampered evicted seq=1, ok=%v err=%v", ok, err)
+	}
+	var badNDBuf, badCSVBuf bytes.Buffer
+	if rc, err := reloaded.ExportNDJSON(&badNDBuf, AuditFilter{}); err != nil || rc.Verified {
+		t.Fatalf("expected runtime ExportNDJSON Verified=false on tampered seq=1, err=%v rc=%+v", err, rc)
+	}
+	if rc, err := reloaded.ExportCSV(&badCSVBuf, AuditFilter{}); err != nil || rc.Verified {
+		t.Fatalf("expected runtime ExportCSV Verified=false on tampered seq=1, err=%v rc=%+v", err, rc)
+	}
+	_ = reloaded.Close()
+	if err := reloaded.CheckWritable(); err == nil {
+		t.Fatal("expected CheckWritable error after Close")
+	}
 	if _, err := NewAuditLogWithOptions(logFile, 5, true); err == nil {
 		t.Fatal("expected tampered evicted seq=1 line to fail reload")
 	}

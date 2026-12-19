@@ -492,3 +492,69 @@ func TestH108H110TrustIsolationAndConsoleHardening(t *testing.T) {
 		t.Fatal("console HTML still contains stale canary mode literal instead of canary_split")
 	}
 }
+
+func TestStrictAuditPreflightBlocksMutationWithoutPathLeak(t *testing.T) {
+	cfg := config.DefaultDevConfig()
+	cfg.Mode = "production"
+	auditPath := filepath.Join(t.TempDir(), "secret-dir", "strict-audit.jsonl")
+	cfg.AuditLogPath = auditPath
+	cfg.AdminToken = "adm-strict-tok"
+	application, err := NewAllInOne(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer application.Close(context.Background())
+
+	_ = application.Store.PutApproval(v1.ApprovalRequest{
+		ID:          "apr-strict-1",
+		ToolName:    "default/tool:s",
+		AliasURI:    "default/tool:s@stable",
+		TargetHash:  "sha256:s1",
+		Action:      "approve_security_manifest",
+		Status:      "pending",
+		RequestedBy: "dev-1",
+	})
+	_ = application.Store.PutRoute(v1.AliasRoute{
+		AliasURI:    "default/tool:s@stable",
+		ToolName:    "default/tool:s",
+		PrimaryHash: "sha256:s1",
+		Mode:        "quarantined",
+	})
+	if err := application.Audit.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	h := application.Handler()
+	doPost := func(path string, body map[string]any) *httptest.ResponseRecorder {
+		raw, _ := json.Marshal(body)
+		req := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(raw))
+		req.Header.Set("Authorization", "Bearer adm-strict-tok")
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	for _, tc := range []struct {
+		path string
+		body map[string]any
+	}{
+		{"/v1/approvals/apr-strict-1/approve", map[string]any{"comment": "go"}},
+		{"/v1/approvals/apr-strict-1/reject", map[string]any{"comment": "no"}},
+		{"/v1/routes/unquarantine", map[string]any{"alias_uri": "default/tool:s@stable", "target_hash": "sha256:s1", "reason": "ok"}},
+	} {
+		rec := doPost(tc.path, tc.body)
+		if rec.Code != http.StatusInternalServerError {
+			t.Fatalf("expected 500 for %s with closed audit log, got %d %s", tc.path, rec.Code, rec.Body.String())
+		}
+		if strings.Contains(rec.Body.String(), "secret-dir") || strings.Contains(rec.Body.String(), auditPath) {
+			t.Fatalf("response leaked internal audit path: %s", rec.Body.String())
+		}
+	}
+	if ap, ok := application.Store.GetApproval("apr-strict-1"); !ok || ap.Status != "pending" {
+		t.Fatalf("approval mutated despite audit preflight failure: ok=%v ap=%+v", ok, ap)
+	}
+	if rt, ok := application.Store.GetRoute("default/tool:s@stable"); !ok || rt.Mode != "quarantined" {
+		t.Fatalf("route mutated despite audit preflight failure: ok=%v rt=%+v", ok, rt)
+	}
+}

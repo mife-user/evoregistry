@@ -2179,6 +2179,9 @@ func (a *Application) Handler() http.Handler {
 			writeJSON(w, http.StatusConflict, map[string]any{"error": fmt.Sprintf("approval %s is already %s", ap.ID, ap.Status)})
 			return
 		}
+		if !a.ensureAuditWritable(w, "approval.approved", ap.ID) {
+			return
+		}
 
 		// 先落盘 approved 状态，再执行状态推进与路由切换；若失败则原子回滚审批状态
 		prevAp := ap
@@ -2260,6 +2263,7 @@ func (a *Application) Handler() http.Handler {
 			"alias_uri":   ap.AliasURI,
 			"comment":     ap.Comment,
 		}) {
+			slog.Error("approval state committed before strict audit failure", "approval_id", ap.ID, "action", ap.Action, "target_hash", ap.TargetHash)
 			return
 		}
 		if a.Bus != nil {
@@ -2329,6 +2333,9 @@ func (a *Application) Handler() http.Handler {
 			writeJSON(w, http.StatusConflict, map[string]any{"error": fmt.Sprintf("approval %s is already %s", ap.ID, ap.Status)})
 			return
 		}
+		if !a.ensureAuditWritable(w, "approval.rejected", ap.ID) {
+			return
+		}
 		prevAp := ap
 		now := time.Now().UTC()
 		ap.Status = "rejected"
@@ -2345,7 +2352,9 @@ func (a *Application) Handler() http.Handler {
 			"alias_uri":   ap.AliasURI,
 			"comment":     ap.Comment,
 		}) {
-			_ = a.Store.PutApproval(prevAp)
+			if rbErr := a.Store.PutApproval(prevAp); rbErr != nil {
+				slog.Error("failed to rollback approval after strict audit failure", "approval_id", ap.ID, "error", rbErr)
+			}
 			return
 		}
 		if a.Bus != nil {
@@ -2451,6 +2460,9 @@ func (a *Application) Handler() http.Handler {
 				}
 			}
 		}
+		if !a.ensureAuditWritable(w, "route.unquarantine", req.AliasURI) {
+			return
+		}
 		rt, err := a.Router.Unquarantine(r.Context(), req.AliasURI, req.TargetHash, approver, req.Reason)
 		if err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
@@ -2461,6 +2473,7 @@ func (a *Application) Handler() http.Handler {
 			"approver":    approver,
 			"reason":      req.Reason,
 		}) {
+			slog.Error("route unquarantined before strict audit failure", "alias_uri", req.AliasURI, "target_hash", req.TargetHash)
 			return
 		}
 		// 精确关闭匹配 rt.PrimaryHash 的 pending unquarantine 工单（防止 req.TargetHash=="" 误关他哈希工单）
@@ -2861,6 +2874,22 @@ func (a *Application) recordAudit(p authz.Principal, namespace, action, resource
 	}
 }
 
+func (a *Application) ensureAuditWritable(w http.ResponseWriter, action, resource string) bool {
+	if a.Audit == nil {
+		return true
+	}
+	if err := a.Audit.CheckWritable(); err != nil {
+		slog.Error("audit log preflight check failed",
+			"action", action,
+			"resource", resource,
+			"error", err,
+		)
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "audit log unavailable"})
+		return false
+	}
+	return true
+}
+
 func (a *Application) recordAuditStrict(w http.ResponseWriter, p authz.Principal, namespace, action, resource, outcome string, details map[string]any) bool {
 	if a.Audit == nil {
 		return true
@@ -2881,7 +2910,7 @@ func (a *Application) recordAuditStrict(w http.ResponseWriter, p authz.Principal
 			"outcome", outcome,
 			"error", err,
 		)
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "audit log persistence failed: " + err.Error()})
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "audit log persistence failed"})
 		return false
 	}
 	return true

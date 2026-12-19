@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
+	"log/slog"
 	"strings"
 	"time"
 
@@ -119,10 +120,16 @@ func (s *Service) SubmitArtifact(ctx context.Context, art v1.ToolArtifact, runID
 
 	if s.bus != nil {
 		if pubErr := s.bus.Publish(ctx, evt); pubErr == nil {
-			_ = s.store.MarkOutboxDispatched(evt.ID)
+			if markErr := s.store.MarkOutboxDispatched(evt.ID); markErr != nil {
+				slog.Warn("outbox mark dispatched failed after submit publish", "event_id", evt.ID, "error", markErr)
+			}
 		} else if ctx.Err() == nil {
 			delay := computeOutboxBackoff(s.outboxCfg.BaseBackoff, s.outboxCfg.MaxBackoff, 0)
-			_, _ = s.store.RecordOutboxFailure(evt.ID, pubErr.Error(), s.nowUTC().Add(delay), s.outboxCfg.MaxRetries)
+			if hasFenced && owner != "" {
+				_, _ = fs.RecordOutboxFailureOwned(evt.ID, owner, pubErr.Error(), s.nowUTC().Add(delay), s.outboxCfg.MaxRetries)
+			} else {
+				_, _ = s.store.RecordOutboxFailure(evt.ID, pubErr.Error(), s.nowUTC().Add(delay), s.outboxCfg.MaxRetries)
+			}
 		}
 	}
 	// 返回最新状态（同步内存总线可能已在处理链中推进其状态）
@@ -176,9 +183,11 @@ func (s *Service) TransitionWithAttestation(
 	}
 	var rec store.ArtifactRecord
 	var err error
+	var owner string
+	fs, hasFenced := s.store.(store.OutboxFencedStore)
 	if evt != nil && s.bus != nil {
-		if fs, hasFenced := s.store.(store.OutboxFencedStore); hasFenced {
-			owner := newLeaseOwnerToken()
+		if hasFenced {
+			owner = newLeaseOwnerToken()
 			rec, err = fs.UpdateArtifactStateWithOutboxClaim(contentHash, to, att, evt, owner, defaultOutboxClaimTTL)
 			if err != nil {
 				return store.ArtifactRecord{}, err
@@ -198,10 +207,16 @@ func (s *Service) TransitionWithAttestation(
 	}
 	if evt != nil && s.bus != nil {
 		if pubErr := s.bus.Publish(ctx, *evt); pubErr == nil {
-			_ = s.store.MarkOutboxDispatched(evt.ID)
+			if markErr := s.store.MarkOutboxDispatched(evt.ID); markErr != nil {
+				slog.Warn("outbox mark dispatched failed after transition publish", "event_id", evt.ID, "error", markErr)
+			}
 		} else if ctx.Err() == nil {
 			delay := computeOutboxBackoff(s.outboxCfg.BaseBackoff, s.outboxCfg.MaxBackoff, 0)
-			_, _ = s.store.RecordOutboxFailure(evt.ID, pubErr.Error(), s.nowUTC().Add(delay), s.outboxCfg.MaxRetries)
+			if hasFenced && owner != "" {
+				_, _ = fs.RecordOutboxFailureOwned(evt.ID, owner, pubErr.Error(), s.nowUTC().Add(delay), s.outboxCfg.MaxRetries)
+			} else {
+				_, _ = s.store.RecordOutboxFailure(evt.ID, pubErr.Error(), s.nowUTC().Add(delay), s.outboxCfg.MaxRetries)
+			}
 		}
 	}
 	if updated, ok := s.store.GetArtifact(contentHash); ok {

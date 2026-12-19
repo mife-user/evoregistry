@@ -15,6 +15,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 const (
@@ -95,18 +97,21 @@ func NewAuditLogWithOptions(logPath string, maxInMem int, disableFsync bool) (*A
 		if err := os.MkdirAll(filepath.Dir(al.logPath), 0o700); err != nil {
 			return nil, fmt.Errorf("create audit log dir: %w", err)
 		}
+		var rfInfo os.FileInfo
 		rf, err := os.Open(al.logPath)
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
 			return nil, fmt.Errorf("open audit log file: %w", err)
 		}
 		if err == nil {
-			if fi, sErr := rf.Stat(); sErr != nil || !fi.Mode().IsRegular() {
+			fi, sErr := rf.Stat()
+			if sErr != nil || !fi.Mode().IsRegular() {
 				_ = rf.Close()
 				if sErr != nil {
 					return nil, fmt.Errorf("stat audit log file: %w", sErr)
 				}
 				return nil, fmt.Errorf("audit log path is not a regular file: %s", al.logPath)
 			}
+			rfInfo = fi
 			br := bufio.NewReaderSize(rf, 64*1024)
 			prevHash := genesisAuditHash
 			var prevSeq uint64
@@ -150,7 +155,9 @@ func NewAuditLogWithOptions(logPath string, maxInMem int, disableFsync bool) (*A
 					al.headHash = e.EntryHash
 					al.entries = append(al.entries, e)
 					if len(al.entries) > al.maxInMem {
-						al.entries = al.entries[len(al.entries)-al.maxInMem:]
+						trimmed := make([]AuditEntry, al.maxInMem)
+						copy(trimmed, al.entries[len(al.entries)-al.maxInMem:])
+						al.entries = trimmed
 					}
 				}
 				if isEOF {
@@ -161,16 +168,21 @@ func NewAuditLogWithOptions(logPath string, maxInMem int, disableFsync bool) (*A
 				return nil, fmt.Errorf("close audit log file after load: %w", cErr)
 			}
 		}
-		f, err := os.OpenFile(al.logPath, os.O_CREATE|os.O_APPEND|os.O_RDWR, 0o600)
+		f, err := os.OpenFile(al.logPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 		if err != nil {
 			return nil, fmt.Errorf("open audit log file: %w", err)
 		}
-		if fi, sErr := f.Stat(); sErr != nil || !fi.Mode().IsRegular() {
+		fi, sErr := f.Stat()
+		if sErr != nil || !fi.Mode().IsRegular() {
 			_ = f.Close()
 			if sErr != nil {
 				return nil, fmt.Errorf("stat audit log file: %w", sErr)
 			}
 			return nil, fmt.Errorf("audit log path is not a regular file: %s", al.logPath)
+		}
+		if rfInfo != nil && !os.SameFile(rfInfo, fi) {
+			_ = f.Close()
+			return nil, fmt.Errorf("audit log file changed during startup verification: %s", al.logPath)
 		}
 		al.file = f
 	}
@@ -198,6 +210,22 @@ func readAuditLineBounded(r *bufio.Reader, maxBytes int) ([]byte, bool, error) {
 		}
 		return nil, false, err
 	}
+}
+
+// CheckWritable 检查审计日志当前是否可安全追加写入（供强审计端点在状态变更前 fail-closed 预检）。
+func (a *AuditLog) CheckWritable() error {
+	if a == nil {
+		return nil
+	}
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	if a.tainted {
+		return errors.New("audit log is tainted after durability failure; restart required")
+	}
+	if a.logPath != "" && a.file == nil {
+		return errors.New("audit log file is closed")
+	}
+	return nil
 }
 
 // Close 关闭底层持久化审计日志文件句柄。
@@ -290,11 +318,13 @@ func (a *AuditLog) RecordErr(entry AuditEntry) (AuditEntry, error) {
 	a.headHash = cp.EntryHash
 	a.entries = append(a.entries, cp)
 	if len(a.entries) > a.maxInMem {
-		a.entries = a.entries[len(a.entries)-a.maxInMem:]
+		trimmed := make([]AuditEntry, a.maxInMem)
+		copy(trimmed, a.entries[len(a.entries)-a.maxInMem:])
+		a.entries = trimmed
 	}
 	ret, err := cloneAuditEntryErr(cp)
 	if err != nil {
-		return cp, nil
+		return AuditEntry{}, fmt.Errorf("clone audit entry result: %w", err)
 	}
 	return ret, nil
 }
@@ -302,6 +332,7 @@ func (a *AuditLog) RecordErr(entry AuditEntry) (AuditEntry, error) {
 // VerifyChain 校验完整审计哈希链：持久化模式下流式扫描全盘历史（不持有 RLock 阻塞写入）。
 func (a *AuditLog) VerifyChain() (ok bool, brokenAt uint64, err error) {
 	a.mu.RLock()
+	tainted := a.tainted
 	logPath := a.logPath
 	snapSeq := a.lastSeq
 	snapHead := a.headHash
@@ -312,6 +343,9 @@ func (a *AuditLog) VerifyChain() (ok bool, brokenAt uint64, err error) {
 	}
 	a.mu.RUnlock()
 
+	if tainted {
+		return false, snapSeq, errors.New("audit log is tainted after durability failure; restart required")
+	}
 	if logPath == "" {
 		return verifyEntriesSlice(memCopy)
 	}
@@ -327,6 +361,12 @@ func verifyAuditFile(path string, snapSeq uint64, snapHead string) (bool, uint64
 		return false, 0, err
 	}
 	defer f.Close()
+	if fi, sErr := f.Stat(); sErr != nil || !fi.Mode().IsRegular() {
+		if sErr != nil {
+			return false, 0, sErr
+		}
+		return false, 0, fmt.Errorf("audit log path is not a regular file: %s", path)
+	}
 	br := bufio.NewReaderSize(f, 64*1024)
 	prevHash := genesisAuditHash
 	var prevSeq uint64
@@ -362,6 +402,9 @@ func verifyAuditFile(path string, snapSeq uint64, snapHead string) (bool, uint64
 			}
 			prevSeq = e.Seq
 			prevHash = e.EntryHash
+			if prevSeq == snapSeq {
+				break
+			}
 		}
 		if isEOF {
 			break
@@ -453,6 +496,7 @@ func (a *AuditLog) queryLocked(filter AuditFilter) []AuditEntry {
 
 func (a *AuditLog) streamEntries(filter AuditFilter, emit func(AuditEntry) error) (head string, count int, firstSeq, lastSeq uint64, verified bool, err error) {
 	a.mu.RLock()
+	tainted := a.tainted
 	logPath := a.logPath
 	snapSeq := a.lastSeq
 	head = a.headHash
@@ -463,8 +507,11 @@ func (a *AuditLog) streamEntries(filter AuditFilter, emit func(AuditEntry) error
 	}
 	a.mu.RUnlock()
 
+	if tainted {
+		return head, 0, 0, 0, false, errors.New("audit log is tainted after durability failure; restart required")
+	}
 	limit := filter.Limit
-	if limit <= 0 {
+	if limit <= 0 || limit > defaultAuditExpLim {
 		limit = defaultAuditExpLim
 	}
 	ns := strings.ToLower(strings.TrimSpace(filter.Namespace))
@@ -500,6 +547,12 @@ func (a *AuditLog) streamEntries(filter AuditFilter, emit func(AuditEntry) error
 		return head, 0, 0, 0, false, openErr
 	}
 	defer f.Close()
+	if fi, sErr := f.Stat(); sErr != nil || !fi.Mode().IsRegular() {
+		if sErr != nil {
+			return head, 0, 0, 0, false, sErr
+		}
+		return head, 0, 0, 0, false, fmt.Errorf("audit log path is not a regular file: %s", logPath)
+	}
 	br := bufio.NewReaderSize(f, 64*1024)
 	verified = true
 	prevHash := genesisAuditHash
@@ -534,6 +587,9 @@ func (a *AuditLog) streamEntries(filter AuditFilter, emit func(AuditEntry) error
 				}
 				lastSeq = e.Seq
 				count++
+			}
+			if prevSeq == snapSeq {
+				break
 			}
 		}
 		if isEOF {
@@ -638,28 +694,41 @@ func namespaceAllowed(target string, allowed []string) bool {
 	return false
 }
 
+func isCSVIgnoredPrefixRune(r rune) bool {
+	return unicode.IsSpace(r) || r == '\ufeff' || r == '\u200b' || (r >= 0 && r <= 0x1f)
+}
+
+func isCSVFormulaTriggerRune(r rune) bool {
+	switch r {
+	case '=', '+', '-', '@', '|', '%', '\t', '\r', '\n', '\v', '\f':
+		return true
+	default:
+		return r >= 0 && r <= 0x1f
+	}
+}
+
 func sanitizeCSVCell(s string) string {
 	if s == "" {
 		return ""
 	}
-	// 先拦截首字符即为危险公式/控制符的场景（含前导 \t/\r/\n/\v/\f），再剥离空格与 NBSP 校验首有效字符
-	trimmed := strings.TrimLeft(s, " \t\r\n\v\f\u00a0")
+	first, _ := utf8.DecodeRuneInString(s)
+	if isCSVFormulaTriggerRune(first) {
+		return "'" + s
+	}
+	trimmed := strings.TrimLeftFunc(s, isCSVIgnoredPrefixRune)
 	if trimmed == "" {
-		if strings.IndexAny(s, "\t\r\n\v\f") >= 0 {
-			return "'" + s
+		for _, r := range s {
+			if isCSVFormulaTriggerRune(r) {
+				return "'" + s
+			}
 		}
 		return s
 	}
-	switch s[0] {
-	case '=', '+', '-', '@', '\t', '\r', '\n', '\v', '\f', '|', '%':
+	firstEff, _ := utf8.DecodeRuneInString(trimmed)
+	if isCSVFormulaTriggerRune(firstEff) {
 		return "'" + s
 	}
-	switch trimmed[0] {
-	case '=', '+', '-', '@', '\t', '\r', '\n', '\v', '\f', '|', '%':
-		return "'" + s
-	default:
-		return s
-	}
+	return s
 }
 
 func computeAuditHash(e AuditEntry) string {

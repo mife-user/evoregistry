@@ -2,6 +2,7 @@ package ledger
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -218,7 +219,7 @@ func (r *OutboxRelay) Sweep(ctx context.Context) (dispatched, failed, deadLetter
 		} else if !r.store.TryClaimOutbox(rec.Event.ID, defaultOutboxClaimTTL) {
 			continue
 		}
-		ok, dead := r.deliverOne(ctx, rec)
+		ok, dead := r.deliverOne(ctx, rec, owner)
 		if hasFenced {
 			fs.ReleaseOutboxClaimOwned(rec.Event.ID, owner)
 		} else {
@@ -254,8 +255,10 @@ func (r *OutboxRelay) ReplayEvent(ctx context.Context, eventID string) (store.Ou
 	if r.bus == nil {
 		return rec, nil
 	}
-	if fs, hasFenced := r.store.(store.OutboxFencedStore); hasFenced {
-		owner := newLeaseOwnerToken()
+	var owner string
+	fs, hasFenced := r.store.(store.OutboxFencedStore)
+	if hasFenced {
+		owner = newLeaseOwnerToken()
 		if !fs.TryClaimOutboxOwned(eventID, owner, defaultOutboxClaimTTL) {
 			return store.OutboxRecord{}, fmt.Errorf("outbox event %s is currently in-flight", eventID)
 		}
@@ -280,18 +283,26 @@ func (r *OutboxRelay) ReplayEvent(ctx context.Context, eventID string) (store.Ou
 			return updated, ctx.Err()
 		}
 		delay := computeOutboxBackoff(r.cfg.BaseBackoff, r.cfg.MaxBackoff, rec.RetryCount)
-		updated, recErr := r.store.RecordOutboxFailure(rec.Event.ID, pubErr.Error(), r.nowUTC().Add(delay), r.cfg.MaxRetries)
+		var updated store.OutboxRecord
+		var recErr error
+		if hasFenced && owner != "" {
+			updated, recErr = fs.RecordOutboxFailureOwned(rec.Event.ID, owner, pubErr.Error(), r.nowUTC().Add(delay), r.cfg.MaxRetries)
+		} else {
+			updated, recErr = r.store.RecordOutboxFailure(rec.Event.ID, pubErr.Error(), r.nowUTC().Add(delay), r.cfg.MaxRetries)
+		}
 		if recErr == nil {
 			r.failedTotal.Add(1)
 			if updated.Status == store.OutboxStatusDeadLetter {
 				r.deadLetterTotal.Add(1)
 			}
+		} else if errors.Is(recErr, store.ErrOutboxLeaseLost) {
+			return store.OutboxRecord{}, recErr
 		}
 		return updated, pubErr
 	}
 }
 
-func (r *OutboxRelay) deliverOne(ctx context.Context, rec store.OutboxRecord) (dispatched bool, deadLettered bool) {
+func (r *OutboxRelay) deliverOne(ctx context.Context, rec store.OutboxRecord, owner string) (dispatched bool, deadLettered bool) {
 	err := r.bus.Publish(ctx, rec.Event)
 	if err == nil {
 		if markErr := r.store.MarkOutboxDispatched(rec.Event.ID); markErr == nil {
@@ -304,7 +315,13 @@ func (r *OutboxRelay) deliverOne(ctx context.Context, rec store.OutboxRecord) (d
 		return false, false
 	}
 	delay := computeOutboxBackoff(r.cfg.BaseBackoff, r.cfg.MaxBackoff, rec.RetryCount)
-	updated, recErr := r.store.RecordOutboxFailure(rec.Event.ID, err.Error(), r.nowUTC().Add(delay), r.cfg.MaxRetries)
+	var updated store.OutboxRecord
+	var recErr error
+	if fs, hasFenced := r.store.(store.OutboxFencedStore); hasFenced && owner != "" {
+		updated, recErr = fs.RecordOutboxFailureOwned(rec.Event.ID, owner, err.Error(), r.nowUTC().Add(delay), r.cfg.MaxRetries)
+	} else {
+		updated, recErr = r.store.RecordOutboxFailure(rec.Event.ID, err.Error(), r.nowUTC().Add(delay), r.cfg.MaxRetries)
+	}
 	if recErr != nil {
 		return false, false
 	}

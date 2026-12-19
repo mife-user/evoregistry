@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -583,5 +584,79 @@ func TestClusterH108RuntimeLedgerGuardSubscribeSSRFAndNoRedirect(t *testing.T) {
 	status, _, err := caller.doJSON(context.Background(), http.MethodGet, "/v1/internal/store/routes", nil, nil)
 	if err == nil || status != http.StatusFound || secondHop.Load() {
 		t.Fatalf("expected redirect blocked without following hop, status=%d err=%v secondHop=%v", status, err, secondHop.Load())
+	}
+}
+
+func TestClusterFencedOutboxHardening(t *testing.T) {
+	const internalTok = "tok-cluster-fenced"
+	memStore, err := store.NewMemoryWALStore("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	coreSvc, err := NewCoreService(CoreServiceConfig{
+		Config:        config.DefaultDevConfig(),
+		InternalToken: internalTok,
+		Store:         memStore,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer coreSvc.Close(context.Background())
+
+	coreHandler := coreSvc.Handler()
+	mesh := newMeshTransport()
+	mesh.register("core.local", coreHandler)
+	rs := NewRemoteStore("http://core.local", internalTok, &http.Client{Transport: mesh})
+
+	// 1. 负 claim_ttl_ms 必须返回 400
+	evtNeg := cloudevents.NewEvent(cloudevents.EventArtifactDraftCreated, "test", "sha256:neg1", nil)
+	negBody, _ := json.Marshal(putArtifactReq{
+		Record:     store.ArtifactRecord{Artifact: v1.ToolArtifact{Name: "tool:neg", ContentHash: "sha256:neg1"}, State: model.ArtifactDraft},
+		Outbox:     &evtNeg,
+		ClaimOwner: "owner-neg",
+		ClaimTTLMS: -5,
+	})
+	negReq := httptest.NewRequest(http.MethodPost, "/v1/internal/store/artifacts", bytes.NewReader(negBody))
+	negReq.Header.Set("Authorization", "Bearer "+internalTok)
+	negRec := httptest.NewRecorder()
+	coreHandler.ServeHTTP(negRec, negReq)
+	if negRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for negative claim_ttl_ms, got %d %s", negRec.Code, negRec.Body.String())
+	}
+
+	// 2. 原子预占 + 畸形 /release 返回 400 且不得误清活跃租约
+	evt := cloudevents.NewEvent(cloudevents.EventArtifactDraftCreated, "test", "sha256:cf1", nil)
+	art := v1.ToolArtifact{Name: "tool:cf1", ContentHash: "sha256:cf1", ActorRole: v1.ActorHuman, CreatedBy: "human:a"}
+	if err := rs.PutArtifactWithOutboxClaim(store.ArtifactRecord{Artifact: art, State: model.ArtifactDraft}, &evt, "owner-a", 10*time.Second); err != nil {
+		t.Fatalf("PutArtifactWithOutboxClaim: %v", err)
+	}
+	badRelReq := httptest.NewRequest(http.MethodPost, "/v1/internal/store/outbox/"+evt.ID+"/release", strings.NewReader("{bad-json"))
+	badRelReq.Header.Set("Authorization", "Bearer "+internalTok)
+	badRelRec := httptest.NewRecorder()
+	coreHandler.ServeHTTP(badRelRec, badRelReq)
+	if badRelRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for malformed /release JSON, got %d %s", badRelRec.Code, badRelRec.Body.String())
+	}
+	// 空 ownerToken ReleaseOutboxClaimOwned 必须为 no-op
+	rs.ReleaseOutboxClaimOwned(evt.ID, "")
+	if rs.TryClaimOutboxOwned(evt.ID, "owner-b", time.Second) {
+		t.Fatal("owner-b must not claim lease after malformed or empty-owner release")
+	}
+
+	// 3. RecordOutboxFailureOwned 返回 ErrOutboxLeaseLost
+	if _, err := rs.RecordOutboxFailureOwned(evt.ID, "owner-b", "stale", time.Now().UTC(), 3); !errors.Is(err, store.ErrOutboxLeaseLost) {
+		t.Fatalf("expected ErrOutboxLeaseLost for stale owner fail via cluster RPC, got %v", err)
+	}
+	if recFail, err := rs.RecordOutboxFailureOwned(evt.ID, "owner-a", "real", time.Now().UTC(), 3); err != nil || recFail.RetryCount != 1 {
+		t.Fatalf("expected owner-a fail ok, rec=%+v err=%v", recFail, err)
+	}
+
+	// 4. UpdateArtifactStateWithOutboxClaim 预占租约
+	evtU := cloudevents.NewEvent(cloudevents.EventArtifactAuditPassed, "test", "sha256:cf1", nil)
+	if _, err := rs.UpdateArtifactStateWithOutboxClaim(art.ContentHash, model.ArtifactPendingAudit, nil, &evtU, "owner-u", 10*time.Second); err != nil {
+		t.Fatalf("UpdateArtifactStateWithOutboxClaim: %v", err)
+	}
+	if rs.TryClaimOutboxOwned(evtU.ID, "owner-other", time.Second) {
+		t.Fatal("owner-other must not steal UpdateArtifactStateWithOutboxClaim lease")
 	}
 }

@@ -97,6 +97,33 @@ func (customWebhookPlugin) Format(rule Rule, evt cloudevents.Event, deliveryID, 
 	return b, "application/json", nil, err
 }
 
+func escapeWeComMarkdown(s string) string {
+	r := strings.NewReplacer(
+		"\r\n", " ",
+		"\r", " ",
+		"\n", " ",
+		"`", "'",
+		"<", "&lt;",
+		">", "&gt;",
+		"[", "\\[",
+		"]", "\\]",
+	)
+	return r.Replace(s)
+}
+
+func escapeSlackMrkdwn(s string) string {
+	r := strings.NewReplacer(
+		"\r\n", " ",
+		"\r", " ",
+		"\n", " ",
+		"&", "&amp;",
+		"<", "&lt;",
+		">", "&gt;",
+		"`", "'",
+	)
+	return r.Replace(s)
+}
+
 type wecomPlugin struct{}
 
 func (wecomPlugin) Name() string { return "wecom" }
@@ -111,22 +138,26 @@ func (wecomPlugin) Format(rule Rule, evt cloudevents.Event, deliveryID, callback
 	}
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "%s **EvoRegistry 自治策略告警 [%s]**\n", icon, strings.ToUpper(level))
-	fmt.Fprintf(&sb, "> 事件类型：`%s`\n", evt.Type)
-	fmt.Fprintf(&sb, "> 命名空间：`%s`\n", rule.NamespacePattern)
-	fmt.Fprintf(&sb, "> 目标主体：`%s`\n", evt.Subject)
-	fmt.Fprintf(&sb, "> 事件 ID：`%s`\n", evt.ID)
-	fmt.Fprintf(&sb, "> 投递 ID：`%s`\n", deliveryID)
+	fmt.Fprintf(&sb, "> 事件类型：`%s`\n", escapeWeComMarkdown(evt.Type))
+	fmt.Fprintf(&sb, "> 命名空间：`%s`\n", escapeWeComMarkdown(rule.NamespacePattern))
+	fmt.Fprintf(&sb, "> 目标主体：`%s`\n", escapeWeComMarkdown(evt.Subject))
+	fmt.Fprintf(&sb, "> 事件 ID：`%s`\n", escapeWeComMarkdown(evt.ID))
+	fmt.Fprintf(&sb, "> 投递 ID：`%s`\n", escapeWeComMarkdown(deliveryID))
 	if summary := extractEventSummary(evt); summary != "" {
-		fmt.Fprintf(&sb, "> 摘要：%s\n", summary)
+		fmt.Fprintf(&sb, "> 摘要：%s\n", escapeWeComMarkdown(summary))
 	}
 	if callbackURL != "" {
-		fmt.Fprintf(&sb, "> 异步回调：%s\n", callbackURL)
+		fmt.Fprintf(&sb, "> 异步回调：%s\n", escapeWeComMarkdown(callbackURL))
 	}
 	if len(rule.MentionedList) > 0 {
 		mentions := make([]string, 0, len(rule.MentionedList))
 		for _, m := range rule.MentionedList {
 			if mm := strings.TrimSpace(m); mm != "" {
-				mentions = append(mentions, "<@"+mm+">")
+				// 仅保留安全字符，防止注入伪造 Markdown 或控制标签
+				mm = strings.NewReplacer("<", "", ">", "", "\r", "", "\n", "", "`", "").Replace(mm)
+				if mm != "" {
+					mentions = append(mentions, "<@"+mm+">")
+				}
 			}
 		}
 		if len(mentions) > 0 {
@@ -150,16 +181,16 @@ func (slackPlugin) Name() string { return "slack" }
 func (slackPlugin) Format(rule Rule, evt cloudevents.Event, deliveryID, callbackURL string) ([]byte, string, map[string]string, error) {
 	level := resolveAlertSeverity(rule, evt)
 	headerText := fmt.Sprintf("EvoRegistry Alert (%s)", strings.ToUpper(level))
-	fallbackText := fmt.Sprintf("[%s] %s on %s (delivery=%s)", strings.ToUpper(level), evt.Type, evt.Subject, deliveryID)
+	fallbackText := fmt.Sprintf("[%s] %s on %s (delivery=%s)", strings.ToUpper(level), escapeSlackMrkdwn(evt.Type), escapeSlackMrkdwn(evt.Subject), escapeSlackMrkdwn(deliveryID))
 
 	fields := []map[string]any{
-		{"type": "mrkdwn", "text": fmt.Sprintf("*Event Type:*\n`%s`", evt.Type)},
-		{"type": "mrkdwn", "text": fmt.Sprintf("*Subject:*\n`%s`", evt.Subject)},
-		{"type": "mrkdwn", "text": fmt.Sprintf("*Namespace:*\n`%s`", rule.NamespacePattern)},
-		{"type": "mrkdwn", "text": fmt.Sprintf("*Delivery ID:*\n`%s`", deliveryID)},
+		{"type": "mrkdwn", "text": fmt.Sprintf("*Event Type:*\n`%s`", escapeSlackMrkdwn(evt.Type))},
+		{"type": "mrkdwn", "text": fmt.Sprintf("*Subject:*\n`%s`", escapeSlackMrkdwn(evt.Subject))},
+		{"type": "mrkdwn", "text": fmt.Sprintf("*Namespace:*\n`%s`", escapeSlackMrkdwn(rule.NamespacePattern))},
+		{"type": "mrkdwn", "text": fmt.Sprintf("*Delivery ID:*\n`%s`", escapeSlackMrkdwn(deliveryID))},
 	}
 	if callbackURL != "" {
-		fields = append(fields, map[string]any{"type": "mrkdwn", "text": fmt.Sprintf("*Callback:*\n%s", callbackURL)})
+		fields = append(fields, map[string]any{"type": "mrkdwn", "text": fmt.Sprintf("*Callback:*\n%s", escapeSlackMrkdwn(callbackURL))})
 	}
 	blocks := []map[string]any{
 		{
@@ -173,14 +204,14 @@ func (slackPlugin) Format(rule Rule, evt cloudevents.Event, deliveryID, callback
 		{
 			"type": "context",
 			"elements": []map[string]any{
-				{"type": "mrkdwn", "text": truncateRunes(fmt.Sprintf("Event ID: `%s` | %s", evt.ID, time.Now().UTC().Format(time.RFC3339)), 2000)},
+				{"type": "mrkdwn", "text": truncateRunes(fmt.Sprintf("Event ID: `%s` | %s", escapeSlackMrkdwn(evt.ID), time.Now().UTC().Format(time.RFC3339)), 2000)},
 			},
 		},
 	}
 	if summary := extractEventSummary(evt); summary != "" {
 		blocks = append(blocks, map[string]any{
 			"type": "section",
-			"text": map[string]any{"type": "mrkdwn", "text": truncateRunes("*Summary:* "+summary, 3000)},
+			"text": map[string]any{"type": "mrkdwn", "text": truncateRunes("*Summary:* "+escapeSlackMrkdwn(summary), 3000)},
 		})
 	}
 

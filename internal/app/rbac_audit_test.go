@@ -8,15 +8,19 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/evoregistry/evoregistry/internal/authz"
 	"github.com/evoregistry/evoregistry/internal/config"
 	"github.com/evoregistry/evoregistry/internal/model"
+	"github.com/evoregistry/evoregistry/internal/policy"
 	"github.com/evoregistry/evoregistry/internal/store"
 	v1 "github.com/evoregistry/evoregistry/pkg/api/v1"
 	"github.com/evoregistry/evoregistry/pkg/cloudevents"
+	"github.com/evoregistry/evoregistry/web/console"
 )
 
 func TestMultiTenantRBACApprovalAndAuditExport(t *testing.T) {
@@ -405,5 +409,80 @@ func TestCycle4FailClosedAuthSoDAndD5ApprovalGates(t *testing.T) {
 	}
 	if r := doReq(http.MethodDelete, "/v1/outbox/"+evtB.ID, "tok-rel-a", nil); r.Code != http.StatusForbidden {
 		t.Fatalf("expected 403 for cross-tenant outbox delete, got %d %s", r.Code, r.Body.String())
+	}
+}
+
+func TestH108H110TrustIsolationAndConsoleHardening(t *testing.T) {
+	cfg := config.DefaultDevConfig()
+	cfg.Mode = "production"
+	cfg.AdminToken = "adm-h108-tok"
+	cfg.EventBusWebhookSecret = "eventbus-only-secret"
+	cfg.PolicyWebhookSecret = ""
+	cfg.EnableConsole = true
+
+	application, err := NewAllInOne(cfg)
+	if err != nil {
+		t.Fatalf("NewAllInOne failed: %v", err)
+	}
+	defer application.Close(context.Background())
+	h := application.Handler()
+
+	// 1. 信任域隔离：PolicyWebhookSecret 为空时绝不得复用 EventBusWebhookSecret
+	application.Policy.RegisterPendingCallback(policy.CallbackRecord{
+		DeliveryID: "dlv-iso-1",
+		EventID:    "evt-iso-1",
+		Subject:    "tool:demo",
+		Plugin:     "custom_webhook",
+	})
+	cbBody, _ := json.Marshal(policy.CallbackRequest{
+		DeliveryID: "dlv-iso-1",
+		EventID:    "evt-iso-1",
+		Action:     "audit_pass",
+	})
+	ts := strconv.FormatInt(time.Now().UTC().Unix(), 10)
+	cbReq := httptest.NewRequest(http.MethodPost, "/v1/policy/callback", bytes.NewReader(cbBody))
+	cbReq.Header.Set(policy.HeaderTimestamp, ts)
+	cbReq.Header.Set(policy.HeaderSignature, policy.SignPayload(cfg.EventBusWebhookSecret, ts, cbBody))
+	cbRec := httptest.NewRecorder()
+	h.ServeHTTP(cbRec, cbReq)
+	if cbRec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 when policy callback is signed with EventBusWebhookSecret, got %d %s", cbRec.Code, cbRec.Body.String())
+	}
+
+	// 2. 控制台安全响应头校验
+	htmlReq := httptest.NewRequest(http.MethodGet, "/", nil)
+	htmlRec := httptest.NewRecorder()
+	h.ServeHTTP(htmlRec, htmlReq)
+	if htmlRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on console root, got %d", htmlRec.Code)
+	}
+	if got := htmlRec.Header().Get("X-Frame-Options"); got != "DENY" {
+		t.Fatalf("expected X-Frame-Options: DENY, got %q", got)
+	}
+	if got := htmlRec.Header().Get("X-Content-Type-Options"); got != "nosniff" {
+		t.Fatalf("expected X-Content-Type-Options: nosniff, got %q", got)
+	}
+	if got := htmlRec.Header().Get("Referrer-Policy"); got != "no-referrer" {
+		t.Fatalf("expected Referrer-Policy: no-referrer, got %q", got)
+	}
+	if got := htmlRec.Header().Get("Content-Security-Policy"); !strings.Contains(got, "frame-ancestors 'none'") {
+		t.Fatalf("expected CSP with frame-ancestors 'none', got %q", got)
+	}
+
+	// 3. 静态校验 web/console/index.html 加固要点
+	page := string(console.IndexHTML)
+	for _, needle := range []string{
+		`autocomplete="off"`,
+		`function canonicalJSON(val, sortArrays)`,
+		`visiting.size > 128`,
+		`title: "target_hash"`,
+		`title: "reason"`,
+	} {
+		if !strings.Contains(page, needle) {
+			t.Fatalf("console HTML missing expected hardening marker %q", needle)
+		}
+	}
+	if strings.Contains(page, `rt.mode = "canary"`) || strings.Contains(page, `mode = "canary"`) {
+		t.Fatal("console HTML still contains stale canary mode literal instead of canary_split")
 	}
 }

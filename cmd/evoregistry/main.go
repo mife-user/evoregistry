@@ -398,6 +398,8 @@ func runSplitComponent(component string, args []string) {
 		})
 	case "runtime":
 		svc, err = cluster.NewRuntimeService(cluster.RuntimeServiceConfig{
+			Mode:             cfg.Mode,
+			CoreURL:          *targetCore,
 			ExecutorMode:     cfg.ExecutorMode,
 			ContainerEngine:  cfg.ContainerEngine,
 			ContainerNetwork: cfg.ContainerNetwork,

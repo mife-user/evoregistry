@@ -231,11 +231,14 @@ func TestExtractPatchedSourceAndProviderFactory(t *testing.T) {
 	}
 
 	rawReq := sampleRepairRequest()
+	rawReq.ParentCode = "API_KEY = 'sk-parent-secret-99999'\nHDR = 'Bearer tok+1/2='\nDSN = 'postgres://admin:pw123@db.internal/x'\ndef execute(p): return {}\n"
 	rawReq.Snapshot.InputPayload = map[string]any{"api_key": "sk-raw-leak-99999999", "email": "alice@corp.example"}
 	rawReq.Snapshot.StackTrace = "Bearer eyJrawtoken12345"
 	_, userPrompt := BuildForensicPrompt(rawReq)
-	if strings.Contains(userPrompt, "sk-raw-leak") || strings.Contains(userPrompt, "alice@corp.example") || strings.Contains(userPrompt, "eyJrawtoken12345") {
-		t.Fatalf("BuildForensicPrompt leaked unredacted secrets/PII: %s", userPrompt)
+	for _, leaked := range []string{"sk-parent-secret-99999", "tok+1/2=", "pw123", "sk-raw-leak", "alice@corp.example", "eyJrawtoken12345"} {
+		if strings.Contains(userPrompt, leaked) {
+			t.Fatalf("BuildForensicPrompt leaked unredacted secret/PII %q: %s", leaked, userPrompt)
+		}
 	}
 
 	// 5. 工厂模式与未知 provider / 缺 Key fail-closed

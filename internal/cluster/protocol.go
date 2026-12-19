@@ -61,6 +61,7 @@ type recordTelemetryReq struct {
 type subscribeWebhookReq struct {
 	URL        string   `json:"url"`
 	EventTypes []string `json:"event_types,omitempty"`
+	TTLSeconds int      `json:"ttl_seconds,omitempty"`
 }
 
 func authorizeBearer(w http.ResponseWriter, r *http.Request, expectedToken string, allowInsecure bool) bool {

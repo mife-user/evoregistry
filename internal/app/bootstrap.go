@@ -274,6 +274,7 @@ func NewAllInOneWithDeps(cfg config.Config, customStore store.Store, customBus e
 				NodeID:         cfg.NodeID,
 				Endpoints:      eps,
 				SigningSecret:  cfg.EventBusWebhookSecret,
+				RequireSecret:  !isDev,
 				BlockLinkLocal: !isDev,
 			})
 		default:
@@ -476,9 +477,6 @@ func NewAllInOneWithDeps(cfg config.Config, customStore store.Store, customBus e
 	}
 	pol := policy.NewEngine(policyRules)
 	policySecret := strings.TrimSpace(cfg.PolicyWebhookSecret)
-	if policySecret == "" {
-		policySecret = strings.TrimSpace(cfg.EventBusWebhookSecret)
-	}
 	pol.SetDeliveryConfig(policy.DeliveryConfig{
 		LiveDelivery:    cfg.PolicyLiveDelivery,
 		SigningSecret:   policySecret,
@@ -811,6 +809,10 @@ func (a *Application) Handler() http.Handler {
 	if a.Config.EnableConsole {
 		mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.Header().Set("X-Frame-Options", "DENY")
+			w.Header().Set("X-Content-Type-Options", "nosniff")
+			w.Header().Set("Referrer-Policy", "no-referrer")
+			w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'")
 			_, _ = w.Write(console.IndexHTML)
 		})
 	}

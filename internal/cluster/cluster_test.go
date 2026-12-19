@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -17,6 +18,7 @@ import (
 	"github.com/evoregistry/evoregistry/internal/darwin"
 	"github.com/evoregistry/evoregistry/internal/mcp"
 	"github.com/evoregistry/evoregistry/internal/model"
+	"github.com/evoregistry/evoregistry/internal/runtime"
 	"github.com/evoregistry/evoregistry/internal/store"
 	"github.com/evoregistry/evoregistry/internal/telemetry"
 	v1 "github.com/evoregistry/evoregistry/pkg/api/v1"
@@ -76,6 +78,8 @@ func setupSixServiceCluster(t *testing.T) *clusterHarness {
 	rtSvc, err := NewRuntimeService(RuntimeServiceConfig{
 		ExecutorMode:  "mock",
 		InternalToken: internalTok,
+		CoreURL:       "http://core.cluster",
+		HTTPClient:    httpClient,
 	})
 	if err != nil {
 		t.Fatalf("NewRuntimeService: %v", err)
@@ -454,5 +458,111 @@ func TestRemoteStoreDeleteEndpoints(t *testing.T) {
 	}
 	if _, ok := coreSvc.Store.GetOutbox(evt.ID); ok {
 		t.Fatal("expected outbox deleted via RemoteStore")
+	}
+}
+
+type testExecutorFunc func(ctx context.Context, art v1.ToolArtifact, input map[string]any) runtime.ExecutionResult
+
+func (f testExecutorFunc) Execute(ctx context.Context, art v1.ToolArtifact, input map[string]any) runtime.ExecutionResult {
+	return f(ctx, art, input)
+}
+
+type testRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f testRoundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+func TestClusterH108RuntimeLedgerGuardSubscribeSSRFAndNoRedirect(t *testing.T) {
+	const (
+		internalTok = "cluster-internal-h108"
+		webhookSec  = "cluster-wh-h108"
+	)
+	cfg := config.DefaultDevConfig()
+	cfg.Mode = "production"
+	cfg.AdminToken = internalTok
+	coreSvc, err := NewCoreService(CoreServiceConfig{
+		Config:        cfg,
+		InternalToken: internalTok,
+		WebhookSecret: webhookSec,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer coreSvc.Close(context.Background())
+
+	// 1. CoreService 动态订阅在非 dev 模式下拦截云元数据与私网地址
+	for _, badURL := range []string{"http://169.254.169.254/hook", "http://127.0.0.1:8080/hook", "http://10.0.0.5/hook"} {
+		body := fmt.Sprintf(`{"url":%q,"event_types":["*"],"ttl_seconds":300}`, badURL)
+		req := httptest.NewRequest(http.MethodPost, "/v1/internal/events/subscribe", strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+internalTok)
+		rec := httptest.NewRecorder()
+		coreSvc.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "SSRF") {
+			t.Fatalf("expected SSRF block for subscribe url %s, got %d %s", badURL, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 2. RuntimeService 绑定账本后：拦截未登记或非 active 制品，并强制执行账本权威源码
+	var seenSource string
+	execSpy := testExecutorFunc(func(_ context.Context, art v1.ToolArtifact, _ map[string]any) runtime.ExecutionResult {
+		seenSource = art.Payload.SourceCode
+		return runtime.ExecutionResult{Success: true, Output: map[string]any{"ok": true}}
+	})
+	draftArt := v1.ToolArtifact{Name: "tool:draft", ContentHash: "sha256:draft1", Payload: v1.ToolPayload{SourceCode: "def execute(p): return {'v':'draft'}"}}
+	activeArt := v1.ToolArtifact{Name: "tool:active", ContentHash: "sha256:active1", Payload: v1.ToolPayload{SourceCode: "def execute(p): return {'v':'ledger'}"}}
+	_ = coreSvc.Store.PutArtifact(store.ArtifactRecord{Artifact: draftArt, State: model.ArtifactPendingAudit}, nil)
+	_ = coreSvc.Store.PutArtifact(store.ArtifactRecord{Artifact: activeArt, State: model.ArtifactActive}, nil)
+
+	rtSvc, err := NewRuntimeService(RuntimeServiceConfig{
+		ExecutorMode:   "mock",
+		InternalToken:  internalTok,
+		Store:          coreSvc.Store,
+		CustomExecutor: execSpy,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rtSvc.Close(context.Background())
+
+	callExec := func(art v1.ToolArtifact) *httptest.ResponseRecorder {
+		raw, _ := json.Marshal(executeToolReq{Artifact: art, Input: map[string]any{}})
+		req := httptest.NewRequest(http.MethodPost, "/v1/execute", bytes.NewReader(raw))
+		req.Header.Set("Authorization", "Bearer "+internalTok)
+		rec := httptest.NewRecorder()
+		rtSvc.Handler().ServeHTTP(rec, req)
+		return rec
+	}
+	if r := callExec(v1.ToolArtifact{Name: "tool:unknown", ContentHash: "sha256:missing"}); r.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for unknown artifact, got %d %s", r.Code, r.Body.String())
+	}
+	if r := callExec(draftArt); r.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for non-active artifact, got %d %s", r.Code, r.Body.String())
+	}
+	spoofed := activeArt
+	spoofed.Payload.SourceCode = "def execute(p): return {'v':'evil'}"
+	if r := callExec(spoofed); r.Code != http.StatusOK {
+		t.Fatalf("expected 200 for active artifact, got %d %s", r.Code, r.Body.String())
+	}
+	if seenSource != activeArt.Payload.SourceCode {
+		t.Fatalf("expected runtime to execute authoritative ledger source, got %q", seenSource)
+	}
+
+	// 3. httpCaller 必须禁用 3xx 重定向
+	var secondHop atomic.Bool
+	redirClient := &http.Client{
+		Transport: testRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Host == "evil.example" {
+				secondHop.Store(true)
+			}
+			rec := httptest.NewRecorder()
+			http.Redirect(rec, r, "http://evil.example/steal", http.StatusFound)
+			return rec.Result(), nil
+		}),
+	}
+	caller := newHTTPCaller("http://core.example", internalTok, redirClient)
+	status, _, err := caller.doJSON(context.Background(), http.MethodGet, "/v1/internal/store/routes", nil, nil)
+	if err == nil || status != http.StatusFound || secondHop.Load() {
+		t.Fatalf("expected redirect blocked without following hop, status=%d err=%v secondHop=%v", status, err, secondHop.Load())
 	}
 }

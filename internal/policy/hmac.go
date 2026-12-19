@@ -59,12 +59,26 @@ func VerifyPayload(secret, timestamp, signature string, body []byte, now time.Ti
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
-	diff := now.Sub(time.Unix(tsSec, 0))
-	if diff < 0 {
-		diff = -diff
+	// 使用无符号整数绝对差值比较，彻底消除远未来/远过去时间戳导致的 time.Duration (math.MinInt64) 有符号溢出绕过。
+	nowSec := now.Unix()
+	var skewSec uint64
+	if nowSec >= tsSec {
+		skewSec = uint64(nowSec) - uint64(tsSec)
+	} else {
+		skewSec = uint64(tsSec) - uint64(nowSec)
 	}
-	if diff > maxSkew {
-		return fmt.Errorf("signature timestamp skew %s exceeds max allowed %s", diff.Round(time.Second), maxSkew)
+	maxSkewSec := uint64(maxSkew / time.Second)
+	if maxSkew%time.Second != 0 && skewSec == maxSkewSec {
+		// 精确到纳秒级边界比较（此时 skewSec 已确认在安全范围内，无溢出风险）
+		diff := now.Sub(time.Unix(tsSec, 0))
+		if diff < 0 {
+			diff = -diff
+		}
+		if diff > maxSkew {
+			return fmt.Errorf("signature timestamp skew %s exceeds max allowed %s", diff.Round(time.Second), maxSkew)
+		}
+	} else if skewSec > maxSkewSec {
+		return fmt.Errorf("signature timestamp skew %ds exceeds max allowed %s", skewSec, maxSkew)
 	}
 
 	gotHex := strings.TrimPrefix(signature, signaturePrefix)

@@ -207,6 +207,26 @@ func (e *Engine) ServeCallbackHTTP(w http.ResponseWriter, r *http.Request) {
 		writePolicyJSON(w, http.StatusNotFound, map[string]any{"error": "unknown delivery_id"})
 		return
 	}
+	if cbEventID := strings.TrimSpace(cb.EventID); cbEventID != "" && rec.EventID != "" && cbEventID != rec.EventID {
+		e.callbacksRejectedTotal++
+		e.mu.Unlock()
+		writePolicyJSON(w, http.StatusBadRequest, map[string]any{"error": "callback event_id mismatch"})
+		return
+	}
+	cbHash := strings.TrimSpace(cb.ContentHash)
+	recSubject := strings.TrimSpace(rec.Subject)
+	if cbHash != "" && recSubject != "" && cbHash != recSubject {
+		e.callbacksRejectedTotal++
+		e.mu.Unlock()
+		writePolicyJSON(w, http.StatusBadRequest, map[string]any{"error": "callback content_hash does not match delivery subject"})
+		return
+	}
+	if strings.HasPrefix(recSubject, "sha256:") && cb.Action != "ack" && cbHash == "" {
+		e.callbacksRejectedTotal++
+		e.mu.Unlock()
+		writePolicyJSON(w, http.StatusBadRequest, map[string]any{"error": "callback content_hash is required for hash-bound delivery"})
+		return
+	}
 	if !rec.ExpiresAt.IsZero() && now.After(rec.ExpiresAt) {
 		rec.Status = callbackStatusExpired
 		e.callbacks[cb.DeliveryID] = rec

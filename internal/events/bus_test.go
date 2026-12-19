@@ -431,9 +431,12 @@ func TestWebhookBusBroadcastHMACDedupAndRetry(t *testing.T) {
 
 	// 验证重复事件幂等去重
 	body, _ := json.Marshal(evt)
+	ts := strconv.FormatInt(time.Now().UTC().Unix(), 10)
+	sig := "sha256=" + computeTimestampedHMACSHA256Hex("cluster-hmac-secret", ts, body)
 	dupReq := httptest.NewRequest(http.MethodPost, "http://replica-b.local/v1/events/ingest", strings.NewReader(string(body)))
 	dupReq.Header.Set("X-EvoRegistry-Origin", "replica-a")
-	dupReq.Header.Set("X-EvoRegistry-Signature-256", "sha256="+computeHMACSHA256Hex("cluster-hmac-secret", body))
+	dupReq.Header.Set(HeaderWebhookTimestamp, ts)
+	dupReq.Header.Set("X-EvoRegistry-Signature-256", sig)
 	dupRec := httptest.NewRecorder()
 	busB.ServeHTTP(dupRec, dupReq)
 	if dupRec.Code != http.StatusOK || !strings.Contains(dupRec.Body.String(), "duplicate") {
@@ -446,7 +449,8 @@ func TestWebhookBusBroadcastHMACDedupAndRetry(t *testing.T) {
 	// 验证同源 Origin 防回环
 	selfReq := httptest.NewRequest(http.MethodPost, "http://replica-a.local/v1/events/ingest", strings.NewReader(string(body)))
 	selfReq.Header.Set("X-EvoRegistry-Origin", "replica-a")
-	selfReq.Header.Set("X-EvoRegistry-Signature-256", "sha256="+computeHMACSHA256Hex("cluster-hmac-secret", body))
+	selfReq.Header.Set(HeaderWebhookTimestamp, ts)
+	selfReq.Header.Set("X-EvoRegistry-Signature-256", sig)
 	selfRec := httptest.NewRecorder()
 	busA.ServeHTTP(selfRec, selfReq)
 	if selfRec.Code != http.StatusOK || !strings.Contains(selfRec.Body.String(), "ignored_self_origin") {
@@ -458,19 +462,37 @@ func TestWebhookBusIgnoresEnvProxyAndBlocksSSRF(t *testing.T) {
 	t.Setenv("HTTP_PROXY", "http://127.0.0.1:9")
 	t.Setenv("HTTPS_PROXY", "http://127.0.0.1:9")
 
-	bus, err := NewWebhookBus(WebhookConfig{
-		NodeID:          "ssrf-check",
+	// 1. 初始化阶段即拦截云元数据 IP 字面量（Fail-Closed）
+	if _, err := NewWebhookBus(WebhookConfig{
+		NodeID:          "ssrf-init-check",
 		SigningSecret:   "secret",
 		BlockPrivateIPs: true,
 		BlockLinkLocal:  true,
 		Endpoints: []WebhookEndpoint{
 			{URL: "http://169.254.169.254/latest/meta-data/", MaxRetries: 3, Timeout: 500 * time.Millisecond},
 		},
+	}); err == nil || !strings.Contains(err.Error(), "ssrf guard") {
+		t.Fatalf("expected NewWebhookBus to reject metadata IP literal, got %v", err)
+	}
+
+	// 2. 拨号层即使设置了 HTTP_PROXY/HTTPS_PROXY 也必须直连守卫并立即短路不重试
+	bus, err := NewWebhookBus(WebhookConfig{
+		NodeID:          "ssrf-check",
+		SigningSecret:   "secret",
+		BlockPrivateIPs: true,
+		BlockLinkLocal:  true,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer bus.Close()
+	bus.mu.Lock()
+	bus.endpoints = append(bus.endpoints, WebhookEndpoint{
+		URL:        "http://169.254.169.254/latest/meta-data/",
+		MaxRetries: 3,
+		Timeout:    500 * time.Millisecond,
+	})
+	bus.mu.Unlock()
 
 	start := time.Now()
 	err = bus.Publish(context.Background(), cloudevents.NewEvent(cloudevents.EventRoutePromoted, "core", "tool:a@stable", nil))
@@ -480,8 +502,84 @@ func TestWebhookBusIgnoresEnvProxyAndBlocksSSRF(t *testing.T) {
 	if time.Since(start) > 100*time.Millisecond {
 		t.Fatalf("expected deterministic SSRF error not to retry/backoff, took %s", time.Since(start))
 	}
-	if err := validateWebhookURL("http://user:pass@example.com/hook"); err == nil {
+	if _, err := validateWebhookEndpointURL("http://user:pass@example.com/hook", false, false); err == nil {
 		t.Fatal("expected webhook URL with embedded credentials rejected")
+	}
+}
+
+func TestWebhookBusHardeningH108(t *testing.T) {
+	// 1. RequireSecret 空密钥 Fail-Closed
+	if _, err := NewWebhookBus(WebhookConfig{NodeID: "n1", RequireSecret: true}); err == nil {
+		t.Fatal("expected NewWebhookBus to fail-closed when RequireSecret=true and secret is empty")
+	}
+
+	// 2. MaxEndpoints 上限 + ExpiresAt 过期清理 + SSRF 拦截
+	bus, err := NewWebhookBus(WebhookConfig{
+		NodeID:          "hardened",
+		SigningSecret:   "wh-secret",
+		RequireSecret:   true,
+		MaxEndpoints:    2,
+		BlockPrivateIPs: true,
+		BlockLinkLocal:  true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bus.Close()
+
+	if err := bus.AddEndpoint(WebhookEndpoint{URL: "http://169.254.169.254/hook"}); err == nil {
+		t.Fatal("expected metadata SSRF endpoint rejected")
+	}
+	if err := bus.AddEndpoint(WebhookEndpoint{URL: "https://a.example/hook", ExpiresAt: time.Now().UTC().Add(-time.Second)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := bus.AddEndpoint(WebhookEndpoint{URL: "https://b.example/hook", ExpiresAt: time.Now().UTC().Add(time.Minute)}); err != nil {
+		t.Fatal(err)
+	}
+	// a.example 已过期，应被清理后允许添加 c.example
+	if err := bus.AddEndpoint(WebhookEndpoint{URL: "https://c.example/hook", ExpiresAt: time.Now().UTC().Add(time.Minute)}); err != nil {
+		t.Fatalf("expected expired endpoint pruned before limit check, got %v", err)
+	}
+	if err := bus.AddEndpoint(WebhookEndpoint{URL: "https://d.example/hook", ExpiresAt: time.Now().UTC().Add(time.Minute)}); err == nil {
+		t.Fatal("expected endpoint limit error when MaxEndpoints=2 reached")
+	}
+
+	// 3. 入站缺少时间戳或时间戳超限/溢出被拒绝
+	evt := cloudevents.NewEvent(cloudevents.EventRoutePromoted, "src", "tool:a", nil)
+	body, _ := json.Marshal(evt)
+	noTS := httptest.NewRequest(http.MethodPost, "/v1/events/ingest", strings.NewReader(string(body)))
+	noTS.Header.Set("X-EvoRegistry-Signature-256", "sha256="+computeHMACSHA256Hex("wh-secret", body))
+	noTSRec := httptest.NewRecorder()
+	bus.ServeHTTP(noTSRec, noTS)
+	if noTSRec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for missing timestamp, got %d", noTSRec.Code)
+	}
+
+	for _, badTS := range []string{"9223372036854775807", "-9223372036854775808", strconv.FormatInt(time.Now().UTC().Add(-15*time.Minute).Unix(), 10)} {
+		req := httptest.NewRequest(http.MethodPost, "/v1/events/ingest", strings.NewReader(string(body)))
+		req.Header.Set(HeaderWebhookTimestamp, badTS)
+		req.Header.Set("X-EvoRegistry-Signature-256", "sha256="+computeTimestampedHMACSHA256Hex("wh-secret", badTS, body))
+		rec := httptest.NewRecorder()
+		bus.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("expected 401 for bad/skewed timestamp %s, got %d", badTS, rec.Code)
+		}
+	}
+
+	// 4. 去重表有序淘汰：最早过期的键必须被优先驱逐，最新写入的键必须保留
+	now := time.Now().UTC()
+	bus.mu.Lock()
+	bus.seen = make(map[string]time.Time, maxSeenDedupEntries)
+	for i := 0; i < maxSeenDedupEntries; i++ {
+		bus.seen[fmt.Sprintf("ev-%d", i)] = now.Add(time.Duration(i+1) * time.Second)
+	}
+	bus.markSeenLocked("ev-newest", now)
+	_, oldestKept := bus.seen["ev-0"]
+	_, newestKept := bus.seen["ev-newest"]
+	_, latestOldKept := bus.seen[fmt.Sprintf("ev-%d", maxSeenDedupEntries-1)]
+	bus.mu.Unlock()
+	if oldestKept || !newestKept || !latestOldKept {
+		t.Fatalf("expected earliest-expiry eviction: oldestKept=%v newestKept=%v latestOldKept=%v", oldestKept, newestKept, latestOldKept)
 	}
 }
 

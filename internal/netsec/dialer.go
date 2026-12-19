@@ -129,22 +129,28 @@ func IsLinkLocalOrUnspecifiedIP(ip net.IP) bool {
 // ValidateHost 校验目标主机名或 IP 字面量（不包含端口）。
 // 当 allowPrivate 为 false 时，拒绝 localhost、*.localhost 及任意命中黑名单的 IP 字面量。
 func ValidateHost(host string, allowPrivate bool) error {
+	return ValidateHostWithOptions(host, allowPrivate, false)
+}
+
+// ValidateHostWithOptions 支持显式控制 allowPrivate 与 blockLinkLocal。
+func ValidateHostWithOptions(host string, allowPrivate, blockLinkLocal bool) error {
 	h := strings.TrimSpace(host)
 	if h == "" {
 		return errors.New("missing target host")
 	}
-	// 去除方括号包裹的 IPv6 字面量
 	unbracketed := strings.TrimSuffix(strings.TrimPrefix(h, "["), "]")
-	if allowPrivate {
-		return nil
-	}
-	lower := strings.ToLower(strings.TrimRight(unbracketed, "."))
-	if lower == "localhost" || strings.HasSuffix(lower, ".localhost") {
-		return fmt.Errorf("%w: host %q", ErrDisallowedAddress, host)
+	if !allowPrivate {
+		lower := strings.ToLower(strings.TrimRight(unbracketed, "."))
+		if lower == "localhost" || strings.HasSuffix(lower, ".localhost") {
+			return fmt.Errorf("%w: host %q", ErrDisallowedAddress, host)
+		}
 	}
 	if addr, err := netip.ParseAddr(unbracketed); err == nil {
-		if IsDisallowedAddr(addr) {
+		if !allowPrivate && IsDisallowedAddr(addr) {
 			return fmt.Errorf("%w: ip %s", ErrDisallowedAddress, addr.String())
+		}
+		if blockLinkLocal && IsLinkLocalOrUnspecifiedIP(net.IP(addr.AsSlice())) {
+			return fmt.Errorf("%w: link-local/metadata/unspecified ip %s", ErrDisallowedAddress, addr.String())
 		}
 	}
 	return nil

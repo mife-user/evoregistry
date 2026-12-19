@@ -876,7 +876,7 @@
         </div>
       </div>
       <div class="topbar-right">
-        <input id="adminTokenInput" class="ctrl-input" type="password" style="width:140px" onchange="refreshAll()" />
+        <input id="adminTokenInput" class="ctrl-input" type="password" autocomplete="off" spellcheck="false" style="width:140px" onchange="refreshAll()" />
         <button id="refreshBtn" class="btn" onclick="refreshAll()"></button>
         <select id="autoRefreshSelect" class="ctrl-select" onchange="setAutoRefresh(this.value)"></select>
         <div class="lang-switch" role="group" aria-label="Language">
@@ -1601,11 +1601,15 @@
       return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
     }
 
-    function canonicalJSON(val) {
-      if (Array.isArray(val)) return "[" + val.map(canonicalJSON).join(",") + "]";
+    function canonicalJSON(val, sortArrays) {
+      if (Array.isArray(val)) {
+        const items = val.map(item => canonicalJSON(item, sortArrays));
+        if (sortArrays) items.sort();
+        return "[" + items.join(",") + "]";
+      }
       if (val && typeof val === "object") {
         const keys = Object.keys(val).sort();
-        return "{" + keys.map(k => JSON.stringify(k) + ":" + canonicalJSON(val[k])).join(",") + "}";
+        return "{" + keys.map(k => JSON.stringify(k) + ":" + canonicalJSON(val[k], sortArrays)).join(",") + "}";
       }
       return JSON.stringify(val);
     }
@@ -1693,6 +1697,7 @@
       function getLevel(id, visiting) {
         if (levels.has(id)) return levels.get(id);
         if (visiting.has(id)) { hasCycle = true; return 0; }
+        if (visiting.size > 128) { hasCycle = true; return 0; }
         const n = nodeMap.get(id);
         if (!n) return 0;
         visiting.add(id);
@@ -2257,8 +2262,16 @@
         case "approvals":
           return [
             { title: "id", render: r => `<span class="mono"><strong>${esc(r.id)}</strong></span>` },
+            { title: "namespace", render: r => {
+                const tn = String(r.tool_name || "");
+                const ns = r.namespace || (tn.includes("/") ? tn.split("/")[0] : "default");
+                return `<span class="mono">${esc(ns)}</span>`;
+              }
+            },
             { title: "tool_name", render: r => `<span class="mono">${esc(r.tool_name)}</span>` },
+            { title: "target_hash", render: r => `<span class="mono" title="${esc(r.target_hash || "")}">${esc(r.target_hash ? shortHash(r.target_hash) : "—")}</span>` },
             { title: "action", render: r => `<span class="mono">${esc(r.action)}</span>` },
+            { title: "reason", render: r => `<span class="mono" title="${esc(r.reason || "")}">${esc(truncText(r.reason || "—", 36))}</span>` },
             { title: "status", render: r => renderTag(r.status) },
             { title: "requested_by", render: r => `<span class="mono">${esc(r.requested_by)}</span>` },
             { title: "reviewed_by", render: r => `<span class="mono">${esc(r.reviewed_by || "—")}</span>` },
@@ -2506,7 +2519,7 @@
         }
         const baseRec = arts.find(r => r.artifact && r.artifact.content_hash === state.diffBaseHash) || tgtRec;
         const baseArt = baseRec.artifact || {};
-        const allowSame = canonicalJSON(baseArt.security_manifest || {}) === canonicalJSON(tgtArt.security_manifest || {});
+        const allowSame = canonicalJSON(baseArt.security_manifest || {}, true) === canonicalJSON(tgtArt.security_manifest || {}, true);
         const schemaSame = (baseArt.contract && baseArt.contract.schema_fingerprint) === (tgtArt.contract && tgtArt.contract.schema_fingerprint);
         const ops = computeLineDiff(splitLines(baseArt.payload && baseArt.payload.source_code), splitLines(tgtArt.payload && tgtArt.payload.source_code));
         const diffHTML = ops.length === 0

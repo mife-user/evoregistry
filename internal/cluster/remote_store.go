@@ -27,13 +27,21 @@ type httpCaller struct {
 }
 
 func newHTTPCaller(baseURL, token string, client *http.Client) httpCaller {
+	var safeClient *http.Client
 	if client == nil {
-		client = &http.Client{Timeout: 15 * time.Second}
+		safeClient = &http.Client{Timeout: 15 * time.Second}
+	} else {
+		cp := *client
+		safeClient = &cp
+	}
+	// 禁止跟随 3xx 重定向，防止 Authorization: Bearer 内部令牌跨跳泄漏
+	safeClient.CheckRedirect = func(_ *http.Request, _ []*http.Request) error {
+		return http.ErrUseLastResponse
 	}
 	return httpCaller{
 		baseURL: strings.TrimRight(strings.TrimSpace(baseURL), "/"),
 		token:   strings.TrimSpace(token),
-		client:  client,
+		client:  safeClient,
 	}
 }
 

@@ -111,6 +111,9 @@ func dispatchWebhook(ctx context.Context, cfg DeliveryConfig, rule Rule, evt clo
 }
 
 func dispatchWebhookWithTransport(ctx context.Context, cfg DeliveryConfig, sharedTransport *http.Transport, rule Rule, evt cloudevents.Event, deliveryID, callbackURL, secret string) (statusCode int, err error) {
+	if strings.TrimSpace(secret) == "" {
+		return 0, errors.New("webhook signing secret is empty (fail-closed)")
+	}
 	if _, err := validateWebhookURL(rule.WebhookURL, cfg.AllowPrivateIPs); err != nil {
 		return 0, err
 	}

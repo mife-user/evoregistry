@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -18,6 +19,8 @@ import (
 	"github.com/evoregistry/evoregistry/internal/gateway"
 	"github.com/evoregistry/evoregistry/internal/ledger"
 	"github.com/evoregistry/evoregistry/internal/mcp"
+	"github.com/evoregistry/evoregistry/internal/model"
+	"github.com/evoregistry/evoregistry/internal/netsec"
 	"github.com/evoregistry/evoregistry/internal/observability"
 	"github.com/evoregistry/evoregistry/internal/policy"
 	"github.com/evoregistry/evoregistry/internal/runtime"
@@ -30,11 +33,12 @@ import (
 
 // CoreServiceConfig 配置独立的控制面 Core 微服务。
 type CoreServiceConfig struct {
-	Config              config.Config
-	InternalToken       string
-	WebhookSecret       string
-	AllowInsecureNoAuth bool
-	RuntimeURL          string
+	Config                config.Config
+	InternalToken         string
+	WebhookSecret         string
+	AllowInsecureNoAuth   bool
+	AllowPrivateSubscribe bool
+	RuntimeURL            string
 	TelemetryURL        string
 	SeedDemo            bool
 	Store               store.Store
@@ -121,9 +125,6 @@ func NewCoreService(cfg CoreServiceConfig) (*CoreService, error) {
 
 	pol := policy.NewEngine(cfg.Config.PolicyRules)
 	policySecret := strings.TrimSpace(cfg.Config.PolicyWebhookSecret)
-	if policySecret == "" {
-		policySecret = secret
-	}
 	pol.SetDeliveryConfig(policy.DeliveryConfig{
 		LiveDelivery:    cfg.Config.PolicyLiveDelivery,
 		SigningSecret:   policySecret,
@@ -582,7 +583,13 @@ func (s *CoreService) Handler() http.Handler {
 		if !decodeInternalJSON(w, r, &req) {
 			return
 		}
-		claimed := s.Store.TryClaimOutbox(r.PathValue("id"), time.Duration(req.TTLMS)*time.Millisecond)
+		ttlMS := req.TTLMS
+		if ttlMS < 1000 {
+			ttlMS = 1000
+		} else if ttlMS > 300000 {
+			ttlMS = 300000
+		}
+		claimed := s.Store.TryClaimOutbox(r.PathValue("id"), time.Duration(ttlMS)*time.Millisecond)
 		writeJSON(w, http.StatusOK, map[string]any{"claimed": claimed})
 	})
 	mux.HandleFunc("POST /v1/internal/store/outbox/{id}/release", func(w http.ResponseWriter, r *http.Request) {
@@ -805,17 +812,37 @@ func (s *CoreService) Handler() http.Handler {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "core event bus is not webhook"})
 			return
 		}
+		subURL := strings.TrimSpace(req.URL)
+		parsedURL, err := url.Parse(subURL)
+		if err != nil || (parsedURL.Scheme != "http" && parsedURL.Scheme != "https") || parsedURL.Host == "" || parsedURL.User != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid subscribe url (http/https required, no embedded credentials)"})
+			return
+		}
+		allowPrivate := strings.EqualFold(strings.TrimSpace(s.cfg.Config.Mode), "dev") || s.cfg.AllowPrivateSubscribe || s.cfg.AllowInsecureNoAuth
+		if err := netsec.ValidateHostWithOptions(parsedURL.Hostname(), allowPrivate, true); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": fmt.Sprintf("subscribe url blocked by SSRF guard: %v", err)})
+			return
+		}
+		ttlSec := req.TTLSeconds
+		if ttlSec <= 0 {
+			ttlSec = 1800
+		} else if ttlSec < 60 {
+			ttlSec = 60
+		} else if ttlSec > 86400 {
+			ttlSec = 86400
+		}
 		if err := wb.AddEndpoint(events.WebhookEndpoint{
-			URL:        strings.TrimSpace(req.URL),
+			URL:        subURL,
 			EventTypes: req.EventTypes,
 			Secret:     s.cfg.WebhookSecret,
 			Timeout:    8 * time.Second,
 			MaxRetries: 2,
+			ExpiresAt:  time.Now().UTC().Add(time.Duration(ttlSec) * time.Second),
 		}); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"status": "subscribed", "url": req.URL})
+		writeJSON(w, http.StatusOK, map[string]any{"status": "subscribed", "url": subURL, "ttl_seconds": ttlSec})
 	})
 
 	mux.HandleFunc("GET /metrics", s.Metrics.PrometheusHandler(func() {
@@ -873,12 +900,16 @@ type RuntimeServiceConfig struct {
 	EgressProxyAddr     string
 	InternalToken       string
 	AllowInsecureNoAuth bool
+	CoreURL             string
+	Store               store.Store
+	HTTPClient          *http.Client
 	CustomExecutor      runtime.ToolExecutor // 可选注入自定义执行器（便于测试或扩展）
 }
 
 // RuntimeService 承载工具沙盒/生产执行与透明 Egress 代理。
 type RuntimeService struct {
 	cfg         RuntimeServiceConfig
+	Store       store.Store
 	LocalRunner *runtime.LocalRunner
 	VCR         *egress.VCRStore
 	EgressProxy *egress.TransparentProxy
@@ -954,8 +985,14 @@ func NewRuntimeService(cfg RuntimeServiceConfig) (*RuntimeService, error) {
 		}
 	}
 
+	st := cfg.Store
+	if st == nil && strings.TrimSpace(cfg.CoreURL) != "" {
+		st = NewRemoteStore(cfg.CoreURL, cfg.InternalToken, cfg.HTTPClient)
+	}
+
 	return &RuntimeService{
 		cfg:         cfg,
+		Store:       st,
 		LocalRunner: localRunner,
 		VCR:         vcr,
 		EgressProxy: proxy,
@@ -976,7 +1013,26 @@ func (s *RuntimeService) Handler() http.Handler {
 		if !decodeInternalJSON(w, r, &req) {
 			return
 		}
-		res := s.Executor.Execute(r.Context(), req.Artifact, req.Input)
+		execArtifact := req.Artifact
+		if s.Store != nil {
+			h := strings.TrimSpace(req.Artifact.ContentHash)
+			if h == "" {
+				writeJSON(w, http.StatusForbidden, map[string]any{"error": "artifact content_hash is required for ledger verification"})
+				return
+			}
+			rec, ok := s.Store.GetArtifact(h)
+			if !ok {
+				writeJSON(w, http.StatusForbidden, map[string]any{"error": "artifact not found in ledger"})
+				return
+			}
+			if rec.State != model.ArtifactActive {
+				writeJSON(w, http.StatusForbidden, map[string]any{"error": fmt.Sprintf("artifact state %q is not active", rec.State)})
+				return
+			}
+			// 强制以账本权威制品为准，禁止执行请求体伪造的源码或安全清单
+			execArtifact = rec.Artifact
+		}
+		res := s.Executor.Execute(r.Context(), execArtifact, req.Input)
 		writeJSON(w, http.StatusOK, res)
 	})
 	return mux

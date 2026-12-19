@@ -51,3 +51,55 @@ func TestRedactorStripsSecretsAndPIIPreservingStructure(t *testing.T) {
 		t.Fatalf("expected http exchange headers redacted, got %+v", ex.RequestHeaders)
 	}
 }
+
+func TestRedactorUpgradedPatternsAndTypes(t *testing.T) {
+	red := NewRedactor()
+
+	// 1. Base64 Bearer (+/=), JWT, PEM, URL userinfo, sensitive query params, cloud keys
+	raw := strings.Join([]string{
+		"Authorization: Bearer abc+def/ghi=jkl~123",
+		"jwt=eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTYifQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",
+		"-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAsecret\n-----END RSA PRIVATE KEY-----",
+		"postgres://admin:supersecret@db.internal:5432/evo?token=xyz999&api_key=k123&ok=1",
+		"aws=AKIAIOSFODNN7EXAMPLE",
+		"gh=ghp_1234567890abcdefghij123456",
+		"sl=xoxb-123456-abcdef-xyz",
+	}, "\n")
+	cleaned := red.RedactString(raw)
+	for _, leaked := range []string{"abc+def/ghi=jkl~123", "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c", "MIIEowIBAAKCAQEAsecret", "supersecret", "xyz999", "k123", "AKIAIOSFODNN7EXAMPLE", "ghp_1234567890abcdefghij123456", "xoxb-123456-abcdef-xyz"} {
+		if strings.Contains(cleaned, leaked) {
+			t.Fatalf("expected secret %q redacted, got:\n%s", leaked, cleaned)
+		}
+	}
+	if !strings.Contains(cleaned, "ok=1") {
+		t.Fatalf("expected benign query param preserved, got:\n%s", cleaned)
+	}
+
+	// 2. 扩展类型 (map[string]string, []string, []map[string]any) 与嵌套 JSON 字符串
+	in := map[string]any{
+		"headers": map[string]string{
+			"X-API-Key": "secret-header-key",
+			"Trace":     "Bearer tok+1/2=",
+		},
+		"tags":       []string{"safe", "call me 13912345678"},
+		"items":      []map[string]any{{"client_secret": "cs-123", "session_id": "sid-9", "note": "ok"}},
+		"nested_str": `{"private_key":"pem-raw","inner":{"user":"alice@example.com"}}`,
+	}
+	out := red.RedactMap(in)
+	hdrs := out["headers"].(map[string]string)
+	if hdrs["X-API-Key"] != "<REDACTED_SECRET>" || strings.Contains(hdrs["Trace"], "tok+1/2=") {
+		t.Fatalf("map[string]string not redacted: %+v", hdrs)
+	}
+	tags := out["tags"].([]string)
+	if tags[0] != "safe" || strings.Contains(tags[1], "13912345678") {
+		t.Fatalf("[]string not redacted: %+v", tags)
+	}
+	items := out["items"].([]map[string]any)
+	if items[0]["client_secret"] != "<REDACTED_SECRET>" || items[0]["session_id"] != "<REDACTED_SECRET>" || items[0]["note"] != "ok" {
+		t.Fatalf("[]map[string]any not redacted: %+v", items)
+	}
+	nestedStr := out["nested_str"].(string)
+	if strings.Contains(nestedStr, "pem-raw") || strings.Contains(nestedStr, "alice@example.com") {
+		t.Fatalf("nested JSON string not redacted: %s", nestedStr)
+	}
+}

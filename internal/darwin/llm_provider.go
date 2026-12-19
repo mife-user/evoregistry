@@ -120,7 +120,7 @@ Repair Attempt: %d
 Generate the fixed complete source_code in JSON format.`,
 		req.ToolName,
 		req.Attempt,
-		req.ParentCode,
+		red.RedactString(req.ParentCode),
 		string(snapJSON),
 		prevErr,
 	)

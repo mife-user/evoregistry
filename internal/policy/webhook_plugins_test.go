@@ -347,3 +347,85 @@ func TestDispatchWebhookShortCircuitsSSRFWithoutRetry(t *testing.T) {
 		t.Fatalf("expected immediate SSRF short-circuit, took %s", time.Since(start))
 	}
 }
+
+func TestH108H109PolicyHardening(t *testing.T) {
+	now := time.Unix(1700000000, 0).UTC()
+	body := []byte(`{"delivery_id":"dlv-1"}`)
+	secret := "policy-secret"
+
+	// 1. math.MinInt64 / 极远未来与极远过去时间戳溢出绕过必须被拦截
+	for _, ts := range []string{"9223372036854775807", "-9223372036854775808", "253402300799"} {
+		sig := SignPayload(secret, ts, body)
+		if err := VerifyPayload(secret, ts, sig, body, now, 5*time.Minute); err == nil {
+			t.Fatalf("expected extreme timestamp %s rejected without overflow", ts)
+		}
+	}
+
+	// 2. dispatchWebhook 空密钥 Fail-Closed
+	evt := cloudevents.NewEvent(cloudevents.EventArtifactDraftCreated, "core", "sha256:abc123", nil)
+	if _, err := dispatchWebhook(context.Background(), DeliveryConfig{AllowPrivateIPs: true}, Rule{
+		Plugin:     "custom_webhook",
+		WebhookURL: "http://policy-target.example/hook",
+	}, evt, "dlv-empty-sec", "", "   "); err == nil || !strings.Contains(err.Error(), "empty") {
+		t.Fatalf("expected empty secret fail-closed, got %v", err)
+	}
+
+	// 3. 回调绑定校验：ContentHash / EventID 不匹配或 hash 绑定缺失 ContentHash 返回 400
+	eng := NewEngine(nil)
+	eng.SetDeliveryConfig(DeliveryConfig{SigningSecret: secret})
+	eng.RegisterPendingCallback(CallbackRecord{
+		DeliveryID: "dlv-hash-bound",
+		EventID:    "evt-expected",
+		Subject:    "sha256:expected-hash",
+		Plugin:     "custom_webhook",
+	})
+	sendCB := func(cb CallbackRequest) *httptest.ResponseRecorder {
+		raw, _ := json.Marshal(cb)
+		ts := strconv.FormatInt(time.Now().UTC().Unix(), 10)
+		req := httptest.NewRequest(http.MethodPost, "/v1/policy/callback", bytes.NewReader(raw))
+		req.Header.Set(HeaderTimestamp, ts)
+		req.Header.Set(HeaderSignature, SignPayload(secret, ts, raw))
+		rec := httptest.NewRecorder()
+		eng.ServeCallbackHTTP(rec, req)
+		return rec
+	}
+	if r := sendCB(CallbackRequest{DeliveryID: "dlv-hash-bound", EventID: "evt-wrong", ContentHash: "sha256:expected-hash", Action: "audit_pass"}); r.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for event_id mismatch, got %d %s", r.Code, r.Body.String())
+	}
+	if r := sendCB(CallbackRequest{DeliveryID: "dlv-hash-bound", EventID: "evt-expected", ContentHash: "sha256:other-hash", Action: "audit_pass"}); r.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for content_hash mismatch, got %d %s", r.Code, r.Body.String())
+	}
+	if r := sendCB(CallbackRequest{DeliveryID: "dlv-hash-bound", EventID: "evt-expected", Action: "audit_pass"}); r.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for missing content_hash on hash-bound delivery, got %d %s", r.Code, r.Body.String())
+	}
+	if r := sendCB(CallbackRequest{DeliveryID: "dlv-hash-bound", EventID: "evt-expected", ContentHash: "sha256:expected-hash", Action: "audit_pass"}); r.Code != http.StatusOK {
+		t.Fatalf("expected 200 for matching hash-bound callback, got %d %s", r.Code, r.Body.String())
+	}
+
+	// 4. WeCom / Slack Markdown 与 Slack 特殊标签注入转义
+	injectEvt := cloudevents.NewEvent(
+		cloudevents.EventEvolutionQuarantined,
+		"evoregistry://darwin",
+		"prod/tool:<!channel>`bad`\n[click](https://evil.example)",
+		map[string]any{"reason": "<!here> <https://evil.example|fake> `cmd`\n>spoof"},
+	)
+	wecomRaw, _, _, err := FormatPluginPayload(Rule{Plugin: "wecom", NamespacePattern: "prod/*"}, injectEvt, "dlv-esc", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wecomMap map[string]any
+	_ = json.Unmarshal(wecomRaw, &wecomMap)
+	wecomMD := wecomMap["markdown"].(map[string]any)["content"].(string)
+	if strings.Contains(wecomMD, "<!channel>") || strings.Contains(wecomMD, "<!here>") || strings.Contains(wecomMD, "[click]") {
+		t.Fatalf("wecom markdown did not escape untrusted markup: %s", wecomMD)
+	}
+
+	slackRaw, _, _, err := FormatPluginPayload(Rule{Plugin: "slack", NamespacePattern: "prod/*"}, injectEvt, "dlv-esc", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	slackStr := string(slackRaw)
+	if strings.Contains(slackStr, "<!channel>") || strings.Contains(slackStr, "<!here>") || strings.Contains(slackStr, "<https://evil.example|fake>") {
+		t.Fatalf("slack mrkdwn did not escape untrusted tags: %s", slackStr)
+	}
+}

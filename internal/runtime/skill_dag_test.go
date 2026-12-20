@@ -569,3 +569,81 @@ func TestH308TimeoutClampAncestorScopeCopyAndDeepCopyCycleGuard(t *testing.T) {
 	}
 }
 
+func TestCycle13DeepCopyAndSemaphoreOwnership(t *testing.T) {
+	// 1. 超过 maxDeepCopyDepth 时必须返回安全空容器而非原始可变引用
+	leaf := map[string]any{"secret": "orig"}
+	cur := leaf
+	for i := 0; i < maxDeepCopyDepth+5; i++ {
+		cur = map[string]any{"next": cur}
+	}
+	copied := deepCopyMap(cur)
+	walk := copied
+	for i := 0; i < maxDeepCopyDepth+1; i++ {
+		nxt, ok := walk["next"].(map[string]any)
+		if !ok {
+			t.Fatalf("unexpected non-map at depth %d: %T", i, walk["next"])
+		}
+		walk = nxt
+	}
+	walk["mutated"] = true
+	if _, leaked := leaf["mutated"]; leaked {
+		t.Fatalf("deepCopyMap leaked raw mutable reference past maxDeepCopyDepth")
+	}
+
+	// 2. 共享 DAG 指数级展开必须被 maxDeepCopyNodes 截断（不得 2^64 OOM/挂死）
+	node := map[string]any{"v": 1}
+	for i := 0; i < 30; i++ {
+		node = map[string]any{"a": node, "b": node}
+	}
+	start := time.Now()
+	dagCopy := deepCopyMap(node)
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond || dagCopy == nil {
+		t.Fatalf("expected shared DAG deepCopyMap bounded in <500ms, elapsed=%v", elapsed)
+	}
+
+	// 3. 超时后不配合退出的 CallAlias 仍须持有并发信号量，不得绕过 maxConcurrency
+	var inFlight atomic.Int32
+	var maxInFlight atomic.Int32
+	releaseFirst := make(chan struct{})
+	firstEntered := make(chan struct{}, 1)
+	orch := NewSkillOrchestrator(AliasCallFunc(func(_ context.Context, aliasURI string, _ map[string]any) ExecutionResult {
+		cur := inFlight.Add(1)
+		for {
+			prev := maxInFlight.Load()
+			if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+		defer inFlight.Add(-1)
+		if aliasURI == "tool:first@stable" {
+			select {
+			case firstEntered <- struct{}{}:
+			default:
+			}
+			<-releaseFirst
+		}
+		return ExecutionResult{Success: true, Output: map[string]any{"ok": true}}
+	}), 1)
+
+	doneCh := make(chan SkillExecutionResult, 1)
+	go func() {
+		doneCh <- orch.Execute(context.Background(), v1.SkillSpec{
+			Name:      "skill:sem-hold",
+			TimeoutMS: 2000,
+			Nodes: []v1.SkillNode{
+				{ID: "first", ToolRef: "tool:first@stable", TimeoutMS: 30, OnFailure: v1.SkillFailureSkip},
+				{ID: "second", ToolRef: "tool:second@stable", TimeoutMS: 1000},
+			},
+		}, nil)
+	}()
+
+	<-firstEntered
+	time.Sleep(80 * time.Millisecond) // 等待 first 超时返回 outer goroutine
+	if peak := maxInFlight.Load(); peak > 1 {
+		close(releaseFirst)
+		t.Fatalf("expected maxConcurrency=1 preserved while timed-out inner CallAlias still runs, peak=%d", peak)
+	}
+	close(releaseFirst)
+	<-doneCh
+}
+

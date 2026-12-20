@@ -80,9 +80,13 @@ func HTTPMiddleware(metrics *MetricsRegistry, tracer *Tracer, next http.Handler)
 		// 优先使用 Go 1.22+ 路由匹配模板，避免未知 404 原始路径造成高基数爆炸
 		normRoute := initRoute
 		if r.Pattern != "" {
-			normRoute = strings.TrimSpace(strings.TrimPrefix(r.Pattern, r.Method))
-			if normRoute == "" {
-				normRoute = r.Pattern
+			if meth, pat, ok := strings.Cut(r.Pattern, " "); ok && normalizeHTTPMethod(meth) != "OTHER" && pat != "" {
+				normRoute = strings.TrimSpace(pat)
+			} else {
+				normRoute = strings.TrimSpace(r.Pattern)
+			}
+			if normRoute == "/{$}" {
+				normRoute = "/"
 			}
 		}
 

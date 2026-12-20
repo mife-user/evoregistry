@@ -300,8 +300,8 @@ flowchart TB
 - [x] **H3-04** `✅ 已完成 (2026-12-19)`：`schema/validator.go` 限制 `toBigRat` 科学计数法指数范围防 `1e999999999` OOM，全部递归关键字与 `deepCopyValue` 增加 `maxDepth=64` 与环检测，`uniqueItems`/`enum` 计入 `evalBudget`（解决 `P0-14`）
 - [x] **H3-05** `✅ 已完成 (2026-12-19)`：`yaml.go` 增加最大递归深度保护、修复块标量误删首行 `#`/Shebang Bug、限制引号态触发条件、拒绝非法转义与重复安全键（解决 `P0-14`, `P1-09`）
 - [x] **H3-06** `✅ 已完成 (2026-12-19)`：`PostgresAdvisoryLocker` 隔离独立小型连接池防池级死锁并在异常路径返回 `driver.ErrBadConn`；`Darwin` 调整锁 TTL 并支持续租、工单状态 CAS、`SubmitArtifact` 失败回滚与非递归重试（解决 `P0-15`, `P1-01`）
-- [-] **H3-07** `🚧 进行中`：`BudgetGuard` 严格拦截 `NaN`/`±Inf`/负数/`int64` 溢出并修复 `res.settled` 并发竞态；`collector` 加窗口上限并修复 `Publish` 失败不重触发；`llm_provider` 改为单遍 JSON 扫描提取补丁（解决 `P0-15`, `P1-23`）
-- [-] **H3-08** `🚧 进行中`：修复 `evoregistry_darwin_runs` 状态标签为 `mutating`/`promoted`；`MetricsRegistry` 拦截 `NaN`/`Inf`/非法 `Method`、转义 `\r`、先解锁再写 HTTP 响应；修复 `OTLPExporter.Stop` 超时泄漏与双循环竞态；`TimeoutMS` 全链路钳位；`SkillOrchestrator` 依赖切片拷贝；升级随机 ID 至 128-bit（解决 `P1-18`, `P1-23`, `P2-01`, `P2-15`）
+- [x] **H3-07** `✅ 已完成 (2026-12-19)`：`BudgetGuard` 严格拦截 `NaN`/`±Inf`/负数/`int64` 溢出并修复 `res.settled` 并发竞态；`collector` 加窗口上限并修复 `Publish` 失败不重触发；`llm_provider` 改为单遍 JSON 扫描提取补丁（解决 `P0-15`, `P1-23`）
+- [x] **H3-08** `✅ 已完成 (2026-12-19)`：修复 `evoregistry_darwin_runs` 状态标签为 `mutating`/`promoted`；`MetricsRegistry` 拦截 `NaN`/`Inf`/非法 `Method`、转义 `\r`、先解锁再写 HTTP 响应；修复 `OTLPExporter.Stop` 超时泄漏与双循环竞态；`TimeoutMS` 全链路钳位；`SkillOrchestrator` 依赖切片拷贝；升级随机 ID 至 128-bit（解决 `P1-18`, `P1-23`, `P2-01`, `P2-15`）
 
 ### Wave 4：云原生部署闭环、MySQL 级 Fuzzing / 故障注入测试与文档同步
 

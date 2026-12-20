@@ -56,7 +56,7 @@ func NewEvent(eventType, source, subject string, data map[string]any) Event {
 }
 
 func newEventID() string {
-	var b [8]byte
+	var b [16]byte
 	if _, err := rand.Read(b[:]); err != nil {
 		return fmt.Sprintf("evt-%d", time.Now().UnixNano())
 	}

@@ -19,7 +19,7 @@ func satAddInt64(a, b int64) int64 {
 	if b > 0 && a > math.MaxInt64-b {
 		return math.MaxInt64
 	}
-	if b < 0 && a < -b {
+	if b < 0 && (b == math.MinInt64 || a <= 0 || a < -b) {
 		return 0
 	}
 	sum := a + b
@@ -79,6 +79,7 @@ type minuteBucket struct {
 
 // BudgetReservation 表示一次在发起外部 LLM 调用前预占的配额凭证。
 type BudgetReservation struct {
+	owner       *BudgetGuard
 	toolName    string
 	tokens      int64
 	costUSD     float64
@@ -257,6 +258,7 @@ func (b *BudgetGuard) Reserve(toolName string, estimatedTokens int64) (BudgetRes
 	}
 	b.addBucketLocked(minEpoch, toolName, estimatedTokens, estCost)
 	return BudgetReservation{
+		owner:       b,
 		toolName:    toolName,
 		tokens:      estimatedTokens,
 		costUSD:     estCost,
@@ -270,6 +272,10 @@ func (b *BudgetGuard) Settle(res *BudgetReservation, actual TokenUsage) {
 	if b == nil || res == nil {
 		return
 	}
+	if res.owner != b {
+		return
+	}
+	now := b.nowUTC()
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if res.settled {
@@ -277,29 +283,45 @@ func (b *BudgetGuard) Settle(res *BudgetReservation, actual TokenUsage) {
 	}
 	res.settled = true
 
+	// 延迟超过 24 小时才结算的旧预占不再覆盖已轮转的新分钟桶
+	curMin := now.Unix() / 60
+	if res.minuteEpoch <= curMin-budgetBuckets {
+		return
+	}
+
+	// 异常负数 Token 上报 fail-safe：保留原预占，避免恶意或错误上报退回配额
+	if actual.PromptTokens < 0 || actual.CompletionTokens < 0 || actual.TotalTokens < 0 {
+		return
+	}
+
 	prompt := actual.PromptTokens
-	if prompt < 0 {
-		prompt = 0
-	}
 	completion := actual.CompletionTokens
-	if completion < 0 {
-		completion = 0
-	}
 	actualTokens := actual.TotalTokens
-	if actualTokens < 0 {
-		actualTokens = 0
-	}
 	if actualTokens == 0 {
 		actualTokens = satAddInt64(prompt, completion)
 	}
 	actualCost, okCost := sanitizeNonNegFloat(actual.EstimatedCostUSD)
-	if !okCost || (actualCost == 0 && (b.cfg.CostPer1KPromptUSD > 0 || b.cfg.CostPer1KCompletionUSD > 0)) {
-		calc := (float64(prompt)/1000.0)*b.cfg.CostPer1KPromptUSD +
-			(float64(completion)/1000.0)*b.cfg.CostPer1KCompletionUSD
-		if v, ok := sanitizeNonNegFloat(calc); ok {
-			actualCost = v
-		} else {
-			actualCost = 0
+	if !okCost {
+		// 非法/非有限成本 fail-safe：保留原预占成本，防止 NaN/Inf/负数把预占清零退款
+		actualCost = res.costUSD
+	} else if actualCost == 0 && (b.cfg.CostPer1KPromptUSD > 0 || b.cfg.CostPer1KCompletionUSD > 0) {
+		var calc float64
+		hasBreakdown := prompt > 0 || completion > 0
+		if hasBreakdown {
+			calc = (float64(prompt)/1000.0)*b.cfg.CostPer1KPromptUSD +
+				(float64(completion)/1000.0)*b.cfg.CostPer1KCompletionUSD
+		} else if actualTokens > 0 {
+			rate := math.Max(b.cfg.CostPer1KPromptUSD, b.cfg.CostPer1KCompletionUSD)
+			calc = (float64(actualTokens) / 1000.0) * rate
+		}
+		if hasBreakdown || actualTokens > 0 {
+			if math.IsInf(calc, 1) {
+				actualCost = math.MaxFloat64
+			} else if v, ok := sanitizeNonNegFloat(calc); ok {
+				actualCost = v
+			} else {
+				actualCost = res.costUSD
+			}
 		}
 	}
 	b.addBucketLocked(res.minuteEpoch, res.toolName, actualTokens-res.tokens, actualCost-res.costUSD)

@@ -208,10 +208,19 @@ func (o *SkillOrchestrator) Execute(ctx context.Context, skill v1.SkillSpec, inp
 				return
 			}
 
+			semHeld := false
+			releaseSem := func() {
+				if semHeld {
+					semHeld = false
+					<-sem
+				}
+			}
+			defer releaseSem()
+
 			if sem != nil {
 				select {
 				case sem <- struct{}{}:
-					defer func() { <-sem }()
+					semHeld = true
 				case <-dagCtx.Done():
 					doneCh <- nodeOutcome{
 						id: node.ID,
@@ -273,7 +282,13 @@ func (o *SkillOrchestrator) Execute(ctx context.Context, skill v1.SkillSpec, inp
 			var execRes ExecutionResult
 			if nodeCtx.Done() != nil {
 				resCh := make(chan ExecutionResult, 1)
+				// 将信号量所有权转移给内部执行协程，防止超时后不配合退出的 CallAlias 绕过 maxConcurrency
+				releaseInnerSem := semHeld
+				semHeld = false
 				go func() {
+					if releaseInnerSem {
+						defer func() { <-sem }()
+					}
 					defer func() {
 						if rec := recover(); rec != nil {
 							resCh <- ExecutionResult{

@@ -355,3 +355,93 @@ func TestH307ExtractPatchedSourceLinearAntiDoS(t *testing.T) {
 		t.Fatalf("expected linear extraction success, err=%v code=%q", err, code)
 	}
 }
+
+func TestCycle13BudgetAndExtractRegressions(t *testing.T) {
+	// 1. satAddInt64(-1, math.MinInt64) 不得因 -b 溢出返回 MaxInt64
+	if got := satAddInt64(-1, math.MinInt64); got != 0 {
+		t.Fatalf("expected satAddInt64(-1, MinInt64) == 0, got %d", got)
+	}
+	if got := satAddInt64(10, math.MinInt64); got != 0 {
+		t.Fatalf("expected satAddInt64(10, MinInt64) == 0, got %d", got)
+	}
+
+	now := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
+	bg1 := NewBudgetGuard(BudgetConfig{
+		MaxTokensPerHour:       1000,
+		MaxTokensPerDay:        2000,
+		MaxCostUSDPerDay:       100.0,
+		CostPer1KPromptUSD:     1.0,
+		CostPer1KCompletionUSD: 2.0,
+		Now:                    func() time.Time { return now },
+	})
+	bg2 := NewBudgetGuard(BudgetConfig{
+		MaxTokensPerHour: 1000,
+		Now:              func() time.Time { return now },
+	})
+
+	// 2. 跨实例 Settle 必须被忽略
+	resCross, err := bg1.Reserve("tool:cross", 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bg2.Settle(&resCross, TokenUsage{TotalTokens: 10})
+	if bg2.Snapshot().TokensLastHour != 0 || bg1.Snapshot().TokensLastHour != 100 {
+		t.Fatalf("expected cross-instance Settle ignored, bg1=%+v bg2=%+v", bg1.Snapshot(), bg2.Snapshot())
+	}
+
+	// 3. 仅提供 TotalTokens>0 或 NaN/+Inf 成本不得清零退款
+	resTotal, err := bg1.Reserve("tool:total", 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bg1.Settle(&resTotal, TokenUsage{TotalTokens: 50, EstimatedCostUSD: 0})
+	snap := bg1.Snapshot()
+	if snap.TokensLastHour != 150 || snap.CostLastDayUSD <= 0.10 {
+		t.Fatalf("expected TotalTokens-only Settle to bill fallback rate, got %+v", snap)
+	}
+	resNeg, err := bg1.Reserve("tool:neg", 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bg1.Settle(&resNeg, TokenUsage{PromptTokens: -1, TotalTokens: 10})
+	if got := bg1.Snapshot().TokensLastHour; got != 200 {
+		t.Fatalf("expected negative token Settle to keep reservation (200), got %d", got)
+	}
+	resBadCost, err := bg1.Reserve("tool:badcost", 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	costBefore := bg1.Snapshot().CostLastDayUSD
+	bg1.Settle(&resBadCost, TokenUsage{PromptTokens: 50, EstimatedCostUSD: math.Inf(1)})
+	if bg1.Snapshot().CostLastDayUSD < costBefore {
+		t.Fatalf("expected +Inf cost Settle to preserve reservation cost, before=%v after=%v", costBefore, bg1.Snapshot().CostLastDayUSD)
+	}
+
+	// 4. 超过 24 小时延迟结算不得覆盖已轮转的新分钟桶
+	resExpired, err := bg1.Reserve("tool:old", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(25 * time.Hour)
+	if _, err := bg1.Reserve("tool:fresh", 77); err != nil {
+		t.Fatal(err)
+	}
+	bg1.Settle(&resExpired, TokenUsage{TotalTokens: 999})
+	if got := bg1.Snapshot().TokensLastHour; got != 77 {
+		t.Fatalf("expected expired Settle (>24h) ignored without overwriting fresh bucket, got %d", got)
+	}
+
+	// 5. 外层非 JSON 花括号包裹内层有效补丁 JSON 必须成功提取
+	nested := `Here is {note: {"source_code": "def execute(p): return {'nested': True}"}}`
+	code, err := ExtractPatchedSource(nested)
+	if err != nil || !strings.Contains(code, "'nested': True") {
+		t.Fatalf("expected inner JSON extraction inside outer braces, err=%v code=%q", err, code)
+	}
+
+	// 6. 65 个无关 {} 之后的有效补丁 JSON 不得被 attempt 上限误杀
+	manyBenign := strings.Repeat("{} ", 65) + `{"source_code": "def execute(p): return {'after': 65}"}`
+	code, err = ExtractPatchedSource(manyBenign)
+	if err != nil || !strings.Contains(code, "'after': 65") {
+		t.Fatalf("expected extraction after 65 benign {}, err=%v code=%q", err, code)
+	}
+}

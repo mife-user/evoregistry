@@ -196,13 +196,17 @@ func indexStep(cur any, idx int, expr string) (any, error) {
 	return nil, fmt.Errorf("jsonpath %q: cannot index non-array type %T", expr, cur)
 }
 
-const maxDeepCopyDepth = 64
+const (
+	maxDeepCopyDepth = 64
+	maxDeepCopyNodes = 10000
+)
 
 func deepCopyMap(src map[string]any) map[string]any {
 	if src == nil {
 		return map[string]any{}
 	}
-	out, _ := deepCopyValueBounded(src, 0, make(map[uintptr]bool)).(map[string]any)
+	steps := 0
+	out, _ := deepCopyValueBounded(src, 0, &steps, make(map[uintptr]bool)).(map[string]any)
 	if out == nil {
 		return map[string]any{}
 	}
@@ -210,12 +214,60 @@ func deepCopyMap(src map[string]any) map[string]any {
 }
 
 func deepCopyValue(v any) any {
-	return deepCopyValueBounded(v, 0, make(map[uintptr]bool))
+	steps := 0
+	return deepCopyValueBounded(v, 0, &steps, make(map[uintptr]bool))
 }
 
-func deepCopyValueBounded(v any, depth int, active map[uintptr]bool) any {
-	if v == nil || depth > maxDeepCopyDepth {
-		return v
+func safeEmptyCopy(v any) any {
+	if v == nil {
+		return nil
+	}
+	switch val := v.(type) {
+	case bool, string, int, int64, uint64, float64:
+		return val
+	case map[string]any:
+		if val == nil {
+			return map[string]any(nil)
+		}
+		return map[string]any{}
+	case []any:
+		if val == nil {
+			return []any(nil)
+		}
+		return []any{}
+	default:
+		rv := reflect.ValueOf(v)
+		switch rv.Kind() {
+		case reflect.Map:
+			if rv.IsNil() {
+				return v
+			}
+			return reflect.MakeMap(rv.Type()).Interface()
+		case reflect.Slice:
+			if rv.IsNil() {
+				return v
+			}
+			return reflect.MakeSlice(rv.Type(), 0, 0).Interface()
+		case reflect.Ptr, reflect.Array, reflect.Struct:
+			return reflect.Zero(rv.Type()).Interface()
+		default:
+			return nil
+		}
+	}
+}
+
+func deepCopyValueBounded(v any, depth int, steps *int, active map[uintptr]bool) any {
+	if v == nil {
+		return nil
+	}
+	if steps != nil {
+		if *steps >= maxDeepCopyNodes {
+			return safeEmptyCopy(v)
+		}
+		*steps++
+	}
+	if depth > maxDeepCopyDepth {
+		return safeEmptyCopy(v)
 	}
 	switch val := v.(type) {
 	case bool, string, int, int64, uint64, float64:
@@ -234,7 +286,7 @@ func deepCopyValueBounded(v any, depth int, active map[uintptr]bool) any {
 		}
 		cp := make(map[string]any, len(val))
 		for k, item := range val {
-			cp[k] = deepCopyValueBounded(item, depth+1, active)
+			cp[k] = deepCopyValueBounded(item, depth+1, steps, active)
 		}
 		return cp
 	case []any:
@@ -253,7 +305,7 @@ func deepCopyValueBounded(v any, depth int, active map[uintptr]bool) any {
 		}
 		cp := make([]any, len(val))
 		for i, item := range val {
-			cp[i] = deepCopyValueBounded(item, depth+1, active)
+			cp[i] = deepCopyValueBounded(item, depth+1, steps, active)
 		}
 		return cp
 	default:
@@ -271,26 +323,22 @@ func deepCopyValueBounded(v any, depth int, active map[uintptr]bool) any {
 				active[p] = true
 				defer delete(active, p)
 			}
-			elemCopy := deepCopyValueBounded(rv.Elem().Interface(), depth+1, active)
+			elemCopy := deepCopyValueBounded(rv.Elem().Interface(), depth+1, steps, active)
 			outPtr := reflect.New(rv.Type().Elem())
 			if elemCopy != nil {
 				if cv := reflect.ValueOf(elemCopy); cv.Type().AssignableTo(rv.Type().Elem()) {
 					outPtr.Elem().Set(cv)
-				} else {
-					outPtr.Elem().Set(rv.Elem())
 				}
 			}
 			return outPtr.Interface()
 		case reflect.Array:
 			out := reflect.New(rv.Type()).Elem()
 			for i := 0; i < rv.Len(); i++ {
-				copied := deepCopyValueBounded(rv.Index(i).Interface(), depth+1, active)
+				copied := deepCopyValueBounded(rv.Index(i).Interface(), depth+1, steps, active)
 				if copied == nil {
 					out.Index(i).Set(reflect.Zero(rv.Type().Elem()))
 				} else if cv := reflect.ValueOf(copied); cv.Type().AssignableTo(rv.Type().Elem()) {
 					out.Index(i).Set(cv)
-				} else {
-					out.Index(i).Set(rv.Index(i))
 				}
 			}
 			return out.Interface()
@@ -309,13 +357,11 @@ func deepCopyValueBounded(v any, depth int, active map[uintptr]bool) any {
 			out := reflect.MakeMapWithSize(rv.Type(), rv.Len())
 			iter := rv.MapRange()
 			for iter.Next() {
-				copied := deepCopyValueBounded(iter.Value().Interface(), depth+1, active)
+				copied := deepCopyValueBounded(iter.Value().Interface(), depth+1, steps, active)
 				if copied == nil {
 					out.SetMapIndex(iter.Key(), reflect.Zero(rv.Type().Elem()))
 				} else if cv := reflect.ValueOf(copied); cv.Type().AssignableTo(rv.Type().Elem()) {
 					out.SetMapIndex(iter.Key(), cv)
-				} else {
-					out.SetMapIndex(iter.Key(), iter.Value())
 				}
 			}
 			return out.Interface()
@@ -335,13 +381,11 @@ func deepCopyValueBounded(v any, depth int, active map[uintptr]bool) any {
 			}
 			out := reflect.MakeSlice(rv.Type(), rv.Len(), rv.Len())
 			for i := 0; i < rv.Len(); i++ {
-				copied := deepCopyValueBounded(rv.Index(i).Interface(), depth+1, active)
+				copied := deepCopyValueBounded(rv.Index(i).Interface(), depth+1, steps, active)
 				if copied == nil {
 					out.Index(i).Set(reflect.Zero(rv.Type().Elem()))
 				} else if cv := reflect.ValueOf(copied); cv.Type().AssignableTo(rv.Type().Elem()) {
 					out.Index(i).Set(cv)
-				} else {
-					out.Index(i).Set(rv.Index(i))
 				}
 			}
 			return out.Interface()
@@ -353,11 +397,11 @@ func deepCopyValueBounded(v any, depth int, active map[uintptr]bool) any {
 				if !f.CanSet() {
 					continue
 				}
-				copied := deepCopyValueBounded(rv.Field(i).Interface(), depth+1, active)
-				if copied != nil {
-					if cv := reflect.ValueOf(copied); cv.Type().AssignableTo(f.Type()) {
-						f.Set(cv)
-					}
+				copied := deepCopyValueBounded(rv.Field(i).Interface(), depth+1, steps, active)
+				if copied == nil {
+					f.Set(reflect.Zero(f.Type()))
+				} else if cv := reflect.ValueOf(copied); cv.Type().AssignableTo(f.Type()) {
+					f.Set(cv)
 				}
 			}
 			return out.Interface()

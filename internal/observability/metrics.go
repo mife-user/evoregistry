@@ -98,9 +98,12 @@ func (r *MetricsRegistry) SetGauge(name, help string, labels map[string]string, 
 	s.updated = time.Now().UTC()
 }
 
-// ObserveHistogram 记录一次 Histogram 样本观测值（默认使用 SLO 秒级分桶，忽略负值/NaN/Inf 及非法指标/标签名）。
+// ObserveHistogram 记录一次 Histogram 样本观测值（默认使用 SLO 秒级分桶，忽略负值/NaN/Inf、保留标签 le 及非法指标/标签名）。
 func (r *MetricsRegistry) ObserveHistogram(name, help string, labels map[string]string, value float64) {
 	if r == nil || !isValidPromMetricName(name) || !areValidPromLabels(labels) || math.IsNaN(value) || math.IsInf(value, 0) || value < 0 {
+		return
+	}
+	if _, hasLE := labels["le"]; hasLE {
 		return
 	}
 	r.mu.Lock()
@@ -112,8 +115,12 @@ func (r *MetricsRegistry) ObserveHistogram(name, help string, labels map[string]
 	if len(s.buckets) != len(defaultHistogramBuckets) {
 		s.buckets = make([]uint64, len(defaultHistogramBuckets))
 	}
+	nextSum := s.sum + value
+	if math.IsNaN(nextSum) || math.IsInf(nextSum, 0) {
+		return
+	}
 	s.count++
-	s.sum += value
+	s.sum = nextSum
 	for i, bound := range defaultHistogramBuckets {
 		if value <= bound {
 			s.buckets[i]++
@@ -253,6 +260,9 @@ func (r *MetricsRegistry) BuildOTLPMetricsPayload(serviceName, serviceVersion st
 			dps := make([]map[string]any, 0, len(sKeys))
 			for _, sk := range sKeys {
 				s := fam.series[sk]
+				if math.IsNaN(s.value) || math.IsInf(s.value, 0) {
+					continue
+				}
 				dps = append(dps, map[string]any{
 					"attributes":        toOTLPAttributes(s.labels),
 					"startTimeUnixNano": startNano,
@@ -269,6 +279,9 @@ func (r *MetricsRegistry) BuildOTLPMetricsPayload(serviceName, serviceVersion st
 			dps := make([]map[string]any, 0, len(sKeys))
 			for _, sk := range sKeys {
 				s := fam.series[sk]
+				if math.IsNaN(s.value) || math.IsInf(s.value, 0) {
+					continue
+				}
 				dps = append(dps, map[string]any{
 					"attributes":   toOTLPAttributes(s.labels),
 					"timeUnixNano": nowNano,
@@ -280,6 +293,9 @@ func (r *MetricsRegistry) BuildOTLPMetricsPayload(serviceName, serviceVersion st
 			dps := make([]map[string]any, 0, len(sKeys))
 			for _, sk := range sKeys {
 				s := fam.series[sk]
+				if math.IsNaN(s.sum) || math.IsInf(s.sum, 0) {
+					continue
+				}
 				// OTLP bucketCounts 是非累积区间计数
 				bucketCounts := make([]uint64, len(defaultHistogramBuckets)+1)
 				var prev uint64
@@ -403,7 +419,7 @@ func isValidPromMetricName(name string) bool {
 }
 
 func isValidPromLabelName(name string) bool {
-	if name == "" {
+	if name == "" || strings.HasPrefix(name, "__") {
 		return false
 	}
 	for i := 0; i < len(name); i++ {

@@ -374,6 +374,7 @@ type OTLPExporter struct {
 	running bool
 	cancel  context.CancelFunc
 	done    chan struct{}
+	flushCh chan struct{}
 }
 
 // NewOTLPExporter 创建 OTLP/HTTP JSON 导出器。
@@ -386,6 +387,13 @@ func NewOTLPExporter(cfg OTLPExporterConfig, metrics *MetricsRegistry, tracer *T
 	}
 	if cfg.Timeout <= 0 {
 		cfg.Timeout = defaultExportTimet
+	}
+	if len(cfg.Headers) > 0 {
+		hdrs := make(map[string]string, len(cfg.Headers))
+		for k, v := range cfg.Headers {
+			hdrs[k] = v
+		}
+		cfg.Headers = hdrs
 	}
 	var client *http.Client
 	if cfg.HTTPClient != nil {
@@ -400,6 +408,7 @@ func NewOTLPExporter(cfg OTLPExporterConfig, metrics *MetricsRegistry, tracer *T
 		metrics: metrics,
 		tracer:  tracer,
 		client:  client,
+		flushCh: make(chan struct{}, 1),
 	}
 }
 
@@ -473,10 +482,21 @@ func (e *OTLPExporter) Stop(ctx context.Context) error {
 	return e.Flush(ctx)
 }
 
-// Flush 立即推送当前缓冲的 Spans 与 Metrics 快照。
+// Flush 立即推送当前缓冲的 Spans 与 Metrics 快照（通过 flushCh 串行化，防止并发 Flush 竞态）。
 func (e *OTLPExporter) Flush(ctx context.Context) error {
 	if e == nil {
 		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if e.flushCh != nil {
+		select {
+		case e.flushCh <- struct{}{}:
+			defer func() { <-e.flushCh }()
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	}
 	var errs []error
 	if ep := strings.TrimSpace(e.cfg.TracesEndpoint); ep != "" && e.tracer != nil {

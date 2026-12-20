@@ -1,6 +1,7 @@
 package telemetry
 
 import (
+	"container/list"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -43,6 +44,8 @@ func DefaultConfig() Config {
 const defaultMaxTelemetryWindows = 4096
 
 type windowStats struct {
+	key                string
+	elem               *list.Element
 	outcomes           []bool
 	consecutiveSuccess int
 	consecutiveErrors  int
@@ -87,6 +90,7 @@ type Collector struct {
 	router       *alias.Router
 	bus          events.EventBus
 	windows      map[string]*windowStats
+	lru          *list.List
 	maxWindows   int
 	piiDisabled  atomic.Bool
 }
@@ -103,19 +107,37 @@ func NewCollector(cfg Config, st store.Store, led *ledger.Service, rt *alias.Rou
 		router:     rt,
 		bus:        bus,
 		windows:    make(map[string]*windowStats),
+		lru:        list.New(),
 		maxWindows: defaultMaxTelemetryWindows,
 	}
 	c.piiDisabled.Store(cfg.DisablePIIRedaction)
 	return c
 }
 
-// SetMaxWindows 设置遥测滑动窗口缓存容量上限（<=0 时忽略），防止无界增长 OOM。
+func (c *Collector) evictExcessLocked() {
+	maxWin := c.maxWindows
+	if maxWin <= 0 {
+		maxWin = defaultMaxTelemetryWindows
+	}
+	for len(c.windows) > maxWin {
+		back := c.lru.Back()
+		if back == nil {
+			break
+		}
+		oldest := back.Value.(*windowStats)
+		c.lru.Remove(back)
+		delete(c.windows, oldest.key)
+	}
+}
+
+// SetMaxWindows 设置遥测滑动窗口缓存容量上限（<=0 时忽略），并立即淘汰超出上限的旧窗口。
 func (c *Collector) SetMaxWindows(n int) {
 	if n <= 0 {
 		return
 	}
 	c.mu.Lock()
 	c.maxWindows = n
+	c.evictExcessLocked()
 	c.mu.Unlock()
 }
 
@@ -169,28 +191,12 @@ func (c *Collector) RecordExecution(
 	c.mu.Lock()
 	ws, ok := c.windows[contentHash]
 	if !ok {
-		maxWin := c.maxWindows
-		if maxWin <= 0 {
-			maxWin = defaultMaxTelemetryWindows
-		}
-		for len(c.windows) >= maxWin {
-			var oldestKey string
-			var oldestSeen time.Time
-			found := false
-			for k, cur := range c.windows {
-				if !found || cur.lastSeen.Before(oldestSeen) || (cur.lastSeen.Equal(oldestSeen) && k < oldestKey) {
-					oldestKey = k
-					oldestSeen = cur.lastSeen
-					found = true
-				}
-			}
-			if !found {
-				break
-			}
-			delete(c.windows, oldestKey)
-		}
-		ws = &windowStats{lastSeen: now}
+		ws = &windowStats{key: contentHash, lastSeen: now}
+		ws.elem = c.lru.PushFront(ws)
 		c.windows[contentHash] = ws
+		c.evictExcessLocked()
+	} else if ws.elem != nil {
+		c.lru.MoveToFront(ws.elem)
 	}
 	ws.lastSeen = now
 	ws.add(res.Success, c.cfg.WindowSize)
@@ -223,7 +229,6 @@ func (c *Collector) RecordExecution(
 	// 2. 主版本运行期 SLA 滑动窗口监控
 	if shouldDegrade {
 		_, _ = c.ledger.TransitionWithAttestation(ctx, contentHash, model.ArtifactDeprecated, nil, nil)
-		published := false
 		if c.bus != nil && snap != nil {
 			if err := c.bus.Publish(ctx, cloudevents.NewEvent(
 				cloudevents.EventTelemetrySLABreached,
@@ -237,17 +242,14 @@ func (c *Collector) RecordExecution(
 					"snapshot_id":     snap.IncidentID,
 					"success_rate":    rate,
 				},
-			)); err == nil {
-				published = true
+			)); err != nil {
+				// 事件发布失败：复位 degradedNotified，允许后续失败样本重新触发自愈
+				c.mu.Lock()
+				if cur, exists := c.windows[contentHash]; exists && cur == ws {
+					cur.degradedNotified = false
+				}
+				c.mu.Unlock()
 			}
-		}
-		if !published {
-			// 事件发布失败或未发送：复位 degradedNotified，允许后续失败样本重新触发自愈
-			c.mu.Lock()
-			if cur, exists := c.windows[contentHash]; exists && cur == ws {
-				cur.degradedNotified = false
-			}
-			c.mu.Unlock()
 		}
 	}
 }

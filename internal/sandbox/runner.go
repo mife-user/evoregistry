@@ -127,8 +127,11 @@ func (r *Runner) HandleAuditPassed(ctx context.Context, evt cloudevents.Event) e
 	if !execRes.Success {
 		failures = append(failures, fmt.Sprintf("execution failed: %s - %s", execRes.ErrorType, execRes.ErrorMessage))
 	}
-	if rec.Artifact.RuntimeFingerprint.TimeoutMS > 0 && execRes.DurationMS > int64(rec.Artifact.RuntimeFingerprint.TimeoutMS) {
-		failures = append(failures, fmt.Sprintf("timeout exceeded: %dms > %dms", execRes.DurationMS, rec.Artifact.RuntimeFingerprint.TimeoutMS))
+	if rec.Artifact.RuntimeFingerprint.TimeoutMS > 0 {
+		maxMS := runtime.ClampTimeoutMS(rec.Artifact.RuntimeFingerprint.TimeoutMS, runtime.MaxExecutionTimeoutMS).Milliseconds()
+		if execRes.DurationMS > maxMS {
+			failures = append(failures, fmt.Sprintf("timeout exceeded: %dms > %dms", execRes.DurationMS, maxMS))
+		}
 	}
 	if execRes.Success && len(rec.Artifact.Contract.OutputSchema) > 0 {
 		var outVal any = execRes.Output

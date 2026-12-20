@@ -491,8 +491,7 @@ func (e *MicroVMExecutor) executeFirecracker(
 
 	timeout := cfg.DefaultTimeout
 	if artifact.RuntimeFingerprint.TimeoutMS > 0 {
-		ms := min(artifact.RuntimeFingerprint.TimeoutMS, 300000)
-		timeout = time.Duration(ms) * time.Millisecond
+		timeout = ClampTimeoutMS(artifact.RuntimeFingerprint.TimeoutMS, MaxExecutionTimeoutMS)
 	}
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()

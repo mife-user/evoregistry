@@ -296,3 +296,94 @@ func TestH308MetricsSanitizationNonBlockingWriteAndOTLPStopLifecycle(t *testing.
 		t.Fatalf("final Stop failed: %v", err)
 	}
 }
+
+func TestCycle13MetricsMiddlewareAndExporterRegressions(t *testing.T) {
+	reg := NewMetricsRegistry()
+
+	// 1. ObserveHistogram sum 溢出至 +Inf 不得污染 OTLP JSON
+	reg.ObserveHistogram("evoregistry_overflow_seconds", "Overflow test.", map[string]string{"route": "/a"}, math.MaxFloat64)
+	reg.ObserveHistogram("evoregistry_overflow_seconds", "Overflow test.", map[string]string{"route": "/a"}, math.MaxFloat64)
+	if _, err := reg.BuildOTLPMetricsPayload("svc", "1.0"); err != nil {
+		t.Fatalf("expected OTLP JSON clean after Histogram overflow, got: %v", err)
+	}
+
+	// 2. 拒绝 Histogram 保留标签 le 及 Prometheus 保留前缀 __
+	reg.ObserveHistogram("evoregistry_le_reject_seconds", "LE reject.", map[string]string{"le": "0.5"}, 0.1)
+	reg.IncCounter("evoregistry_reserved_label_total", "Reserved label.", map[string]string{"__name__": "evil"}, 1)
+	var buf bytes.Buffer
+	_ = reg.WritePrometheus(&buf)
+	out := buf.String()
+	if strings.Contains(out, "evoregistry_le_reject_seconds") || strings.Contains(out, "evoregistry_reserved_label_total") {
+		t.Fatalf("expected le and __ labels rejected, got:\n%s", out)
+	}
+
+	// 3. HEAD /mcp/sse 匹配 "GET /mcp/sse" pattern 时仍须归一化为 "/mcp/sse" 并跳过延迟 Histogram
+	mw := HTTPMiddleware(reg, nil, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.Pattern = "GET /mcp/sse"
+		w.WriteHeader(http.StatusOK)
+	}))
+	headReq := httptest.NewRequest(http.MethodHead, "/mcp/sse", nil)
+	mw.ServeHTTP(httptest.NewRecorder(), headReq)
+	var mwBuf bytes.Buffer
+	_ = reg.WritePrometheus(&mwBuf)
+	mwOut := mwBuf.String()
+	if strings.Contains(mwOut, `route="GET /mcp/sse"`) || strings.Contains(mwOut, `evoregistry_http_request_duration_seconds_count{method="HEAD",route="/mcp/sse"}`) {
+		t.Fatalf("expected HEAD /mcp/sse normalized to /mcp/sse and excluded from histogram, got:\n%s", mwOut)
+	}
+
+	// 4. OTLPExporter.Stop 短超时返回后再次 Start 不会启动双后台循环，且 Flush(nil) 不 panic
+	hdrs := map[string]string{"X-Test": "initial"}
+	blockCh := make(chan struct{})
+	entered := make(chan struct{}, 1)
+	var starts int
+	var mu sync.Mutex
+	exp := NewOTLPExporter(OTLPExporterConfig{
+		TracesEndpoint: "http://otel.example/v1/traces",
+		Headers:        hdrs,
+		FlushInterval:  10 * time.Millisecond,
+		Timeout:        5 * time.Second,
+		HTTPClient: &http.Client{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if r.Header.Get("X-Test") != "initial" {
+					t.Errorf("expected cloned header 'initial', got %q", r.Header.Get("X-Test"))
+				}
+				mu.Lock()
+				starts++
+				mu.Unlock()
+				select {
+				case entered <- struct{}{}:
+				default:
+				}
+				<-blockCh
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("{}"))}, nil
+			}),
+		},
+	}, reg, NewTracer())
+	hdrs["X-Test"] = "mutated"
+	_, sp := exp.tracer.StartSpan(context.Background(), "op", nil)
+	sp.End()
+	exp.Start(context.Background())
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for first flush")
+	}
+	shortCtx, cancel := context.WithTimeout(context.Background(), 5*time.Millisecond)
+	defer cancel()
+	_ = exp.Stop(shortCtx)
+	// 在旧协程尚未退出时再次 Start 必须被忽略
+	exp.Start(context.Background())
+	close(blockCh)
+	if err := exp.Stop(context.Background()); err != nil {
+		t.Fatalf("final Stop failed: %v", err)
+	}
+	if err := exp.Flush(nil); err != nil {
+		t.Fatalf("Flush(nil) failed: %v", err)
+	}
+	mu.Lock()
+	gotStarts := starts
+	mu.Unlock()
+	if gotStarts != 1 {
+		t.Fatalf("expected single active flush loop (starts=1), got %d", gotStarts)
+	}
+}

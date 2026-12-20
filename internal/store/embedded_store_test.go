@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -245,16 +246,19 @@ func TestEmbeddedStoreConstraintsCorruptionAndDeepCopyRace(t *testing.T) {
 	if _, err := st.RequeueDeadLetter(evt.ID); err != nil {
 		t.Fatal(err)
 	}
+	clk := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	st.SetClock(func() time.Time { return clk })
 	if !st.TryClaimOutbox("expired-evt", time.Nanosecond) {
 		t.Fatal("expected lease claim")
 	}
-	time.Sleep(5 * time.Millisecond)
+	clk = clk.Add(5 * time.Millisecond)
 	if !st.TryClaimOutbox(evt.ID, time.Second) {
 		t.Fatal("expected live claim")
 	}
-	if pending := st.ListPendingOutbox(time.Now().UTC()); len(pending) != 0 {
+	if pending := st.ListPendingOutbox(clk); len(pending) != 0 {
 		t.Fatalf("expected leased event hidden from ListPendingOutbox, got %+v", pending)
 	}
+	st.SetClock(nil)
 	st.ReleaseOutboxClaim(evt.ID)
 
 	// 验证深拷贝隔离：修改返回值不影响 Store 内部状态且并发 Compact 无 -race
@@ -473,9 +477,11 @@ func TestEmbeddedStoreLockNonMonotonicSeqAndDeadLetterMonotonicity(t *testing.T)
 		t.Fatal(err)
 	}
 	defer stFO.Close()
+	foClk := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	stFO.SetClock(func() time.Time { return foClk })
 	evtFO := cloudevents.NewEvent(cloudevents.EventArtifactDraftCreated, "test", "sha256:efo1", nil)
 	if err := stFO.PutArtifactWithOutboxClaim(ArtifactRecord{
-		Artifact: v1.ToolArtifact{ContentHash: "sha256:efo1", Name: "tool:efo1", CreatedAt: time.Now().UTC()},
+		Artifact: v1.ToolArtifact{ContentHash: "sha256:efo1", Name: "tool:efo1", CreatedAt: foClk},
 		State:    model.ArtifactDraft,
 	}, &evtFO, "emb-a", 80*time.Millisecond); err != nil {
 		t.Fatalf("EmbeddedStore PutArtifactWithOutboxClaim: %v", err)
@@ -487,7 +493,7 @@ func TestEmbeddedStoreLockNonMonotonicSeqAndDeadLetterMonotonicity(t *testing.T)
 	if stFO.TryClaimOutboxOwned(evtFO.ID, "emb-b", time.Second) {
 		t.Fatal("emb-b release must not clear emb-a lease")
 	}
-	time.Sleep(100 * time.Millisecond)
+	foClk = foClk.Add(100 * time.Millisecond)
 	if !stFO.TryClaimOutboxOwned(evtFO.ID, "emb-b", time.Second) {
 		t.Fatal("emb-b should take over expired lease")
 	}
@@ -601,6 +607,92 @@ func TestEmbeddedStoreLockNonMonotonicSeqAndDeadLetterMonotonicity(t *testing.T)
 	}
 	if _, ok := stFO.GetOutbox(ghostEvt.ID); ok {
 		t.Fatal("expected deleting non-existent route not to emit outbox event")
+	}
+}
+
+func TestH405EmbeddedStoreENOSPCAndShortWriteFaultInjection(t *testing.T) {
+	dataDir := filepath.Join(t.TempDir(), "fault-embedded")
+	st, err := NewEmbeddedStore(EmbeddedConfig{
+		DataDir:        dataDir,
+		AutoCompactOps: 100,
+		DisableFsync:   false,
+	})
+	if err != nil {
+		t.Fatalf("NewEmbeddedStore failed: %v", err)
+	}
+
+	// Commit one baseline artifact cleanly.
+	baseArt := v1.ToolArtifact{
+		Name:            "tool:fault_base",
+		ContentHash:     "sha256:fault-base",
+		ActorRole:       v1.ActorHuman,
+		CreatedBy:       "human:test",
+		SideEffectLevel: v1.SideEffectReadOnly,
+	}
+	if err := st.PutArtifact(ArtifactRecord{Artifact: baseArt, State: model.ArtifactActive}, nil); err != nil {
+		t.Fatalf("baseline PutArtifact failed: %v", err)
+	}
+
+	// 1. Inject ENOSPC during WAL append: write must fail and NOT pollute in-memory state.
+	st.writeWALHook = func(f *os.File, data []byte) (int, error) {
+		partial := len(data) / 2
+		if partial > 0 {
+			_, _ = f.Write(data[:partial])
+		}
+		return partial, syscall.ENOSPC
+	}
+	enospcArt := baseArt
+	enospcArt.ContentHash = "sha256:fault-enospc"
+	if err := st.PutArtifact(ArtifactRecord{Artifact: enospcArt, State: model.ArtifactActive}, nil); err == nil {
+		t.Fatal("expected ENOSPC error on PutArtifact")
+	}
+	if _, ok := st.GetArtifact("sha256:fault-enospc"); ok {
+		t.Fatal("failed ENOSPC write must not commit artifact to memory")
+	}
+
+	// 2. Inject short write (no explicit error returned) during WAL append.
+	st.writeWALHook = func(f *os.File, data []byte) (int, error) {
+		partial := len(data) / 3
+		_, _ = f.Write(data[:partial])
+		return partial, nil
+	}
+	shortArt := baseArt
+	shortArt.ContentHash = "sha256:fault-short"
+	if err := st.PutArtifact(ArtifactRecord{Artifact: shortArt, State: model.ArtifactActive}, nil); err == nil {
+		t.Fatal("expected short-write error on PutArtifact")
+	}
+	if _, ok := st.GetArtifact("sha256:fault-short"); ok {
+		t.Fatal("failed short write must not commit artifact to memory")
+	}
+	st.writeWALHook = nil
+
+	// 3. Inject ENOSPC during Compact(): live state and snapshot must stay intact.
+	st.writeSnapshotHook = func(f *os.File, data []byte) (int, error) {
+		return len(data) / 4, syscall.ENOSPC
+	}
+	if err := st.Compact(); err == nil {
+		t.Fatal("expected ENOSPC error on Compact")
+	}
+	st.writeSnapshotHook = nil
+
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close failed: %v", err)
+	}
+
+	// Reopen and verify only the committed baseline artifact exists.
+	st2, err := NewEmbeddedStore(EmbeddedConfig{DataDir: dataDir, AutoCompactOps: 100})
+	if err != nil {
+		t.Fatalf("reopen after fault injection failed: %v", err)
+	}
+	defer st2.Close()
+	if _, ok := st2.GetArtifact("sha256:fault-base"); !ok {
+		t.Fatal("expected baseline artifact preserved after fault injection reopen")
+	}
+	if _, ok := st2.GetArtifact("sha256:fault-enospc"); ok {
+		t.Fatal("phantom ENOSPC artifact found after reopen")
+	}
+	if _, ok := st2.GetArtifact("sha256:fault-short"); ok {
+		t.Fatal("phantom short-write artifact found after reopen")
 	}
 }
 

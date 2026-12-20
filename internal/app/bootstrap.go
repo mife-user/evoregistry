@@ -844,7 +844,7 @@ func (a *Application) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/health", func(w http.ResponseWriter, r *http.Request) {
 		egressStatus := "disabled"
 		if a.EgressProxy != nil {
-			egressStatus = "ready (" + a.EgressProxy.Addr() + ")"
+			egressStatus = "ready"
 		}
 		outboxStatus := "stopped"
 		if a.OutboxRelay != nil && a.OutboxRelay.Running() {
@@ -856,7 +856,6 @@ func (a *Application) Handler() http.Handler {
 			"storage_driver":   a.Config.StorageDriver,
 			"event_bus_driver": a.Config.EventBusDriver,
 			"executor_mode":    a.Config.ExecutorMode,
-			"llm_provider":     a.Config.LLMProvider,
 			"read_only_mode":   a.ReadOnlyMode(),
 			"version":          Version,
 			"components": map[string]string{
@@ -2867,7 +2866,8 @@ func (a *Application) TriggerDemoScenario(ctx context.Context, mode string) (map
 }
 
 func defaultSeedSource(executorMode string) string {
-	if executorMode == "subprocess" || executorMode == "container" {
+	switch executorMode {
+	case "subprocess", "container", "microvm", "firecracker", "wasmtime":
 		return `def execute(params):
     ticker = params.get("ticker", "NVDA")
     year = int(params.get("year", 2025))

@@ -32,6 +32,7 @@ type EmbeddedConfig struct {
 	DataDir        string
 	AutoCompactOps int
 	DisableFsync   bool
+	Now            func() time.Time
 }
 
 type embeddedSnapshotPayload struct {
@@ -66,9 +67,12 @@ type embeddedDeltaFrame struct {
 // 结合 7 表关系约束、CRC32 增量帧（delta.wal）+ fsync 与原子检查点压缩快照（snapshot.json），
 // 在保持纯 MIT 标准库零外部依赖的同时实现崩溃强一致恢复与有界磁盘体积。
 type EmbeddedStore struct {
-	mu           sync.RWMutex
-	cfg          EmbeddedConfig
-	snapshotPath string
+	mu                sync.RWMutex
+	cfg               EmbeddedConfig
+	nowFn             func() time.Time
+	writeWALHook      func(f *os.File, data []byte) (int, error)
+	writeSnapshotHook func(f *os.File, data []byte) (int, error)
+	snapshotPath      string
 	deltaPath    string
 	lock         *fileLock
 	closed       bool
@@ -105,6 +109,7 @@ func NewEmbeddedStore(cfg EmbeddedConfig) (*EmbeddedStore, error) {
 	}
 	s := &EmbeddedStore{
 		cfg:          cfg,
+		nowFn:        cfg.Now,
 		snapshotPath: filepath.Join(cfg.DataDir, embeddedSnapshotFile),
 		deltaPath:    filepath.Join(cfg.DataDir, embeddedDeltaFile),
 		lock:         lock,
@@ -125,6 +130,20 @@ func NewEmbeddedStore(cfg EmbeddedConfig) (*EmbeddedStore, error) {
 		return nil, err
 	}
 	return s, nil
+}
+
+// SetClock 注入可控时钟（传 nil 恢复 time.Now().UTC()），用于确定性测试租约过期与时间戳行为。
+func (s *EmbeddedStore) SetClock(fn func() time.Time) {
+	s.mu.Lock()
+	s.nowFn = fn
+	s.mu.Unlock()
+}
+
+func (s *EmbeddedStore) nowUTCLocked() time.Time {
+	if s.nowFn != nil {
+		return s.nowFn().UTC()
+	}
+	return time.Now().UTC()
 }
 
 // Close 关闭存储实例并释放目录排他文件锁。
@@ -581,7 +600,14 @@ func (s *EmbeddedStore) commitDeltaLocked(records ...walRecord) error {
 		}
 		return errors.Join(cause, tErr, syncErr, cErr)
 	}
-	if _, wErr := f.Write(line); wErr != nil {
+	writeFn := s.writeWALHook
+	if writeFn == nil {
+		writeFn = func(wf *os.File, data []byte) (int, error) { return wf.Write(data) }
+	}
+	if n, wErr := writeFn(f, line); wErr != nil || n != len(line) {
+		if wErr == nil {
+			wErr = errors.New("short write appending embedded delta frame")
+		}
 		return rollback(wErr)
 	}
 	if !s.cfg.DisableFsync {
@@ -651,7 +677,14 @@ func (s *EmbeddedStore) compactLocked() error {
 		return err
 	}
 	tmpPath := tmpFile.Name()
-	if _, wErr := tmpFile.Write(envBytes); wErr != nil {
+	writeSnapFn := s.writeSnapshotHook
+	if writeSnapFn == nil {
+		writeSnapFn = func(wf *os.File, data []byte) (int, error) { return wf.Write(data) }
+	}
+	if n, wErr := writeSnapFn(tmpFile, envBytes); wErr != nil || n != len(envBytes) {
+		if wErr == nil {
+			wErr = errors.New("short write creating embedded snapshot")
+		}
 		_ = tmpFile.Close()
 		_ = os.Remove(tmpPath)
 		return wErr
@@ -731,7 +764,7 @@ func (s *EmbeddedStore) PutArtifactWithOutboxClaim(rec ArtifactRecord, outbox *c
 			return fmt.Errorf("outbox event %s already exists", outbox.ID)
 		}
 	}
-	now := time.Now().UTC()
+	now := s.nowUTCLocked()
 	stored := cloneArtifactRecord(rec)
 	if stored.Artifact.CreatedAt.IsZero() {
 		stored.Artifact.CreatedAt = now
@@ -807,7 +840,7 @@ func (s *EmbeddedStore) UpdateArtifactStateWithOutboxClaim(contentHash string, t
 		return ArtifactRecord{}, err
 	}
 
-	now := time.Now().UTC()
+	now := s.nowUTCLocked()
 	var attCopy *v1.Attestation
 	if att != nil {
 		c := cloneAttestation(*att)
@@ -891,7 +924,7 @@ func (s *EmbeddedStore) PutRoute(route v1.AliasRoute) error {
 	} else if route.Version <= 0 {
 		route.Version = 1
 	}
-	route.UpdatedAt = time.Now().UTC()
+	route.UpdatedAt = s.nowUTCLocked()
 	if err := s.commitDeltaLocked(walRecord{kind: "route", payload: route}); err != nil {
 		return err
 	}
@@ -917,7 +950,7 @@ func (s *EmbeddedStore) PutRouteCAS(expectedVersion int64, route v1.AliasRoute, 
 	} else if !exists || cur.Version != expectedVersion {
 		return v1.AliasRoute{}, ErrRouteConflict
 	}
-	now := time.Now().UTC()
+	now := s.nowUTCLocked()
 	cp := route
 	cp.Version = expectedVersion + 1
 	cp.UpdatedAt = now
@@ -962,7 +995,7 @@ func (s *EmbeddedStore) DeleteRouteWithOutbox(aliasURI string, outbox *cloudeven
 	if _, exists := s.routes[aliasURI]; !exists {
 		return nil
 	}
-	now := time.Now().UTC()
+	now := s.nowUTCLocked()
 	batch := []walRecord{{kind: "route_delete", payload: aliasURI}}
 	var ob *OutboxRecord
 	if outbox != nil {
@@ -1088,7 +1121,7 @@ func (s *EmbeddedStore) PutEvolutionRun(run v1.EvolutionRun) error {
 	} else {
 		cp.Version = 1
 	}
-	cp.UpdatedAt = time.Now().UTC()
+	cp.UpdatedAt = s.nowUTCLocked()
 	if err := s.commitDeltaLocked(walRecord{kind: "run", payload: cp}); err != nil {
 		return err
 	}
@@ -1133,10 +1166,10 @@ func (s *EmbeddedStore) PutEvolutionRunCAS(expectedVersion int64, run v1.Evoluti
 		if exists && !cur.CreatedAt.IsZero() {
 			cp.CreatedAt = cur.CreatedAt
 		} else {
-			cp.CreatedAt = time.Now().UTC()
+			cp.CreatedAt = s.nowUTCLocked()
 		}
 	}
-	cp.UpdatedAt = time.Now().UTC()
+	cp.UpdatedAt = s.nowUTCLocked()
 	if err := s.commitDeltaLocked(walRecord{kind: "run", payload: cp}); err != nil {
 		return v1.EvolutionRun{}, err
 	}
@@ -1268,7 +1301,7 @@ func (s *EmbeddedStore) TryClaimOutboxOwned(eventID, ownerToken string, ttl time
 	if ttl <= 0 {
 		ttl = 10 * time.Second
 	}
-	now := time.Now().UTC()
+	now := s.nowUTCLocked()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for id, l := range s.outboxLeases {
@@ -1317,7 +1350,7 @@ func (s *EmbeddedStore) MarkOutboxDispatched(eventID string) error {
 	if rec.Status == OutboxStatusDeadLetter {
 		return fmt.Errorf("outbox event %s is %s; requeue before marking dispatched", eventID, rec.Status)
 	}
-	now := time.Now().UTC()
+	now := s.nowUTCLocked()
 	if !now.After(rec.UpdatedAt) {
 		now = rec.UpdatedAt.Add(time.Nanosecond)
 	}
@@ -1350,7 +1383,7 @@ func (s *EmbeddedStore) RecordOutboxFailureOwned(eventID, ownerToken, lastErr st
 	if rec.Status == OutboxStatusDispatched || rec.Status == OutboxStatusDeadLetter {
 		return cloneOutboxRecord(rec), nil
 	}
-	now := time.Now().UTC()
+	now := s.nowUTCLocked()
 	if owner := strings.TrimSpace(ownerToken); owner != "" {
 		if lease, leased := s.outboxLeases[eventID]; leased && lease.until.After(now) && lease.owner != "" && lease.owner != owner {
 			return OutboxRecord{}, ErrOutboxLeaseLost
@@ -1390,7 +1423,7 @@ func (s *EmbeddedStore) RequeueDeadLetter(eventID string) (OutboxRecord, error) 
 	if rec.Status != OutboxStatusDeadLetter {
 		return OutboxRecord{}, fmt.Errorf("outbox event %s is %s, not %s", eventID, rec.Status, OutboxStatusDeadLetter)
 	}
-	now := time.Now().UTC()
+	now := s.nowUTCLocked()
 	if !now.After(rec.UpdatedAt) {
 		now = rec.UpdatedAt.Add(time.Nanosecond)
 	}
@@ -1417,7 +1450,7 @@ func (s *EmbeddedStore) PutVCRCassette(c v1.VCRCassette) error {
 	defer s.mu.Unlock()
 	cp := cloneVCRCassette(c)
 	if cp.RecordedAt.IsZero() {
-		cp.RecordedAt = time.Now().UTC()
+		cp.RecordedAt = s.nowUTCLocked()
 	}
 	if err := s.commitDeltaLocked(walRecord{kind: "vcr_put", payload: cp}); err != nil {
 		return err
@@ -1472,7 +1505,7 @@ func (s *EmbeddedStore) PutApproval(req v1.ApprovalRequest) error {
 	defer s.mu.Unlock()
 	cp := cloneApprovalRequest(req)
 	if cp.CreatedAt.IsZero() {
-		cp.CreatedAt = time.Now().UTC()
+		cp.CreatedAt = s.nowUTCLocked()
 	}
 	if err := s.commitDeltaLocked(walRecord{kind: "approval", payload: cp}); err != nil {
 		return err
@@ -1568,7 +1601,7 @@ func (s *EmbeddedStore) RecordAttestation(contentHash string, expectedState mode
 	cp := cloneAttestation(att)
 	cp.ContentHash = contentHash
 	if cp.IssuedAt.IsZero() {
-		cp.IssuedAt = time.Now().UTC()
+		cp.IssuedAt = s.nowUTCLocked()
 	}
 	if err := s.commitDeltaLocked(walRecord{kind: "attestation", payload: cp}); err != nil {
 		return err

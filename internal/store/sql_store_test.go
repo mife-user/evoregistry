@@ -26,6 +26,7 @@ type stubSQLDriver struct {
 
 type stubDBState struct {
 	mu            sync.Mutex
+	nowFn         func() time.Time
 	queries       []string
 	pgColsPresent bool
 	pgColsErr     error
@@ -38,6 +39,13 @@ type stubDBState struct {
 	skills       map[string]v1.SkillSpec
 	vcr          map[string]v1.VCRCassette
 	approvals    map[string]v1.ApprovalRequest
+}
+
+func (st *stubDBState) nowUTC() time.Time {
+	if st.nowFn != nil {
+		return st.nowFn().UTC()
+	}
+	return time.Now().UTC()
 }
 
 type stubSnapshotRow struct {
@@ -155,7 +163,7 @@ func (c *stubConn) ExecContext(_ context.Context, query string, args []driver.Na
 		})
 		return driver.RowsAffected(1), nil
 	case strings.HasPrefix(q, "INSERT INTO outbox_events"):
-		now := time.Now().UTC()
+		now := c.state.nowUTC()
 		if strings.Contains(q, "INTERVAL '1 millisecond'") || strings.Contains(q, "julianday('now')") {
 			ttl := time.Duration(args[5].Value.(int64)) * time.Millisecond
 			until := now.Add(ttl)
@@ -196,7 +204,7 @@ func (c *stubConn) ExecContext(_ context.Context, query string, args []driver.Na
 		}
 		return driver.RowsAffected(0), nil
 	case strings.HasPrefix(q, "UPDATE outbox_events SET claimed_by ="):
-		now := time.Now().UTC()
+		now := c.state.nowUTC()
 		owner := args[0].Value.(string)
 		ttl := time.Duration(args[1].Value.(int64)) * time.Millisecond
 		id := args[2].Value.(string)
@@ -242,7 +250,7 @@ func (c *stubConn) ExecContext(_ context.Context, query string, args []driver.Na
 		row := c.state.outbox[id]
 		if len(args) >= 7 {
 			owner := args[6].Value.(string)
-			now := time.Now().UTC()
+			now := c.state.nowUTC()
 			if row.claimedBy != "" && row.claimedBy != owner && row.claimedUntil != nil && row.claimedUntil.After(now) {
 				return driver.RowsAffected(0), nil
 			}
@@ -645,7 +653,7 @@ func (c *stubConn) QueryContext(_ context.Context, query string, args []driver.N
 				if r.status != OutboxStatusPending {
 					continue
 				}
-				dbNow := time.Now().UTC()
+				dbNow := c.state.nowUTC()
 				if r.claimedUntil != nil && r.claimedUntil.After(dbNow) {
 					continue
 				}
@@ -959,7 +967,9 @@ print('SQLITE_DDL_OK')
 }
 
 func TestSQLStoreCrossReplicaOutboxLease(t *testing.T) {
+	curTime := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
 	sharedState := &stubDBState{
+		nowFn:     func() time.Time { return curTime },
 		artifacts: make(map[string]stubArtifactRow),
 		routes:    make(map[string]v1.AliasRoute),
 		snapshots: make(map[string]stubSnapshotRow),
@@ -992,11 +1002,11 @@ func TestSQLStoreCrossReplicaOutboxLease(t *testing.T) {
 	if replicaB.TryClaimOutbox(evt.ID, 60*time.Millisecond) {
 		t.Fatal("replicaB must not double-claim active outbox lease")
 	}
-	if pending := replicaB.ListPendingOutbox(time.Now().UTC()); len(pending) != 0 {
+	if pending := replicaB.ListPendingOutbox(curTime); len(pending) != 0 {
 		t.Fatalf("replicaB should not see claimed event, got %d", len(pending))
 	}
 
-	time.Sleep(80 * time.Millisecond)
+	curTime = curTime.Add(80 * time.Millisecond)
 	if !replicaB.TryClaimOutbox(evt.ID, 2*time.Second) {
 		t.Fatal("replicaB should take over expired outbox lease")
 	}
@@ -1026,7 +1036,7 @@ func TestSQLStoreCrossReplicaOutboxLease(t *testing.T) {
 		t.Fatal("stale owner release must not clear active lease")
 	}
 	// 租约过期后 B 可接管，且旧持有者 A 无法释放 B 的新租约
-	time.Sleep(100 * time.Millisecond)
+	curTime = curTime.Add(100 * time.Millisecond)
 	if !replicaB.TryClaimOutboxOwned(evtPre.ID, "owner-b", time.Second) {
 		t.Fatal("replicaB should take over expired pre-claimed lease")
 	}

@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/evoregistry/evoregistry/internal/model"
@@ -22,6 +23,8 @@ import (
 type SQLStore struct {
 	db      *sql.DB
 	dialect SQLDialect
+	clockMu sync.RWMutex
+	nowFn   func() time.Time
 }
 
 // NewSQLStore 创建标准 database/sql 存储适配器。
@@ -33,6 +36,23 @@ func NewSQLStore(db *sql.DB, dialect SQLDialect) *SQLStore {
 		db:      db,
 		dialect: dialect,
 	}
+}
+
+// SetClock 注入可控时钟（传 nil 恢复 time.Now().UTC()），仅影响应用侧写入时间戳而不改变数据库端 NOW() 租约语义。
+func (s *SQLStore) SetClock(fn func() time.Time) {
+	s.clockMu.Lock()
+	s.nowFn = fn
+	s.clockMu.Unlock()
+}
+
+func (s *SQLStore) nowUTC() time.Time {
+	s.clockMu.RLock()
+	fn := s.nowFn
+	s.clockMu.RUnlock()
+	if fn != nil {
+		return fn().UTC()
+	}
+	return time.Now().UTC()
 }
 
 // OpenPostgres 使用纯 Go MIT pgwire 驱动连接 PostgreSQL 并初始化 6+1 关系表结构。
@@ -356,7 +376,7 @@ func (s *SQLStore) PutArtifactWithOutboxClaim(rec ArtifactRecord, outbox *cloude
 	}
 	defer tx.Rollback()
 
-	now := time.Now().UTC()
+	now := s.nowUTC()
 	artBytes, err := json.Marshal(rec.Artifact)
 	if err != nil {
 		return err
@@ -537,7 +557,7 @@ func (s *SQLStore) UpdateArtifactStateWithOutboxClaim(contentHash string, to mod
 	if outbox != nil && strings.TrimSpace(outbox.ID) == "" {
 		return ArtifactRecord{}, errors.New("outbox event id is required")
 	}
-	now := time.Now().UTC()
+	now := s.nowUTC()
 	var attCopy *v1.Attestation
 	if att != nil {
 		c := cloneAttestation(*att)
@@ -644,7 +664,7 @@ func (s *SQLStore) RecordAttestationContext(ctx context.Context, contentHash str
 	attCopy := cloneAttestation(att)
 	attCopy.ContentHash = contentHash
 	if attCopy.IssuedAt.IsZero() {
-		attCopy.IssuedAt = time.Now().UTC()
+		attCopy.IssuedAt = s.nowUTC()
 	}
 	detailsBytes, err := json.Marshal(attCopy.Details)
 	if err != nil {
@@ -726,7 +746,7 @@ func (s *SQLStore) PutRoute(route v1.AliasRoute) error {
 	if strings.TrimSpace(route.AliasURI) == "" {
 		return errors.New("route alias_uri is required")
 	}
-	now := time.Now().UTC()
+	now := s.nowUTC()
 	ver := route.Version
 	if ver <= 0 {
 		ver = 1
@@ -773,7 +793,7 @@ func (s *SQLStore) PutRouteCASContext(ctx context.Context, expectedVersion int64
 	}
 	defer tx.Rollback()
 
-	now := time.Now().UTC()
+	now := s.nowUTC()
 	var res sql.Result
 	var nextVer int64
 	if expectedVersion == 0 {
@@ -857,7 +877,7 @@ func (s *SQLStore) DeleteRouteWithOutboxContext(ctx context.Context, aliasURI st
 		return nil
 	}
 	if outbox != nil {
-		if err := s.insertOutboxTx(ctx, tx, *outbox, time.Now().UTC(), ownerToken, ttl); err != nil {
+		if err := s.insertOutboxTx(ctx, tx, *outbox, s.nowUTC(), ownerToken, ttl); err != nil {
 			return err
 		}
 	}
@@ -958,7 +978,7 @@ func (s *SQLStore) PutSnapshot(snap v1.ForensicSnapshot) error {
 	}
 	capturedAt := snap.CapturedAt
 	if capturedAt.IsZero() {
-		capturedAt = time.Now().UTC()
+		capturedAt = s.nowUTC()
 	}
 	_, err = s.db.Exec(s.rebind(`INSERT INTO forensic_snapshots (
 		incident_id, tool_name, failed_hash, error_signature, redacted_input_json, error_type, stack_trace, http_exchange_json, captured_at
@@ -1080,7 +1100,7 @@ func (s *SQLStore) PutEvolutionRun(run v1.EvolutionRun) error {
 	if strings.TrimSpace(run.RunID) == "" || strings.TrimSpace(run.ToolName) == "" || strings.TrimSpace(run.ParentHash) == "" {
 		return errors.New("evolution run requires run_id, tool_name, and parent_hash")
 	}
-	now := time.Now().UTC()
+	now := s.nowUTC()
 	createdAt := run.CreatedAt
 	if createdAt.IsZero() {
 		createdAt = now
@@ -1137,7 +1157,7 @@ func (s *SQLStore) PutEvolutionRunCASContext(ctx context.Context, expectedVersio
 	if err != nil {
 		return v1.EvolutionRun{}, err
 	}
-	now := time.Now().UTC()
+	now := s.nowUTC()
 	createdAt := run.CreatedAt
 	if createdAt.IsZero() {
 		createdAt = now
@@ -1282,7 +1302,7 @@ func (s *SQLStore) PutSkill(skill v1.SkillSpec) error {
 	if err != nil {
 		return err
 	}
-	now := time.Now().UTC()
+	now := s.nowUTC()
 	_, err = s.db.Exec(s.rebind(`INSERT INTO skills (name, content_hash, spec_json, updated_at)
 	VALUES (?, ?, ?, ?)
 	ON CONFLICT(name) DO UPDATE SET
@@ -1546,7 +1566,7 @@ func (s *SQLStore) MarkOutboxDispatched(eventID string) error {
 	if status == OutboxStatusDeadLetter {
 		return fmt.Errorf("outbox event %s is %s; requeue before marking dispatched", eventID, status)
 	}
-	now := time.Now().UTC()
+	now := s.nowUTC()
 	if _, err := tx.ExecContext(ctx, s.rebind(`UPDATE outbox_events SET status = ?, last_error = '', next_attempt_at = NULL, claimed_by = '', claimed_until = NULL, updated_at = ?, dispatched_at = ? WHERE event_id = ?`),
 		OutboxStatusDispatched, now, now, eventID); err != nil {
 		return err
@@ -1582,7 +1602,7 @@ func (s *SQLStore) RecordOutboxFailureOwned(eventID, ownerToken, lastErr string,
 		return rec, nil
 	}
 
-	now := time.Now().UTC()
+	now := s.nowUTC()
 	rec.RetryCount++
 	rec.LastError = lastErr
 	rec.UpdatedAt = now
@@ -1645,7 +1665,7 @@ func (s *SQLStore) RequeueDeadLetter(eventID string) (OutboxRecord, error) {
 	if rec.Status != OutboxStatusDeadLetter {
 		return OutboxRecord{}, fmt.Errorf("outbox event %s is %s, not %s", eventID, rec.Status, OutboxStatusDeadLetter)
 	}
-	now := time.Now().UTC()
+	now := s.nowUTC()
 	rec.Status = OutboxStatusPending
 	rec.RetryCount = 0
 	rec.LastError = ""
@@ -1667,7 +1687,7 @@ func (s *SQLStore) PutVCRCassette(c v1.VCRCassette) error {
 	}
 	cp := cloneVCRCassette(c)
 	if cp.RecordedAt.IsZero() {
-		cp.RecordedAt = time.Now().UTC()
+		cp.RecordedAt = s.nowUTC()
 	}
 	raw, err := json.Marshal(cp)
 	if err != nil {
@@ -1765,7 +1785,7 @@ func (s *SQLStore) PutApproval(req v1.ApprovalRequest) error {
 	}
 	cp := cloneApprovalRequest(req)
 	if cp.CreatedAt.IsZero() {
-		cp.CreatedAt = time.Now().UTC()
+		cp.CreatedAt = s.nowUTC()
 	}
 	raw, err := json.Marshal(cp)
 	if err != nil {

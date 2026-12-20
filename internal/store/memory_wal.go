@@ -34,6 +34,7 @@ type walBatchFrame struct {
 // 所有写操作严格遵循“先打包 CRC32 原子事务帧写入并 fsync WAL，成功后才提交内存索引”的事务一致性契约。
 type MemoryWALStore struct {
 	mu           sync.RWMutex
+	nowFn        func() time.Time
 	walPath      string
 	disableFsync bool
 	tainted      bool
@@ -47,6 +48,20 @@ type MemoryWALStore struct {
 	approvals    map[string]v1.ApprovalRequest
 	outbox       map[string]OutboxRecord
 	outboxLeases map[string]outboxLease // 纯内存租约（带 Fencing Token）：防止即时发送与后台补偿并发双发，重启后自动失效以便补偿
+}
+
+// SetClock 注入可控时钟（传 nil 恢复 time.Now().UTC()），用于确定性测试租约过期与时间戳行为。
+func (s *MemoryWALStore) SetClock(fn func() time.Time) {
+	s.mu.Lock()
+	s.nowFn = fn
+	s.mu.Unlock()
+}
+
+func (s *MemoryWALStore) nowUTCLocked() time.Time {
+	if s.nowFn != nil {
+		return s.nowFn().UTC()
+	}
+	return time.Now().UTC()
 }
 
 // NewMemoryWALStore 创建存储实例；walPath 为空时运行在纯内存模式（默认开启 fsync）。
@@ -461,7 +476,7 @@ func (s *MemoryWALStore) PutArtifactWithOutboxClaim(rec ArtifactRecord, outbox *
 	if _, exists := s.artifacts[rec.Artifact.ContentHash]; exists {
 		return fmt.Errorf("%w: artifact %s", ErrArtifactAlreadyExists, rec.Artifact.ContentHash)
 	}
-	now := time.Now().UTC()
+	now := s.nowUTCLocked()
 	stored := cloneArtifactRecord(rec)
 	stored.UpdatedAt = now
 
@@ -537,7 +552,7 @@ func (s *MemoryWALStore) UpdateArtifactStateWithOutboxClaim(contentHash string, 
 	if err := model.ValidateArtifactTransition(rec.State, to); err != nil {
 		return ArtifactRecord{}, err
 	}
-	now := time.Now().UTC()
+	now := s.nowUTCLocked()
 	updated := cloneArtifactRecord(rec)
 	updated.State = to
 	updated.UpdatedAt = now
@@ -602,7 +617,7 @@ func (s *MemoryWALStore) PutRoute(route v1.AliasRoute) error {
 	} else if route.Version <= 0 {
 		route.Version = 1
 	}
-	route.UpdatedAt = time.Now().UTC()
+	route.UpdatedAt = s.nowUTCLocked()
 	if err := s.appendWAL("route", route); err != nil {
 		return err
 	}
@@ -627,7 +642,7 @@ func (s *MemoryWALStore) PutRouteCAS(expectedVersion int64, route v1.AliasRoute,
 	} else if !exists || cur.Version != expectedVersion {
 		return v1.AliasRoute{}, ErrRouteConflict
 	}
-	now := time.Now().UTC()
+	now := s.nowUTCLocked()
 	cp := route
 	cp.Version = expectedVersion + 1
 	cp.UpdatedAt = now
@@ -671,7 +686,7 @@ func (s *MemoryWALStore) DeleteRouteWithOutbox(aliasURI string, outbox *cloudeve
 	if _, exists := s.routes[aliasURI]; !exists {
 		return nil
 	}
-	now := time.Now().UTC()
+	now := s.nowUTCLocked()
 	batch := []walRecord{{kind: "route_delete", payload: aliasURI}}
 	var ob *OutboxRecord
 	if outbox != nil {
@@ -789,7 +804,7 @@ func (s *MemoryWALStore) PutEvolutionRun(run v1.EvolutionRun) error {
 	} else {
 		cp.Version = 1
 	}
-	cp.UpdatedAt = time.Now().UTC()
+	cp.UpdatedAt = s.nowUTCLocked()
 	if err := s.appendWAL("run", cp); err != nil {
 		return err
 	}
@@ -833,10 +848,10 @@ func (s *MemoryWALStore) PutEvolutionRunCAS(expectedVersion int64, run v1.Evolut
 		if exists && !cur.CreatedAt.IsZero() {
 			cp.CreatedAt = cur.CreatedAt
 		} else {
-			cp.CreatedAt = time.Now().UTC()
+			cp.CreatedAt = s.nowUTCLocked()
 		}
 	}
-	cp.UpdatedAt = time.Now().UTC()
+	cp.UpdatedAt = s.nowUTCLocked()
 	if err := s.appendWAL("run", cp); err != nil {
 		return v1.EvolutionRun{}, err
 	}
@@ -963,7 +978,7 @@ func (s *MemoryWALStore) TryClaimOutboxOwned(eventID, ownerToken string, ttl tim
 	if ttl <= 0 {
 		ttl = 10 * time.Second
 	}
-	now := time.Now().UTC()
+	now := s.nowUTCLocked()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for id, l := range s.outboxLeases {
@@ -1012,7 +1027,7 @@ func (s *MemoryWALStore) MarkOutboxDispatched(eventID string) error {
 	if rec.Status == OutboxStatusDeadLetter {
 		return fmt.Errorf("outbox event %s is %s; requeue before marking dispatched", eventID, rec.Status)
 	}
-	now := time.Now().UTC()
+	now := s.nowUTCLocked()
 	rec.Status = OutboxStatusDispatched
 	rec.LastError = ""
 	rec.NextAttemptAt = nil
@@ -1040,7 +1055,7 @@ func (s *MemoryWALStore) RecordOutboxFailureOwned(eventID, ownerToken, lastErr s
 	if rec.Status == OutboxStatusDispatched || rec.Status == OutboxStatusDeadLetter {
 		return cloneOutboxRecord(rec), nil
 	}
-	now := time.Now().UTC()
+	now := s.nowUTCLocked()
 	if owner := strings.TrimSpace(ownerToken); owner != "" {
 		if lease, leased := s.outboxLeases[eventID]; leased && lease.until.After(now) && lease.owner != "" && lease.owner != owner {
 			return OutboxRecord{}, ErrOutboxLeaseLost
@@ -1075,7 +1090,7 @@ func (s *MemoryWALStore) RequeueDeadLetter(eventID string) (OutboxRecord, error)
 	if rec.Status != OutboxStatusDeadLetter {
 		return OutboxRecord{}, fmt.Errorf("outbox event %s is %s, not %s", eventID, rec.Status, OutboxStatusDeadLetter)
 	}
-	now := time.Now().UTC()
+	now := s.nowUTCLocked()
 	if !now.After(rec.UpdatedAt) {
 		now = rec.UpdatedAt.Add(time.Nanosecond)
 	}
@@ -1101,7 +1116,7 @@ func (s *MemoryWALStore) PutVCRCassette(c v1.VCRCassette) error {
 	defer s.mu.Unlock()
 	cp := cloneVCRCassette(c)
 	if cp.RecordedAt.IsZero() {
-		cp.RecordedAt = time.Now().UTC()
+		cp.RecordedAt = s.nowUTCLocked()
 	}
 	if err := s.appendWAL("vcr_put", cp); err != nil {
 		return err
@@ -1154,7 +1169,7 @@ func (s *MemoryWALStore) PutApproval(req v1.ApprovalRequest) error {
 	defer s.mu.Unlock()
 	cp := cloneApprovalRequest(req)
 	if cp.CreatedAt.IsZero() {
-		cp.CreatedAt = time.Now().UTC()
+		cp.CreatedAt = s.nowUTCLocked()
 	}
 	if err := s.appendWAL("approval", cp); err != nil {
 		return err
@@ -1252,7 +1267,7 @@ func (s *MemoryWALStore) RecordAttestation(contentHash string, expectedState mod
 	cp := cloneAttestation(att)
 	cp.ContentHash = contentHash
 	if cp.IssuedAt.IsZero() {
-		cp.IssuedAt = time.Now().UTC()
+		cp.IssuedAt = s.nowUTCLocked()
 	}
 	if err := s.appendWAL("attestation", cp); err != nil {
 		return err

@@ -16,6 +16,8 @@ import (
 
 	"github.com/evoregistry/evoregistry/internal/authz"
 	"github.com/evoregistry/evoregistry/internal/config"
+	"github.com/evoregistry/evoregistry/internal/darwin"
+	"github.com/evoregistry/evoregistry/internal/runtime"
 	v1 "github.com/evoregistry/evoregistry/pkg/api/v1"
 )
 
@@ -268,4 +270,120 @@ func TestChaosAuditChainAndMetricsUnderConcurrentLoad(t *testing.T) {
 	}
 	t.Logf("CHAOS_AUDIT_METRICS: chain_verified=%t total_audit_entries=%d metrics_bytes=%d otlp_bytes=%d",
 		ok, len(application.Audit.Query(authz.AuditFilter{})), mRec.Body.Len(), len(otlpRaw))
+}
+
+type pyChaosHealProvider struct{}
+
+func (pyChaosHealProvider) Name() string { return "test:py-chaos-heal" }
+
+func (pyChaosHealProvider) GeneratePatch(_ context.Context, _ darwin.RepairRequest) (string, error) {
+	return `def execute(params):
+    val = params.get("new_value", params.get("old_value", 0))
+    return {"result": val}
+`, nil
+}
+
+func TestChaosRealSubprocessFaultHealingRegression(t *testing.T) {
+	if _, err := runtime.FindPythonBinary(); err != nil {
+		t.Skipf("python not available: %v", err)
+	}
+	cfg := config.DefaultDevConfig()
+	cfg.ExecutorMode = "subprocess"
+	cfg.Telemetry.MinSamples = 2
+	cfg.Telemetry.SLASuccessRate = 0.8
+	application, err := NewAllInOne(cfg)
+	if err != nil {
+		t.Fatalf("NewAllInOne subprocess failed: %v", err)
+	}
+	defer func() { _ = application.Close(context.Background()) }()
+
+	// P2-10: /v1/health must not expose internal EgressProxy address or llm_provider.
+	hRec := httptest.NewRecorder()
+	application.Handler().ServeHTTP(hRec, httptest.NewRequest(http.MethodGet, "/v1/health", nil))
+	if hRec.Code != http.StatusOK {
+		t.Fatalf("expected /v1/health 200, got %d", hRec.Code)
+	}
+	var healthBody map[string]any
+	if err := json.Unmarshal(hRec.Body.Bytes(), &healthBody); err != nil {
+		t.Fatalf("decode /v1/health failed: %v", err)
+	}
+	if _, leakedLLM := healthBody["llm_provider"]; leakedLLM {
+		t.Fatalf("/v1/health leaked llm_provider: %v", healthBody)
+	}
+	if comps, ok := healthBody["components"].(map[string]any); ok {
+		if ep, _ := comps["egress_proxy"].(string); ep != "ready" {
+			t.Fatalf("expected /v1/health components.egress_proxy == 'ready' without addr leak, got %q", ep)
+		}
+	}
+
+	// Swap in a real Python-patching Darwin Worker while preserving full Gateway AST + Sandbox subprocess loop.
+	application.Darwin.SetAutoHealEnabled(false)
+	pyWorker := darwin.NewWorker(pyChaosHealProvider{}, application.Store, application.Ledger, application.Router, application.Bus)
+	pyWorker.SetMaxAttempts(3)
+	pyWorker.RegisterSubscriptions(application.Bus)
+
+	start := time.Now()
+	art := v1.ToolArtifact{
+		Name:            "tool:py_chaos_heal",
+		Description:     "Real Python subprocess fault-healing regression",
+		CreatedBy:       "human:chaos",
+		ActorRole:       v1.ActorHuman,
+		SideEffectLevel: v1.SideEffectReadOnly,
+		RuntimeFingerprint: v1.RuntimeFingerprint{
+			BaseImage:     "python:3.11-slim",
+			LockfileType:  "Pipfile.lock",
+			LockfileHash:  "sha256:chaos",
+			TimeoutMS:     15000,
+			MemoryLimitMB: 128,
+		},
+		SecurityManifest: v1.SecurityManifest{
+			EgressAllowlist:   []string{`^https://api\.example\.com/.*`},
+			ForbiddenSyscalls: []string{"os.system", "eval"},
+		},
+		Contract: v1.ContractSpec{
+			InputSchema:  map[string]any{"type": "object"},
+			OutputSchema: map[string]any{"type": "object", "required": []string{"result"}},
+		},
+		Payload: v1.ToolPayload{
+			Entrypoint: "main:execute",
+			SourceCode: `def execute(params):
+    return {"result": params["old_value"]}
+`,
+		},
+	}
+
+	rec, err := application.Ledger.SeedActiveArtifact(art)
+	if err != nil {
+		t.Fatalf("SeedActiveArtifact failed: %v", err)
+	}
+	aliasURI := "tool:py_chaos_heal@stable"
+	if _, err := application.Router.BindDirect(aliasURI, art.Name, rec.Artifact.ContentHash, art.SideEffectLevel); err != nil {
+		t.Fatalf("BindDirect failed: %v", err)
+	}
+
+	ctx := context.Background()
+	// Trigger 2 real Python KeyErrors using new schema payload ("new_value" instead of "old_value").
+	for i := 0; i < 2; i++ {
+		res := application.Executor.Execute(ctx, rec.Artifact, map[string]any{"new_value": 42})
+		if res.Success {
+			t.Fatalf("expected initial v1 Python tool to fail on missing old_value")
+		}
+		application.Telemetry.RecordExecution(ctx, aliasURI, art.Name, rec.Artifact.ContentHash, false, map[string]any{"new_value": 42}, res)
+	}
+
+	// Verify Darwin auto-healed to a new active candidate hash and passed real Python Sandbox replay.
+	dec, err := application.Router.Resolve(aliasURI)
+	if err != nil || dec.TargetHash == rec.Artifact.ContentHash {
+		t.Fatalf("expected real subprocess self-healing to switch route away from %s, got dec=%+v err=%v", rec.Artifact.ContentHash, dec, err)
+	}
+	healedRec, ok := application.Store.GetArtifact(dec.TargetHash)
+	if !ok {
+		t.Fatalf("healed artifact %s missing from store", dec.TargetHash)
+	}
+	finalRes := application.Executor.Execute(ctx, healedRec.Artifact, map[string]any{"new_value": 42})
+	if !finalRes.Success {
+		t.Fatalf("expected healed Python subprocess tool to succeed, got %+v", finalRes)
+	}
+	t.Logf("CHAOS_REAL_SUBPROCESS_HEAL: elapsed=%v old_hash=%s new_hash=%s mode=%s result=%v",
+		time.Since(start), rec.Artifact.ContentHash, dec.TargetHash, dec.Mode, finalRes.Output)
 }

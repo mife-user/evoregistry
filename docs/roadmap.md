@@ -1,8 +1,10 @@
 # EvoRegistry（智体工具舱）项目演进路线图与实时任务进度总表 (Roadmap)
 
 **文档定位**：项目全局演进路线图与单一权威任务进度账本（Single Source of Truth）  
-**最后更新时间**：2026-12-19  
+**最后更新时间**：2026-12-20  
 **关联核心文档**：
+- MySQL 级安全审查与加固计划：[mysql_grade_audit_and_hardening_plan.md](file:///D:/vscode/AI/Evoregistry/docs/mysql_grade_audit_and_hardening_plan.md)
+- 混沌工程与 SLO 压测报告：[chaos_slo_report.md](file:///D:/vscode/AI/Evoregistry/docs/chaos_slo_report.md)
 - 原始产品规格（v3.1）：[evoregistry_v0.0.1_prd.md](file:///D:/vscode/AI/Evoregistry/docs/evoregistry_v0.0.1_prd.md)
 - v4.0 架构重构与技术栈决策：[architecture_v4_redesign.md](file:///D:/vscode/AI/Evoregistry/docs/architecture_v4_redesign.md)
 - MVP (v0.1.0) 实现计划书：[mvp_implementation_plan.md](file:///D:/vscode/AI/Evoregistry/docs/mvp_implementation_plan.md)
@@ -151,3 +153,7 @@ flowchart LR
 | `2026-12-19` | `P4-03` | 纯 Go 实现多租户 Namespace 隔离、五角色最小权限 RBAC（SHA-256 + 常量时间 Token 校验、内存脱敏）、职责分离审批流（`approve_security_manifest` / `promote_write_tool` / `unquarantine`）及防篡改 SHA-256 哈希链审计日志与 NDJSON/CSV 安全导出，并通过独立子 agent 审查及全部 High/Medium/Low 安全修复 | `✅ 已完成` |
 | `2026-12-19` | `P4-04` | 纯 Go 零依赖实现原生 OpenTelemetry Metrics/Traces（Prometheus 0.0.4 `/metrics` + OTLP/HTTP JSON 批量导出与失败回填 + W3C `traceparent` 中间件 + 高基数 DoS 防护），交付 Grafana 看板与 Prometheus 告警模板，并完成 `app`/`cluster` 全量实时 Gauge 与回滚 MTTR 指标接线，通过独立子 agent 审查及全部 14 项修复 | `✅ 已完成` |
 | `2026-12-19` | `P4-05` | 交付生产级 Kubernetes Helm Chart（12 个模板）、GitHub Actions 跨平台五架构 Release 流水线、升级 `Makefile` 与混沌工程 SLO 压测报告（实测 `100.0000%` 可用性、`max rollback 612.6µs`），并通过独立子 agent 审查及全部 High/Medium/Low 安全与配置修复，Phase 4 (`v1.0.0` GA) 100% 收口 | `✅ 已完成` |
+| `2026-12-19` | `Wave 1–3 加固` | 完成 `H1-01 ~ H1-10`、`H2-01 ~ H2-07`、`H3-01 ~ H3-08` 零信任鉴权/RBAC、PG Wire/SSRF/沙盒/AST、持久性与并发状态机全量加固，每轮均通过独立子 agent 安全审查与修复 | `✅ 已完成` |
+| `2026-12-20` | `H4-01 ~ H4-03` | 三阶段 digest 固定 `Dockerfile`（`control-plane` Distroless + `runtime` Alpine，UID `65532`）、`evoregistry healthcheck` 子命令、Helm 按组件严格 `NetworkPolicy` 与全量接线、`docker-compose.yml` 双网隔离、`CoreService` OTLP 接线及 `release.yml` SHA 锁定与 Trivy/govulncheck 扫描 | `✅ 已完成` |
+| `2026-12-20` | `H4-04` | 新增 7 个纯 Go 原生 Fuzzing 目标（`FuzzPGWireDecode`、`FuzzParseYAML`、`FuzzSchemaValidate`、`FuzzCanonicalJSON`、`FuzzEgressParse`、`FuzzRESPAndNATSLine`、`FuzzRESPDecode`），各 10 秒压测合计 ~456 万次执行零崩溃，并修复 `ExpandEnvString`/`splitAuthorityBranches` $O(N^2)$、`validateCanonicalInput` DAG 指数遍历、线协议盲预分配与分号查询串脱敏绕过 | `✅ 已完成` |
+| `2026-12-20` | `H4-05 / H4-06` | 存储层可控时钟与 `ENOSPC`/短写故障注入、消除脆弱 `time.Sleep`、真实 Python 子进程混沌自愈回归、`/v1/health` 最小暴露与文档/`Makefile` Windows 兼容同步 | `🚧 进行中` |

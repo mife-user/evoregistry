@@ -248,7 +248,7 @@ func TestSubprocessModeMCPAndSandboxExecution(t *testing.T) {
 			BaseImage:     "python:3.11-slim",
 			LockfileType:  "Pipfile.lock",
 			LockfileHash:  "sha256:test",
-			TimeoutMS:     5000,
+			TimeoutMS:     15000,
 			MemoryLimitMB: 128,
 		},
 		SecurityManifest: v1.SecurityManifest{

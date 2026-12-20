@@ -132,7 +132,7 @@ func NewEmbeddedStore(cfg EmbeddedConfig) (*EmbeddedStore, error) {
 	return s, nil
 }
 
-// SetClock 注入可控时钟（传 nil 恢复 time.Now().UTC()），用于确定性测试租约过期与时间戳行为。
+// SetClock 注入可控时钟（传 nil 恢复 time.Now().UTC()）；回调内不得重入调用 Store 方法以免死锁。
 func (s *EmbeddedStore) SetClock(fn func() time.Time) {
 	s.mu.Lock()
 	s.nowFn = fn
@@ -589,12 +589,19 @@ func (s *EmbeddedStore) commitDeltaLocked(records ...walRecord) error {
 	// 确保写失败后绝不复用 seq，且非 I/O 错误不浪费 seq。
 	s.seq = nextSeq
 	rollback := func(cause error) error {
-		tErr := f.Truncate(origSize)
+		cErr := f.Close()
+		tErr := os.Truncate(s.deltaPath, origSize)
 		var syncErr error
 		if tErr == nil && !s.cfg.DisableFsync {
-			syncErr = f.Sync()
+			if sf, oErr := os.OpenFile(s.deltaPath, os.O_RDWR, 0o644); oErr == nil {
+				syncErr = sf.Sync()
+				if scErr := sf.Close(); syncErr == nil {
+					syncErr = scErr
+				}
+			} else {
+				syncErr = oErr
+			}
 		}
-		cErr := f.Close()
 		if tErr != nil || syncErr != nil {
 			s.tainted = true
 		}
@@ -1301,9 +1308,9 @@ func (s *EmbeddedStore) TryClaimOutboxOwned(eventID, ownerToken string, ttl time
 	if ttl <= 0 {
 		ttl = 10 * time.Second
 	}
-	now := s.nowUTCLocked()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	now := s.nowUTCLocked()
 	for id, l := range s.outboxLeases {
 		if !l.until.After(now) {
 			delete(s.outboxLeases, id)

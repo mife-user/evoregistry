@@ -17,6 +17,7 @@ import (
 	"github.com/evoregistry/evoregistry/internal/authz"
 	"github.com/evoregistry/evoregistry/internal/config"
 	"github.com/evoregistry/evoregistry/internal/darwin"
+	"github.com/evoregistry/evoregistry/internal/model"
 	"github.com/evoregistry/evoregistry/internal/runtime"
 	v1 "github.com/evoregistry/evoregistry/pkg/api/v1"
 )
@@ -310,15 +311,18 @@ func TestChaosRealSubprocessFaultHealingRegression(t *testing.T) {
 	if _, leakedLLM := healthBody["llm_provider"]; leakedLLM {
 		t.Fatalf("/v1/health leaked llm_provider: %v", healthBody)
 	}
-	if comps, ok := healthBody["components"].(map[string]any); ok {
-		if ep, _ := comps["egress_proxy"].(string); ep != "ready" {
-			t.Fatalf("expected /v1/health components.egress_proxy == 'ready' without addr leak, got %q", ep)
-		}
+	comps, ok := healthBody["components"].(map[string]any)
+	if !ok {
+		t.Fatalf("/v1/health missing components map: %v", healthBody)
+	}
+	if ep, _ := comps["egress_proxy"].(string); ep != "ready" {
+		t.Fatalf("expected /v1/health components.egress_proxy == 'ready' without addr leak, got %q", ep)
 	}
 
 	// Swap in a real Python-patching Darwin Worker while preserving full Gateway AST + Sandbox subprocess loop.
 	application.Darwin.SetAutoHealEnabled(false)
 	pyWorker := darwin.NewWorker(pyChaosHealProvider{}, application.Store, application.Ledger, application.Router, application.Bus)
+	defer func() { _ = pyWorker.Close() }()
 	pyWorker.SetMaxAttempts(3)
 	pyWorker.RegisterSubscriptions(application.Bus)
 
@@ -376,13 +380,25 @@ func TestChaosRealSubprocessFaultHealingRegression(t *testing.T) {
 	if err != nil || dec.TargetHash == rec.Artifact.ContentHash {
 		t.Fatalf("expected real subprocess self-healing to switch route away from %s, got dec=%+v err=%v", rec.Artifact.ContentHash, dec, err)
 	}
+	if dec.Mode != model.RouteModeProbation {
+		t.Fatalf("expected healed route in probation mode, got %q", dec.Mode)
+	}
 	healedRec, ok := application.Store.GetArtifact(dec.TargetHash)
 	if !ok {
 		t.Fatalf("healed artifact %s missing from store", dec.TargetHash)
 	}
+	if healedRec.State != model.ArtifactActive {
+		t.Fatalf("expected healed artifact state active, got %q", healedRec.State)
+	}
+	if healedRec.Artifact.ParentHash != rec.Artifact.ContentHash {
+		t.Fatalf("expected healed artifact parent_hash=%s, got %s", rec.Artifact.ContentHash, healedRec.Artifact.ParentHash)
+	}
 	finalRes := application.Executor.Execute(ctx, healedRec.Artifact, map[string]any{"new_value": 42})
 	if !finalRes.Success {
 		t.Fatalf("expected healed Python subprocess tool to succeed, got %+v", finalRes)
+	}
+	if fmt.Sprint(finalRes.Output["result"]) != "42" {
+		t.Fatalf("expected healed Python output result=42, got %#v", finalRes.Output)
 	}
 	t.Logf("CHAOS_REAL_SUBPROCESS_HEAL: elapsed=%v old_hash=%s new_hash=%s mode=%s result=%v",
 		time.Since(start), rec.Artifact.ContentHash, dec.TargetHash, dec.Mode, finalRes.Output)

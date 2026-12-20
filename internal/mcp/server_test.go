@@ -99,12 +99,7 @@ func setupTestMCPServer(t *testing.T) (*Server, *alias.Router, *store.MemoryWALS
 	}
 	bus := events.NewMemoryBus(64)
 	rt := alias.NewRouter(st, bus)
-	entered := make(chan struct{}, 1)
-	bExec := &barrierExecutor{
-		inner:   runtime.NewLocalRunner(),
-		entered: entered,
-	}
-	srv := NewServer(st, rt, bExec, nil)
+	srv := NewServer(st, rt, runtime.NewLocalRunner(), nil)
 	srv.RegisterSubscriptions(bus)
 	srv.SetHeartbeatInterval(50 * time.Millisecond)
 	return srv, rt, st, bus
@@ -522,9 +517,12 @@ func TestMCPShadowMirrorCloseRaceQuarantineListAndBackpressure(t *testing.T) {
 	bus := events.NewMemoryBus(64)
 	rt := alias.NewRouter(st, bus)
 	entered := make(chan struct{}, 1)
+	release := make(chan struct{})
 	bExec := &barrierExecutor{
-		inner:   runtime.NewLocalRunner(),
-		entered: entered,
+		inner:      runtime.NewLocalRunner(),
+		targetHash: "sha256:v2-mirror",
+		entered:    entered,
+		release:    release,
 	}
 	srv := NewServer(st, rt, bExec, nil)
 	srv.RegisterSubscriptions(bus)
@@ -585,7 +583,7 @@ func TestMCPShadowMirrorCloseRaceQuarantineListAndBackpressure(t *testing.T) {
 		t.Fatalf("expected 500 when ResponseWriter lacks Flusher, got %d", nf.code)
 	}
 
-	// 并发 shadow_mirror tools/call 与 Server.Close() 必须无 WaitGroup 竞态/panic（使用通道屏障替代 Sleep）
+	// 并发 shadow_mirror tools/call 与 Server.Close() 必须无 WaitGroup 竞态/panic（精确同步到镜像协程在途状态）
 	var wg sync.WaitGroup
 	for i := 0; i < 6; i++ {
 		wg.Add(1)
@@ -598,9 +596,16 @@ func TestMCPShadowMirrorCloseRaceQuarantineListAndBackpressure(t *testing.T) {
 	select {
 	case <-entered:
 	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for concurrent tools/call barrier")
+		close(release)
+		t.Fatal("timed out waiting for shadow_mirror goroutine barrier")
 	}
-	_ = srv.Close()
+	closeDone := make(chan struct{})
+	go func() {
+		defer close(closeDone)
+		_ = srv.Close()
+	}()
+	close(release)
+	<-closeDone
 	wg.Wait()
 
 	// Close 后新请求必须返回 503
@@ -614,14 +619,24 @@ func TestMCPShadowMirrorCloseRaceQuarantineListAndBackpressure(t *testing.T) {
 }
 
 type barrierExecutor struct {
-	inner   runtime.ToolExecutor
-	entered chan struct{}
+	inner      runtime.ToolExecutor
+	targetHash string
+	entered    chan struct{}
+	release    chan struct{}
 }
 
 func (b *barrierExecutor) Execute(ctx context.Context, artifact v1.ToolArtifact, input map[string]any) runtime.ExecutionResult {
-	select {
-	case b.entered <- struct{}{}:
-	default:
+	if artifact.ContentHash == b.targetHash {
+		select {
+		case b.entered <- struct{}{}:
+		default:
+		}
+		if b.release != nil {
+			select {
+			case <-b.release:
+			case <-ctx.Done():
+			}
+		}
 	}
 	return b.inner.Execute(ctx, artifact, input)
 }

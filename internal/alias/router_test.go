@@ -116,3 +116,92 @@ func TestRouterColdStartSafetyAndOutboxCAS(t *testing.T) {
 		t.Fatalf("expected ErrRouteConflict on stale version 1, got %v", err)
 	}
 }
+
+func TestRouterCoverageUnquarantineDeletePolicyAndSubscriptions(t *testing.T) {
+	st, err := store.NewMemoryWALStore("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bus := events.NewMemoryBus(64)
+	rt := NewRouter(st, bus)
+	rt.RegisterSubscriptions(bus)
+	ctx := context.Background()
+
+	// Seed two active artifacts for tool:cov and one for tool:other
+	seedArt := func(name, hash string) {
+		_ = st.PutArtifact(store.ArtifactRecord{
+			Artifact: v1.ToolArtifact{
+				Name:            name,
+				ContentHash:     hash,
+				ActorRole:       v1.ActorHuman,
+				SideEffectLevel: v1.SideEffectReadOnly,
+			},
+			State: model.ArtifactActive,
+		}, nil)
+	}
+	seedArt("tool:cov", "sha256:cov-v1")
+	seedArt("tool:cov", "sha256:cov-v2")
+	seedArt("tool:other", "sha256:other-v1")
+
+	// BindDirect & ListRoutes
+	if _, err := rt.BindDirect("tool:cov@stable", "tool:cov", "sha256:cov-v1", v1.SideEffectReadOnly); err != nil {
+		t.Fatal(err)
+	}
+	if list := rt.ListRoutes(); len(list) != 1 {
+		t.Fatalf("expected 1 route, got %d", len(list))
+	}
+
+	// InstantRollback with no prior fallback transitions to quarantined_open
+	qRoute, err := rt.InstantRollback(ctx, "tool:cov@stable", "critical failure")
+	if err != nil || qRoute.Mode != string(model.RouteModeQuarantinedOpen) {
+		t.Fatalf("expected quarantined_open on rollback without fallback, got rt=%+v err=%v", qRoute, err)
+	}
+	if _, err := rt.Resolve("tool:cov@stable"); err == nil {
+		t.Fatal("expected Resolve error on quarantined_open route")
+	}
+
+	// Unquarantine: reject cross-tool target hash, allow valid hash
+	if _, err := rt.Unquarantine(ctx, "tool:cov@stable", "sha256:other-v1", "human:ops", "bad swap"); err == nil {
+		t.Fatal("expected cross-tool unquarantine rejected")
+	}
+	uq, err := rt.Unquarantine(ctx, "tool:cov@stable", "sha256:cov-v2", "human:ops", "verified safe")
+	if err != nil || uq.Mode != string(model.RouteModeDirect) || uq.PrimaryHash != "sha256:cov-v2" {
+		t.Fatalf("expected unquarantined direct v2, got rt=%+v err=%v", uq, err)
+	}
+	if _, err := rt.Unquarantine(ctx, "tool:cov@stable", "sha256:cov-v2", "human:ops", "again"); err == nil {
+		t.Fatal("expected unquarantine on non-quarantined route to fail")
+	}
+
+	// UpdateRoutePolicy: canary_split, shadow_mirror, direct, invalid
+	cand := "sha256:cov-v1"
+	pCan, err := rt.UpdateRoutePolicy(ctx, "tool:cov@stable", string(model.RouteModeCanarySplit), 25, &cand)
+	if err != nil || pCan.Mode != string(model.RouteModeCanarySplit) || pCan.CanaryWeight != 25 {
+		t.Fatalf("UpdateRoutePolicy canary failed: rt=%+v err=%v", pCan, err)
+	}
+	pShad, err := rt.UpdateRoutePolicy(ctx, "tool:cov@stable", string(model.RouteModeShadowMirror), 10, &cand)
+	if err != nil || pShad.Mode != string(model.RouteModeShadowMirror) {
+		t.Fatalf("UpdateRoutePolicy shadow failed: rt=%+v err=%v", pShad, err)
+	}
+	emptyCand := ""
+	pDir, err := rt.UpdateRoutePolicy(ctx, "tool:cov@stable", string(model.RouteModeDirect), 0, &emptyCand)
+	if err != nil || pDir.Mode != string(model.RouteModeDirect) || pDir.CandidateHash != "" {
+		t.Fatalf("UpdateRoutePolicy direct failed: rt=%+v err=%v", pDir, err)
+	}
+	if _, err := rt.UpdateRoutePolicy(ctx, "tool:cov@stable", "bogus_mode", 0, nil); err == nil {
+		t.Fatal("expected invalid route mode rejected")
+	}
+	if _, err := rt.UpdateRoutePolicy(ctx, "tool:missing@stable", string(model.RouteModeDirect), 0, nil); err == nil {
+		t.Fatal("expected missing route rejected")
+	}
+
+	// DeleteRoute: existing & missing (idempotent)
+	if err := rt.DeleteRoute(ctx, "tool:cov@stable"); err != nil {
+		t.Fatalf("DeleteRoute failed: %v", err)
+	}
+	if err := rt.DeleteRoute(ctx, "tool:cov@stable"); err != nil {
+		t.Fatalf("expected idempotent DeleteRoute on missing route to succeed, got %v", err)
+	}
+	if list := rt.ListRoutes(); len(list) != 0 {
+		t.Fatalf("expected 0 routes after delete, got %d", len(list))
+	}
+}

@@ -2,6 +2,7 @@ package authz
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -381,5 +382,66 @@ func TestAuditLogStreamingFullDiskAndHardening(t *testing.T) {
 	}
 	if _, err := NewAuditLogWithOptions(logFile, 5, true); err == nil {
 		t.Fatal("expected tampered evicted seq=1 line to fail reload")
+	}
+}
+
+func TestAuthzContextHelpersAndAuditQueryCoverage(t *testing.T) {
+	// WithPrincipal / PrincipalFromContext
+	p := Principal{ID: "alice", Roles: []Role{RoleDeveloper}, Namespaces: []string{"ns-a"}}
+	ctx := WithPrincipal(context.Background(), p)
+	got, ok := PrincipalFromContext(ctx)
+	if !ok || got.ID != "alice" {
+		t.Fatalf("expected principal alice from context, ok=%v got=%+v", ok, got)
+	}
+	if _, ok := PrincipalFromContext(context.Background()); ok {
+		t.Fatal("expected no principal on empty context")
+	}
+
+	// ExtractNamespaceStrict
+	if ns, err := ExtractNamespaceStrict("ns-a/tool:fetch@stable"); err != nil || ns != "ns-a" {
+		t.Fatalf("expected ns-a, got ns=%q err=%v", ns, err)
+	}
+	if ns, err := ExtractNamespaceStrict("tool:plain"); err != nil || ns != DefaultNamespace {
+		t.Fatalf("expected default namespace, got ns=%q err=%v", ns, err)
+	}
+	if _, err := ExtractNamespaceStrict("BAD!NS/tool:fetch"); err == nil {
+		t.Fatal("expected invalid namespace rejected by ExtractNamespaceStrict")
+	}
+
+	// DevMode / Enabled
+	devAuth, err := NewAuthorizer("dev", "", nil)
+	if err != nil || !devAuth.DevMode() || devAuth.Enabled() {
+		t.Fatalf("unexpected dev authorizer: err=%v dev=%v enabled=%v", err, devAuth.DevMode(), devAuth.Enabled())
+	}
+	prodAuth, err := NewAuthorizer("production", "tok-prod-123456", nil)
+	if err != nil || prodAuth.DevMode() || !prodAuth.Enabled() {
+		t.Fatalf("unexpected prod authorizer: err=%v dev=%v enabled=%v", err, prodAuth.DevMode(), prodAuth.Enabled())
+	}
+
+	// AuditLog Query & verifyEntriesSlice & cloneAuditEntry
+	al, err := NewAuditLog("", 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e1 := al.Record(AuditEntry{Namespace: "ns-a", ActorID: "alice", Action: "route.promote", Resource: "tool:a", Outcome: "allowed", Details: map[string]any{"k": "v"}})
+	al.Record(AuditEntry{Namespace: "ns-b", ActorID: "bob", Action: "route.rollback", Resource: "tool:b", Outcome: "denied"})
+	if q := al.Query(AuditFilter{Namespace: "ns-a", ActorID: "alice", Action: "route.promote", Limit: 10}); len(q) != 1 || q[0].EntryHash != e1.EntryHash {
+		t.Fatalf("unexpected AuditLog.Query result: %+v", q)
+	}
+	cp := cloneAuditEntry(e1)
+	cp.Details["k"] = "mutated"
+	if orig := al.Query(AuditFilter{Namespace: "ns-a"}); orig[0].Details["k"] != "v" {
+		t.Fatalf("expected cloneAuditEntry isolation, got %v", orig[0].Details["k"])
+	}
+	if ok, broken, err := verifyEntriesSlice(nil); !ok || broken != 0 || err != nil {
+		t.Fatalf("expected empty verifyEntriesSlice ok, got ok=%v broken=%d err=%v", ok, broken, err)
+	}
+	badPrev := []AuditEntry{e1}
+	badPrev[0].PrevHash = "0000"
+	if ok, _, _ := verifyEntriesSlice(badPrev); ok {
+		t.Fatal("expected broken PrevHash detected")
+	}
+	if !namespaceAllowed("ns-a", []string{"ns-a"}) || namespaceAllowed("ns-a", []string{"ns-b"}) {
+		t.Fatal("unexpected namespaceAllowed behavior")
 	}
 }

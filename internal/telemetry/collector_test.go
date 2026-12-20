@@ -3,6 +3,7 @@ package telemetry
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -168,5 +169,84 @@ func TestCycle13CollectorLRUAndNilBus(t *testing.T) {
 	col.mu.Unlock()
 	if !notified {
 		t.Fatalf("expected degradedNotified to stay true when c.bus == nil")
+	}
+}
+
+func TestCollectorCandidatePromotionRollbackAndRedactionToggleCoverage(t *testing.T) {
+	st, err := store.NewMemoryWALStore("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bus := events.NewMemoryBus(32)
+	led := ledger.NewService(st, bus)
+	rt := alias.NewRouter(st, bus)
+	cfg := DefaultConfig()
+	cfg.ProbationPromoteSuccesses = 2
+	cfg.ProbationMaxConsecutiveErrors = 2
+	col := NewCollector(cfg, st, led, rt, bus)
+
+	// Toggle PII redaction
+	if !col.PIIRedactionEnabled() {
+		t.Fatal("expected PII redaction enabled by default")
+	}
+	col.SetPIIRedactionEnabled(false)
+	if col.PIIRedactionEnabled() {
+		t.Fatal("expected PII redaction disabled")
+	}
+	col.SetPIIRedactionEnabled(true)
+
+	baseArt := v1.ToolArtifact{
+		Name:            "tool:prob_cov",
+		ActorRole:       v1.ActorHuman,
+		CreatedBy:       "human:test",
+		SideEffectLevel: v1.SideEffectReadOnly,
+		Payload:         v1.ToolPayload{Entrypoint: "main:execute", SourceCode: "def execute(p): return {}"},
+	}
+	v1Rec, err := led.SeedActiveArtifact(baseArt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v2Art := baseArt
+	v2Art.Payload.SourceCode = "def execute(p): return {'v': 2}"
+	v2Rec, err := led.SeedActiveArtifact(v2Art)
+	if err != nil {
+		t.Fatal(err)
+	}
+	aliasURI := "tool:prob_cov@stable"
+	_, _ = rt.BindDirect(aliasURI, baseArt.Name, v1Rec.Artifact.ContentHash, baseArt.SideEffectLevel)
+	_, _ = rt.StartCandidateRollout(context.Background(), aliasURI, v2Rec.Artifact.ContentHash, false, 100)
+
+	// 1. Candidate succeeds twice -> promoted to @stable primary
+	col.RecordExecution(context.Background(), aliasURI, baseArt.Name, v2Rec.Artifact.ContentHash, true, nil, runtime.ExecutionResult{Success: true})
+	col.RecordExecution(context.Background(), aliasURI, baseArt.Name, v2Rec.Artifact.ContentHash, true, nil, runtime.ExecutionResult{Success: true})
+	if dec, err := rt.Resolve(aliasURI); err != nil || dec.TargetHash != v2Rec.Artifact.ContentHash || dec.Mode != model.RouteModeDirect {
+		t.Fatalf("expected candidate promoted to direct primary, got dec=%+v err=%v", dec, err)
+	}
+
+	// 2. New candidate v3 crashes twice consecutively -> instant rollback & quarantined
+	v3Art := baseArt
+	v3Art.Payload.SourceCode = "def execute(p): return {'v': 3}"
+	v3Rec, err := led.SeedActiveArtifact(v3Art)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = rt.StartCandidateRollout(context.Background(), aliasURI, v3Rec.Artifact.ContentHash, false, 100)
+	crashRes := runtime.ExecutionResult{
+		Success:      false,
+		ErrorType:    "RuntimeError",
+		ErrorMessage: "instant crash",
+		StackTrace:   "Authorization: Bearer abc+def/ghi=123",
+		HTTPExchange: &v1.HTTPExchange{
+			RequestURL:     "https://api.example.com/v1?api_key=secret123",
+			RequestHeaders: map[string]string{"X-Api-Key": "topsecret"},
+		},
+	}
+	col.RecordExecution(context.Background(), aliasURI, baseArt.Name, v3Rec.Artifact.ContentHash, true, map[string]any{"token": "tok123"}, crashRes)
+	col.RecordExecution(context.Background(), aliasURI, baseArt.Name, v3Rec.Artifact.ContentHash, true, map[string]any{"token": "tok123"}, crashRes)
+	if afterV3, _ := st.GetArtifact(v3Rec.Artifact.ContentHash); afterV3.State != model.ArtifactQuarantined {
+		t.Fatalf("expected crashing candidate quarantined, got %q", afterV3.State)
+	}
+	if snap, ok := st.LatestSnapshotForHash(v3Rec.Artifact.ContentHash); !ok || strings.Contains(snap.StackTrace, "abc+def") || strings.Contains(snap.HTTPExchange.RequestHeaders["X-Api-Key"], "topsecret") {
+		t.Fatalf("expected redacted snapshot on crash, ok=%v snap=%+v", ok, snap)
 	}
 }

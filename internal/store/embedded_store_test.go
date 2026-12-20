@@ -620,6 +620,12 @@ func TestH405EmbeddedStoreENOSPCAndShortWriteFaultInjection(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewEmbeddedStore failed: %v", err)
 	}
+	closed := false
+	defer func() {
+		if !closed {
+			_ = st.Close()
+		}
+	}()
 
 	// Commit one baseline artifact cleanly.
 	baseArt := v1.ToolArtifact{
@@ -631,6 +637,9 @@ func TestH405EmbeddedStoreENOSPCAndShortWriteFaultInjection(t *testing.T) {
 	}
 	if err := st.PutArtifact(ArtifactRecord{Artifact: baseArt, State: model.ArtifactActive}, nil); err != nil {
 		t.Fatalf("baseline PutArtifact failed: %v", err)
+	}
+	if st.tainted {
+		t.Fatal("store unexpectedly tainted after clean baseline PutArtifact")
 	}
 
 	// 1. Inject ENOSPC during WAL append: write must fail and NOT pollute in-memory state.
@@ -645,6 +654,8 @@ func TestH405EmbeddedStoreENOSPCAndShortWriteFaultInjection(t *testing.T) {
 	enospcArt.ContentHash = "sha256:fault-enospc"
 	if err := st.PutArtifact(ArtifactRecord{Artifact: enospcArt, State: model.ArtifactActive}, nil); err == nil {
 		t.Fatal("expected ENOSPC error on PutArtifact")
+	} else {
+		t.Logf("ENOSPC err: %v (tainted=%v)", err, st.tainted)
 	}
 	if _, ok := st.GetArtifact("sha256:fault-enospc"); ok {
 		t.Fatal("failed ENOSPC write must not commit artifact to memory")
@@ -666,18 +677,40 @@ func TestH405EmbeddedStoreENOSPCAndShortWriteFaultInjection(t *testing.T) {
 	}
 	st.writeWALHook = nil
 
-	// 3. Inject ENOSPC during Compact(): live state and snapshot must stay intact.
+	// 3. Inject ENOSPC during Compact(): live state and snapshot must stay intact with no leftover tmp files.
 	st.writeSnapshotHook = func(f *os.File, data []byte) (int, error) {
 		return len(data) / 4, syscall.ENOSPC
 	}
 	if err := st.Compact(); err == nil {
 		t.Fatal("expected ENOSPC error on Compact")
 	}
+	// 4. Inject short write (no explicit error) during Compact() and assert zero leftover temp files.
+	st.writeSnapshotHook = func(f *os.File, data []byte) (int, error) {
+		partial := len(data) / 5
+		_, _ = f.Write(data[:partial])
+		return partial, nil
+	}
+	if err := st.Compact(); err == nil {
+		t.Fatal("expected short-write error on Compact")
+	}
 	st.writeSnapshotHook = nil
+	if st.tainted {
+		t.Fatal("expected store not tainted after clean rollback and failed compact")
+	}
+	entries, err := os.ReadDir(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), "snapshot.") && strings.HasSuffix(e.Name(), ".tmp") {
+			t.Fatalf("leftover snapshot temp file found: %s", e.Name())
+		}
+	}
 
 	if err := st.Close(); err != nil {
 		t.Fatalf("Close failed: %v", err)
 	}
+	closed = true
 
 	// Reopen and verify only the committed baseline artifact exists.
 	st2, err := NewEmbeddedStore(EmbeddedConfig{DataDir: dataDir, AutoCompactOps: 100})

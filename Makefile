@@ -3,7 +3,7 @@
 ifeq ($(OS),Windows_NT)
 EXE := .exe
 RACE_FLAGS := -race -p 2 -count=1
-CLEAN_CMD := powershell -NoProfile -Command "Remove-Item -Recurse -Force -ErrorAction SilentlyContinue bin, data"
+CLEAN_CMD := powershell -NoProfile -Command "foreach ($$p in 'bin','data') { if (Test-Path $$p) { Remove-Item -Recurse -Force $$p } }"
 else
 EXE :=
 RACE_FLAGS := -race -count=1
@@ -39,6 +39,7 @@ fuzz:
 dev:
 	go run ./cmd/evoregistry server --dev --addr 127.0.0.1:8080
 
+# 注意：在 Windows 下请使用 Git Bash / MSYS2 make 执行 release-verify（POSIX 行内环境变量语法）
 release-verify: vet test-race
 	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "$(LDFLAGS)" -o bin/evoregistry-linux-amd64 ./cmd/evoregistry
 	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "$(LDFLAGS)" -o bin/evoregistry-linux-arm64 ./cmd/evoregistry

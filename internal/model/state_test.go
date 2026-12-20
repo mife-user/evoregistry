@@ -101,3 +101,30 @@ func TestValidateMutationLocksBlocksDarwinEscalation(t *testing.T) {
 		t.Fatalf("expected human mutation to be allowed, got %v", err)
 	}
 }
+
+func TestValidateAliasRefAndTransitionMatrixCoverage(t *testing.T) {
+	for _, valid := range []string{"tool:alpha@stable", "tool:ns/beta@canary", "tool:gamma@v2"} {
+		if err := ValidateAliasRef(valid); err != nil {
+			t.Errorf("expected valid alias ref %q, got %v", valid, err)
+		}
+	}
+	for _, bad := range []string{"", " tool:a@stable", "tool:a b@stable", "tool:a@sha256:abc", "tool:a@SHA384:abc", "tool:a@blake3:abc", "tool:a", "@stable", "tool:@stable"} {
+		if err := ValidateAliasRef(bad); err == nil {
+			t.Errorf("expected invalid alias ref %q rejected", bad)
+		}
+	}
+	// Non-terminal self-transitions allowed; terminal self-transitions and unknown states rejected
+	for _, st := range []ArtifactState{ArtifactDraft, ArtifactPendingAudit, ArtifactTesting, ArtifactActive, ArtifactDeprecated} {
+		if err := ValidateArtifactTransition(st, st); err != nil {
+			t.Errorf("expected non-terminal self-transition %q->%q allowed, got %v", st, st, err)
+		}
+	}
+	for _, st := range []ArtifactState{ArtifactAuditRejected, ArtifactTestFailed, ArtifactQuarantined} {
+		if err := ValidateArtifactTransition(st, st); err == nil {
+			t.Errorf("expected terminal self-transition %q->%q rejected", st, st)
+		}
+	}
+	if err := ValidateArtifactTransition(ArtifactState("unknown"), ArtifactDraft); err == nil {
+		t.Error("expected unknown source state rejected")
+	}
+}

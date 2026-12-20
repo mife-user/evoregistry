@@ -411,7 +411,7 @@ func NewAllInOneWithDeps(cfg config.Config, customStore store.Store, customBus e
 		sbDriver = sandbox.NewMicroVMDriver(microVMExec)
 	default:
 		cleanupDeps()
-		return nil, fmt.Errorf("unsupported executor_mode %q (expected mock, subprocess, container, or microvm)", cfg.ExecutorMode)
+		return nil, fmt.Errorf("unsupported executor_mode %q (expected mock, subprocess, container, microvm, firecracker, or wasmtime)", cfg.ExecutorMode)
 	}
 
 	gw := gateway.NewSecurityGateway(st, led)

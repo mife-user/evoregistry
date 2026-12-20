@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -967,9 +968,10 @@ print('SQLITE_DDL_OK')
 }
 
 func TestSQLStoreCrossReplicaOutboxLease(t *testing.T) {
-	curTime := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	var curTimeNano atomic.Int64
+	curTimeNano.Store(time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC).UnixNano())
 	sharedState := &stubDBState{
-		nowFn:     func() time.Time { return curTime },
+		nowFn:     func() time.Time { return time.Unix(0, curTimeNano.Load()).UTC() },
 		artifacts: make(map[string]stubArtifactRow),
 		routes:    make(map[string]v1.AliasRoute),
 		snapshots: make(map[string]stubSnapshotRow),
@@ -1002,11 +1004,11 @@ func TestSQLStoreCrossReplicaOutboxLease(t *testing.T) {
 	if replicaB.TryClaimOutbox(evt.ID, 60*time.Millisecond) {
 		t.Fatal("replicaB must not double-claim active outbox lease")
 	}
-	if pending := replicaB.ListPendingOutbox(curTime); len(pending) != 0 {
+	if pending := replicaB.ListPendingOutbox(time.Unix(0, curTimeNano.Load()).UTC()); len(pending) != 0 {
 		t.Fatalf("replicaB should not see claimed event, got %d", len(pending))
 	}
 
-	curTime = curTime.Add(80 * time.Millisecond)
+	curTimeNano.Add(int64(80 * time.Millisecond))
 	if !replicaB.TryClaimOutbox(evt.ID, 2*time.Second) {
 		t.Fatal("replicaB should take over expired outbox lease")
 	}
@@ -1036,7 +1038,7 @@ func TestSQLStoreCrossReplicaOutboxLease(t *testing.T) {
 		t.Fatal("stale owner release must not clear active lease")
 	}
 	// 租约过期后 B 可接管，且旧持有者 A 无法释放 B 的新租约
-	curTime = curTime.Add(100 * time.Millisecond)
+	curTimeNano.Add(int64(100 * time.Millisecond))
 	if !replicaB.TryClaimOutboxOwned(evtPre.ID, "owner-b", time.Second) {
 		t.Fatal("replicaB should take over expired pre-claimed lease")
 	}

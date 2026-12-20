@@ -50,7 +50,7 @@ type MemoryWALStore struct {
 	outboxLeases map[string]outboxLease // 纯内存租约（带 Fencing Token）：防止即时发送与后台补偿并发双发，重启后自动失效以便补偿
 }
 
-// SetClock 注入可控时钟（传 nil 恢复 time.Now().UTC()），用于确定性测试租约过期与时间戳行为。
+// SetClock 注入可控时钟（传 nil 恢复 time.Now().UTC()）；回调内不得重入调用 Store 方法以免死锁。
 func (s *MemoryWALStore) SetClock(fn func() time.Time) {
 	s.mu.Lock()
 	s.nowFn = fn
@@ -978,9 +978,9 @@ func (s *MemoryWALStore) TryClaimOutboxOwned(eventID, ownerToken string, ttl tim
 	if ttl <= 0 {
 		ttl = 10 * time.Second
 	}
-	now := s.nowUTCLocked()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	now := s.nowUTCLocked()
 	for id, l := range s.outboxLeases {
 		if !l.until.After(now) {
 			delete(s.outboxLeases, id)

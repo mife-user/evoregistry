@@ -463,3 +463,55 @@ func TestH403ReleaseWorkflowHardeningInvariants(t *testing.T) {
 		t.Fatalf("expected at least one uses: directive in release.yml")
 	}
 }
+
+func TestResolveConfigFromFlagsAllFlagsAndUsage(t *testing.T) {
+	polFile := filepath.Join(t.TempDir(), "policy.yaml")
+	if err := os.WriteFile(polFile, []byte("pipelines:\n  \"production/*\":\n    - trigger: io.evoregistry.artifact.draft_created.v1\n      plugin: custom_webhook\n      url: https://hooks.example.com/evo\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fs := flag.NewFlagSet("all-flags", flag.ContinueOnError)
+	rf := registerRuntimeFlags(fs)
+	args := []string{
+		"--policy", polFile,
+		"--node-id", "n1",
+		"--storage", "embedded",
+		"--dsn", "postgres://u:p@h:5432/db",
+		"--wal", "/tmp/w.wal",
+		"--data-dir", "/tmp/data",
+		"--event-bus", "webhook",
+		"--nats-url", "nats://h:4222",
+		"--nats-stream", "STR",
+		"--webhook-endpoints", "https://a.example/hook, https://b.example/hook",
+		"--executor", "microvm",
+		"--container-engine", "podman",
+		"--container-network", "evo-net",
+		"--container-proxy-host", "host.containers.internal",
+		"--microvm-backend", "wasmtime",
+		"--firecracker-kernel", "/k",
+		"--firecracker-rootfs", "/r",
+		"--firecracker-snapshot", "/s",
+		"--firecracker-memfile", "/m",
+		"--firecracker-tap", "tap0",
+		"--microvm-proxy-host", "10.0.0.1",
+		"--wasmtime-bin", "/usr/bin/wasmtime",
+		"--wasm-python-module", "/py.wasm",
+		"--wasm-node-module", "/node.wasm",
+		"--egress-addr", "127.0.0.1:18081",
+		"--llm-provider", "openai",
+		"--llm-model", "gpt-4o-mini",
+		"--llm-base-url", "https://api.openai.com/v1",
+	}
+	if err := fs.Parse(args); err != nil {
+		t.Fatalf("parse all flags failed: %v", err)
+	}
+	cfg, _, err := resolveConfigFromFlags(fs, rf)
+	if err != nil {
+		t.Fatalf("resolveConfigFromFlags all flags failed: %v", err)
+	}
+	if cfg.NodeID != "n1" || cfg.StorageDriver != "embedded" || cfg.EventBusDriver != "webhook" ||
+		len(cfg.EventBusWebhookURLs) != 2 || cfg.ExecutorMode != "microvm" || cfg.MicroVMBackend != "wasmtime" ||
+		cfg.LLMProvider != "openai" || cfg.LLMModel != "gpt-4o-mini" || len(cfg.PolicyRules) != 1 {
+		t.Fatalf("unexpected cfg from all flags: %+v", cfg)
+	}
+	printUsage()
+}

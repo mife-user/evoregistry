@@ -18,6 +18,7 @@ import (
 	"github.com/evoregistry/evoregistry/internal/alias"
 	"github.com/evoregistry/evoregistry/internal/config"
 	"github.com/evoregistry/evoregistry/internal/darwin"
+	"github.com/evoregistry/evoregistry/internal/events"
 	"github.com/evoregistry/evoregistry/internal/mcp"
 	"github.com/evoregistry/evoregistry/internal/model"
 	"github.com/evoregistry/evoregistry/internal/runtime"
@@ -789,4 +790,357 @@ func TestCoreServiceOTLPExporterLifecycle(t *testing.T) {
 	if hits.Load() == 0 {
 		t.Fatalf("expected final OTLP flush on CoreService.Close, hits=0")
 	}
+}
+
+func TestRemoteStoreFullRPCCoverageAndEventBus(t *testing.T) {
+	const tok = "cov-rpc-token"
+	cfg := config.DefaultDevConfig()
+	core, err := NewCoreService(CoreServiceConfig{
+		Config:        cfg,
+		InternalToken: tok,
+	})
+	if err != nil {
+		t.Fatalf("NewCoreService failed: %v", err)
+	}
+	defer func() { _ = core.Close(context.Background()) }()
+
+	mesh := newMeshTransport()
+	mesh.register("core.cov", core.Handler())
+	client := &http.Client{Transport: mesh, Timeout: 2 * time.Second}
+	rs := NewRemoteStore("http://core.cov", tok, client)
+	rb, err := NewRemoteEventBus("http://core.cov", "", tok, "", "node-cov", client)
+	if err != nil {
+		t.Fatalf("NewRemoteEventBus failed: %v", err)
+	}
+
+	// Artifacts & Routes
+	evt := cloudevents.NewEvent(cloudevents.EventArtifactDraftCreated, "test", "sha256:rcov1", nil)
+	if err := rs.PutArtifact(store.ArtifactRecord{
+		Artifact: v1.ToolArtifact{Name: "tool:rcov", ContentHash: "sha256:rcov1", ActorRole: v1.ActorHuman, SideEffectLevel: v1.SideEffectReadOnly},
+		State:    model.ArtifactActive,
+	}, &evt); err != nil {
+		t.Fatalf("RemoteStore PutArtifact failed: %v", err)
+	}
+	if arts := rs.ListArtifacts(); len(arts) == 0 {
+		t.Fatal("expected non-empty RemoteStore.ListArtifacts")
+	}
+	if routes := rs.ListRoutes(); routes == nil {
+		t.Fatal("expected non-nil RemoteStore.ListRoutes")
+	}
+
+	// Snapshots
+	_ = rs.PutSnapshot(v1.ForensicSnapshot{IncidentID: "inc-rcov-1", ToolName: "tool:rcov", FailedHash: "sha256:rcov1", ErrorSignature: "sig"})
+	if snaps := rs.ListSnapshots(); len(snaps) == 0 {
+		t.Fatal("expected non-empty RemoteStore.ListSnapshots")
+	}
+
+	// Skills
+	if err := rs.PutSkill(v1.SkillSpec{Name: "skill:rcov", Nodes: []v1.SkillNode{{ID: "n1", ToolRef: "tool:rcov@stable"}}}); err != nil {
+		t.Fatalf("RemoteStore PutSkill failed: %v", err)
+	}
+	if _, ok := rs.GetSkill("skill:rcov"); !ok {
+		t.Fatal("expected RemoteStore.GetSkill hit")
+	}
+	if len(rs.ListSkills()) == 0 {
+		t.Fatal("expected non-empty RemoteStore.ListSkills")
+	}
+
+	// Outbox methods
+	if len(rs.ListOutbox()) == 0 {
+		t.Fatal("expected non-empty RemoteStore.ListOutbox")
+	}
+	if _, ok := rs.GetOutbox(evt.ID); !ok {
+		t.Fatal("expected RemoteStore.GetOutbox hit")
+	}
+	_ = rs.ListPendingOutbox(time.Now().UTC())
+	if rs.TryClaimOutbox(evt.ID, time.Second) {
+		rs.ReleaseOutboxClaim(evt.ID)
+	}
+	_, _ = rs.RecordOutboxFailure(evt.ID, "err", time.Now().UTC().Add(time.Minute), 1)
+	_, _ = rs.RequeueDeadLetter(evt.ID)
+
+	// VCR methods
+	cass := v1.VCRCassette{Key: "GET https://api.example.com/rcov", ToolName: "tool:rcov", ContentHash: "sha256:rcov1", StatusCode: 200}
+	if err := rs.PutVCRCassette(cass); err != nil {
+		t.Fatalf("RemoteStore PutVCRCassette failed: %v", err)
+	}
+	if _, ok := rs.GetVCRCassette(cass.Key); !ok {
+		t.Fatal("expected RemoteStore.GetVCRCassette hit")
+	}
+	if err := rs.DeleteVCRCassette(cass.Key); err != nil {
+		t.Fatalf("RemoteStore DeleteVCRCassette failed: %v", err)
+	}
+
+	// Approval methods
+	apr := v1.ApprovalRequest{ID: "apr-rcov-1", Action: "promote_write_tool", ToolName: "tool:rcov", TargetHash: "sha256:rcov1", Status: "pending", RequestedBy: "dev"}
+	if err := rs.PutApproval(apr); err != nil {
+		t.Fatalf("RemoteStore PutApproval failed: %v", err)
+	}
+	if _, ok := rs.GetApproval(apr.ID); !ok {
+		t.Fatal("expected RemoteStore.GetApproval hit")
+	}
+	if len(rs.ListApprovals()) == 0 {
+		t.Fatal("expected non-empty RemoteStore.ListApprovals")
+	}
+
+	// RemoteEventBus publish & RecentEvents
+	if err := rb.Publish(context.Background(), cloudevents.NewEvent(cloudevents.EventRoutePromoted, "test", "tool:rcov@stable", nil)); err != nil {
+		t.Fatalf("RemoteEventBus.Publish failed: %v", err)
+	}
+	_ = rb.RecentEvents(10)
+	if rec := core.Bus.RecentEvents(10); len(rec) == 0 {
+		t.Fatal("expected non-empty core.Bus.RecentEvents after RemoteEventBus.Publish")
+	}
+}
+
+func TestClusterServicesAndRemoteStoreFullCoverage(t *testing.T) {
+	const tok = "tok-full-cov"
+	cfg := config.DefaultDevConfig()
+	cfg.Mode = "production"
+	core, err := NewCoreService(CoreServiceConfig{
+		Config:                cfg,
+		ServiceVersion:        "1.0.0",
+		InternalToken:         tok,
+		WebhookSecret:         "wh-sec-cov",
+		AllowPrivateSubscribe: true,
+		AllowedSubscribeHosts: []string{"gw.internal", ".svc.local"},
+		SeedDemo:              true,
+	})
+	if err != nil {
+		t.Fatalf("NewCoreService failed: %v", err)
+	}
+	defer func() { _ = core.Close(context.Background()) }()
+	coreH := core.Handler()
+
+	mesh := newMeshTransport()
+	mesh.register("core.full", coreH)
+	client := &http.Client{Transport: mesh, Timeout: 2 * time.Second}
+	rs := NewRemoteStore("http://core.full", tok, client)
+
+	doCore := func(method, path, body string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+tok)
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		coreH.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 404 paths across internal store endpoints
+	for _, ep := range []string{
+		"/v1/internal/store/snapshots/missing",
+		"/v1/internal/store/evolution-runs/missing",
+		"/v1/internal/store/skills/missing",
+		"/v1/internal/store/outbox/missing",
+		"/v1/internal/store/vcr/by-key?key=missing",
+		"/v1/internal/store/approvals/missing",
+	} {
+		if r := doCore(http.MethodGet, ep, ""); r.Code != http.StatusNotFound {
+			t.Errorf("GET %s expected 404, got %d", ep, r.Code)
+		}
+	}
+
+	// EvolutionRun CAS validation & conflict
+	if r := doCore(http.MethodPut, "/v1/internal/store/evolution-runs/cas", `{"expected_version":0,"run":{"state":"open"}}`); r.Code != http.StatusBadRequest {
+		t.Errorf("CAS missing run_id expected 400, got %d", r.Code)
+	}
+	if r := doCore(http.MethodPut, "/v1/internal/store/evolution-runs/cas", `{"expected_version":-1,"run":{"run_id":"r1","state":"open"}}`); r.Code != http.StatusBadRequest {
+		t.Errorf("CAS negative version expected 400, got %d", r.Code)
+	}
+	run1 := v1.EvolutionRun{RunID: "run-cas-1", ToolName: "tool:cas", AliasURI: "tool:cas@s", ParentHash: "sha256:p1", State: "open"}
+	updatedRun, err := rs.PutEvolutionRunCAS(0, run1)
+	if err != nil {
+		t.Fatalf("RemoteStore PutEvolutionRunCAS insert failed: %v", err)
+	}
+	if _, err := rs.PutEvolutionRunCAS(0, run1); !errors.Is(err, store.ErrEvolutionRunConflict) {
+		t.Fatalf("expected ErrEvolutionRunConflict, got %v", err)
+	}
+	updatedRun.State = "mutating"
+	if _, err := rs.PutEvolutionRunCAS(updatedRun.Version, updatedRun); err != nil {
+		t.Fatalf("RemoteStore PutEvolutionRunCAS update failed: %v", err)
+	}
+	if _, ok := rs.GetEvolutionRun("run-cas-1"); !ok {
+		t.Fatal("expected GetEvolutionRun hit")
+	}
+
+	// Outbox owned claim / release / fail / dispatched / invalid now / bad ttl
+	evt := cloudevents.NewEvent(cloudevents.EventArtifactDraftCreated, "test", "sha256:obcov1", nil)
+	_ = core.Store.PutArtifact(store.ArtifactRecord{
+		Artifact: v1.ToolArtifact{Name: "tool:obcov", ContentHash: "sha256:obcov1", ActorRole: v1.ActorHuman},
+		State:    model.ArtifactDraft,
+	}, &evt)
+	if r := doCore(http.MethodGet, "/v1/internal/store/outbox/pending?now=not-a-time", ""); r.Code != http.StatusBadRequest {
+		t.Errorf("invalid pending now expected 400, got %d", r.Code)
+	}
+	if r := doCore(http.MethodPost, "/v1/internal/store/outbox/"+evt.ID+"/claim", `{"ttl_ms":-5}`); r.Code != http.StatusBadRequest {
+		t.Errorf("negative ttl_ms expected 400, got %d", r.Code)
+	}
+	if !rs.TryClaimOutboxOwned(evt.ID, "owner-a", 500*time.Millisecond) {
+		t.Fatal("expected owned outbox claim success")
+	}
+	if _, err := rs.RecordOutboxFailureOwned(evt.ID, "wrong-owner", "err", time.Now().UTC(), 3); !errors.Is(err, store.ErrOutboxLeaseLost) {
+		t.Fatalf("expected ErrOutboxLeaseLost, got %v", err)
+	}
+	if r := doCore(http.MethodPost, "/v1/internal/store/outbox/"+evt.ID+"/release", `{"owner_token":"a"}{"extra":1}`); r.Code != http.StatusBadRequest {
+		t.Errorf("trailing JSON release expected 400, got %d", r.Code)
+	}
+	rs.ReleaseOutboxClaimOwned(evt.ID, "owner-a")
+	if r := doCore(http.MethodPost, "/v1/internal/store/outbox/"+evt.ID+"/release", ""); r.Code != http.StatusOK {
+		t.Errorf("empty body release expected 200, got %d", r.Code)
+	}
+	if err := rs.MarkOutboxDispatched(evt.ID); err != nil {
+		t.Fatalf("MarkOutboxDispatched failed: %v", err)
+	}
+
+	// Approval CAS validation & conflict
+	apr := v1.ApprovalRequest{ID: "apr-cas-1", ToolName: "tool:cas", Action: "promote_write_tool", Status: "pending"}
+	if err := rs.PutApproval(apr); err != nil {
+		t.Fatal(err)
+	}
+	if r := doCore(http.MethodPut, "/v1/internal/store/approvals/apr-cas-1/cas", `{"expected_status":"pending","approval":{"id":"other","status":"approved"}}`); r.Code != http.StatusBadRequest {
+		t.Errorf("approval CAS id mismatch expected 400, got %d", r.Code)
+	}
+	if r := doCore(http.MethodPut, "/v1/internal/store/approvals/apr-cas-1/cas", `{"expected_status":"pending","approval":{"id":"apr-cas-1","status":""}}`); r.Code != http.StatusBadRequest {
+		t.Errorf("approval CAS missing status expected 400, got %d", r.Code)
+	}
+	apr.Status = "approved"
+	if err := rs.UpdateApprovalCAS("pending", apr); err != nil {
+		t.Fatalf("UpdateApprovalCAS failed: %v", err)
+	}
+	if err := rs.UpdateApprovalCAS("pending", apr); !errors.Is(err, store.ErrApprovalConflict) {
+		t.Fatalf("expected ErrApprovalConflict, got %v", err)
+	}
+
+	// Internal events publish & subscribe validation matrix
+	if r := doCore(http.MethodPost, "/v1/internal/events/publish", `{"id":"","type":""}`); r.Code != http.StatusBadRequest {
+		t.Errorf("publish missing id/type expected 400, got %d", r.Code)
+	}
+	subCases := []struct {
+		body string
+		code int
+	}{
+		{`{"url":"ftp://bad"}`, http.StatusBadRequest},
+		{`{"url":"http://user:pass@gw.internal/ingest"}`, http.StatusBadRequest},
+		{`{"url":"http://gw.internal/ingest","event_types":["a\nb"]}`, http.StatusBadRequest},
+		{`{"url":"http://evil.example.com/ingest","event_types":["e1"]}`, http.StatusForbidden},
+		{`{"url":"http://gw.internal/ingest","event_types":["e1"],"ttl_seconds":10}`, http.StatusOK},
+		{`{"url":"http://gw.svc.local/ingest","event_types":["e1"],"ttl_seconds":999999}`, http.StatusOK},
+	}
+	for _, tc := range subCases {
+		if r := doCore(http.MethodPost, "/v1/internal/events/subscribe", tc.body); r.Code != tc.code {
+			t.Errorf("subscribe %s expected %d, got %d (%s)", tc.body, tc.code, r.Code, r.Body.String())
+		}
+	}
+
+	// Core /metrics with quarantined route, pending approval, pending outbox, evolution runs
+	_ = core.Store.PutRoute(v1.AliasRoute{AliasURI: "tool:q@s", ToolName: "tool:q", Mode: "quarantined_open"})
+	_ = core.Store.PutApproval(v1.ApprovalRequest{ID: "apr-m", ToolName: "tool:q", Status: "pending"})
+	if r := doCore(http.MethodGet, "/metrics", ""); r.Code != http.StatusOK || !strings.Contains(r.Body.String(), "evoregistry_routes_quarantined") {
+		t.Errorf("GET /metrics failed: %d", r.Code)
+	}
+
+	// RuntimeService validation + ledger verification
+	if _, err := NewRuntimeService(RuntimeServiceConfig{Mode: "production", ExecutorMode: "mock"}); err == nil {
+		t.Error("expected fail-closed error for RuntimeService without store in production")
+	}
+	if _, err := NewRuntimeService(RuntimeServiceConfig{Mode: "dev", ExecutorMode: "invalid_mode"}); err == nil {
+		t.Error("expected error for invalid executor mode")
+	}
+	if _, err := NewRuntimeService(RuntimeServiceConfig{Mode: "dev", ExecutorMode: "microvm", MicroVM: runtime.MicroVMConfig{Backend: "bogus"}}); err == nil {
+		t.Error("expected error for invalid microvm backend")
+	}
+	rtSvc, err := NewRuntimeService(RuntimeServiceConfig{
+		Mode:          "production",
+		ExecutorMode:  "mock",
+		InternalToken: tok,
+		CoreURL:       "http://core.full",
+		HTTPClient:    client,
+	})
+	if err != nil {
+		t.Fatalf("NewRuntimeService failed: %v", err)
+	}
+	defer func() { _ = rtSvc.Close(context.Background()) }()
+	rtH := rtSvc.Handler()
+	doRT := func(method, path, body string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+tok)
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		rtH.ServeHTTP(rec, req)
+		return rec
+	}
+	if r := doRT(http.MethodGet, "/v1/health", ""); r.Code != http.StatusOK {
+		t.Errorf("runtime health expected 200, got %d", r.Code)
+	}
+	if r := doRT(http.MethodPost, "/v1/execute", `{"artifact":{"name":"x"}}`); r.Code != http.StatusForbidden {
+		t.Errorf("execute missing hash expected 403, got %d", r.Code)
+	}
+	if r := doRT(http.MethodPost, "/v1/execute", `{"artifact":{"content_hash":"sha256:missing"}}`); r.Code != http.StatusForbidden {
+		t.Errorf("execute unknown hash expected 403, got %d", r.Code)
+	}
+	if r := doRT(http.MethodPost, "/v1/execute", `{"artifact":{"content_hash":"sha256:obcov1"}}`); r.Code != http.StatusForbidden {
+		t.Errorf("execute non-active hash expected 403, got %d", r.Code)
+	}
+	seeded := core.Store.ListArtifacts()
+	if len(seeded) > 0 {
+		h0 := seeded[0].Artifact.ContentHash
+		if r := doRT(http.MethodPost, "/v1/execute", `{"artifact":{"content_hash":"`+h0+`"},"input":{"ticker":"NVDA","year":2025}}`); r.Code != http.StatusOK {
+			t.Errorf("execute active hash expected 200, got %d (%s)", r.Code, r.Body.String())
+		}
+	}
+
+	// Gateway / Sandbox / Telemetry / Worker with injected MemoryBus
+	memBus := events.NewMemoryBus(32)
+	baseComp := ComponentServiceConfig{
+		TargetCore:    "http://core.full",
+		InternalToken: tok,
+		HTTPClient:    client,
+		Bus:           memBus,
+	}
+	gwSvc, err := NewGatewayService(baseComp)
+	if err != nil {
+		t.Fatalf("NewGatewayService failed: %v", err)
+	}
+	_ = gwSvc.Handler()
+	_ = gwSvc.Close(context.Background())
+
+	if _, err := NewSandboxService(SandboxServiceConfig{ComponentServiceConfig: baseComp, DriverName: "bogus"}); err == nil {
+		t.Error("expected error for invalid sandbox driver")
+	}
+	if _, err := NewSandboxService(SandboxServiceConfig{ComponentServiceConfig: baseComp, DriverName: "microvm", MicroVM: runtime.MicroVMConfig{Backend: "bogus"}}); err == nil {
+		t.Error("expected error for invalid sandbox microvm backend")
+	}
+	sbSvc, err := NewSandboxService(SandboxServiceConfig{ComponentServiceConfig: baseComp, DriverName: "mock"})
+	if err != nil {
+		t.Fatalf("NewSandboxService failed: %v", err)
+	}
+	_ = sbSvc.Handler()
+	_ = sbSvc.Close(context.Background())
+
+	telSvc, err := NewTelemetryService(TelemetryServiceConfig{ComponentServiceConfig: baseComp})
+	if err != nil {
+		t.Fatalf("NewTelemetryService failed: %v", err)
+	}
+	tRec := httptest.NewRecorder()
+	tReq := httptest.NewRequest(http.MethodPost, "/v1/telemetry/record", strings.NewReader(`{"alias_uri":"tool:x@s","tool_name":"tool:x","content_hash":"h","result":{"success":true}}`))
+	tReq.Header.Set("Authorization", "Bearer "+tok)
+	telSvc.Handler().ServeHTTP(tRec, tReq)
+	if tRec.Code != http.StatusAccepted {
+		t.Errorf("telemetry record expected 202, got %d", tRec.Code)
+	}
+	_ = telSvc.Close(context.Background())
+
+	if _, err := NewWorkerService(WorkerServiceConfig{ComponentServiceConfig: baseComp, LLMProvider: "bogus_llm"}); err == nil {
+		t.Error("expected error for invalid worker LLM provider")
+	}
+	wSvc, err := NewWorkerService(WorkerServiceConfig{ComponentServiceConfig: baseComp, MaxAttempts: 2})
+	if err != nil {
+		t.Fatalf("NewWorkerService failed: %v", err)
+	}
+	_ = wSvc.Handler()
+	_ = wSvc.Close(context.Background())
 }

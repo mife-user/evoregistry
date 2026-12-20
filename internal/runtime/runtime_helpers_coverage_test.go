@@ -110,11 +110,17 @@ func TestRuntimeHelpersAndZeroCovFunctions(t *testing.T) {
 	}
 	// verifySnapshotNoNetworkManifest valid & invalid manifests
 	snapMeta := filepath.Join(tmpDir, "ok.snap")
-	_ = os.WriteFile(snapMeta+".meta.json", []byte(`{"network_interfaces":[]}`), 0o600)
-	_ = verifySnapshotNoNetworkManifest(snapMeta)
+	if err := os.WriteFile(snapMeta+".manifest.json", []byte(`{"has_network":false}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifySnapshotNoNetworkManifest(snapMeta); err != nil {
+		t.Fatalf("expected clean snapshot manifest accepted, got %v", err)
+	}
 	snapBad := filepath.Join(tmpDir, "bad.snap")
-	_ = os.WriteFile(snapBad+".meta.json", []byte(`{"network_interfaces":[{"iface_id":"eth0"}]}`), 0o600)
+	if err := os.WriteFile(snapBad+".manifest.json", []byte(`{"has_network":true}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	if err := verifySnapshotNoNetworkManifest(snapBad); err == nil {
-		t.Log("bad manifest checked")
+		t.Fatal("expected snapshot manifest with has_network=true rejected")
 	}
 }

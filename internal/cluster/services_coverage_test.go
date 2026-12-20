@@ -2,9 +2,11 @@ package cluster
 
 import (
 	"context"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -137,7 +139,10 @@ func TestClusterExtraStoreAndMiddlewareCoverage(t *testing.T) {
 	}
 
 	// SandboxService container/microvm/custom exec init
-	wb, _ := events.NewWebhookBus(events.WebhookConfig{NodeID: "sb-wb", SigningSecret: "s"})
+	wb, err := events.NewWebhookBus(events.WebhookConfig{NodeID: "sb-wb", SigningSecret: "s"})
+	if err != nil {
+		t.Fatalf("NewWebhookBus failed: %v", err)
+	}
 	defer func() { _ = wb.Close() }()
 	baseComp := ComponentServiceConfig{TargetCore: "http://core.x", InternalToken: "tok-x", WebhookSecret: "s", Bus: wb}
 	sbCustom, err := NewSandboxService(SandboxServiceConfig{
@@ -187,16 +192,45 @@ func TestClusterExtraStoreAndMiddlewareCoverage(t *testing.T) {
 		t.Errorf("oversized internal body expected 413, got %d", bigRec.Code)
 	}
 
-	// proxyHook.Prepare & Finish (0% cov)
+	// proxyHook.Prepare & Finish using in-memory dummyListener (zero real OS TCP socket)
 	px := egress.NewTransparentProxy(egress.NewVCRStore())
-	if err := px.Start("127.0.0.1:0"); err == nil {
-		defer func() { _ = px.Close(context.Background()) }()
-		ph := &proxyHook{proxy: px}
-		sess, err := ph.Prepare(v1.ToolArtifact{Name: "tool:px", SideEffectLevel: v1.SideEffectReadOnly}, false)
-		if err != nil || sess == nil || sess.ProxyURL == "" {
-			t.Errorf("proxyHook.Prepare failed: sess=%+v err=%v", sess, err)
-		} else if sess.Finish != nil {
-			_ = sess.Finish()
-		}
+	ln := newDummyListener("127.0.0.1:18080")
+	if err := px.Serve(ln); err != nil {
+		t.Fatalf("TransparentProxy.Serve failed: %v", err)
+	}
+	defer func() { _ = px.Close(context.Background()) }()
+	ph := &proxyHook{proxy: px}
+	sess, err := ph.Prepare(v1.ToolArtifact{Name: "tool:px", SideEffectLevel: v1.SideEffectReadOnly}, false)
+	if err != nil || sess == nil || sess.ProxyURL == "" {
+		t.Fatalf("proxyHook.Prepare failed: sess=%+v err=%v", sess, err)
+	}
+	if sess.Finish == nil {
+		t.Fatal("expected non-nil egress session Finish callback")
+	}
+	_ = sess.Finish()
+}
+
+type dummyListener struct {
+	addr   net.Addr
+	once   sync.Once
+	closed chan struct{}
+}
+
+func newDummyListener(addr string) *dummyListener {
+	return &dummyListener{
+		addr:   &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 18080},
+		closed: make(chan struct{}),
 	}
 }
+
+func (l *dummyListener) Accept() (net.Conn, error) {
+	<-l.closed
+	return nil, net.ErrClosed
+}
+
+func (l *dummyListener) Close() error {
+	l.once.Do(func() { close(l.closed) })
+	return nil
+}
+
+func (l *dummyListener) Addr() net.Addr { return l.addr }

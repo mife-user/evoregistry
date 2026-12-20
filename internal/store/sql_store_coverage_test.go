@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"errors"
+	"net"
 	"testing"
 	"time"
 
@@ -81,8 +82,14 @@ func TestSQLStoreValidationAndErrorPathsCoverage(t *testing.T) {
 	if err := s.RecordAttestation("h1", model.ArtifactActive, v1.Attestation{Stage: "s", Verdict: "passed"}); err == nil {
 		t.Error("expected RecordAttestation error")
 	}
-	if _, err := OpenPostgresWithDialer(context.Background(), "postgresql://u:p@127.0.0.1:5432/db?sslmode=disable", nil); err == nil {
-		t.Log("OpenPostgresWithDialer returned nil")
+	failDial := func(_ context.Context, _, _ string) (net.Conn, error) {
+		return nil, errors.New("dial blocked in unit test")
+	}
+	if pgSt, err := OpenPostgresWithDialer(context.Background(), "postgresql://u:p@127.0.0.1:5432/db?sslmode=disable", failDial); err == nil {
+		if pgSt != nil && pgSt.DB() != nil {
+			_ = pgSt.DB().Close()
+		}
+		t.Fatal("expected OpenPostgresWithDialer to fail with failing dialer")
 	}
 	if err := s.DeleteRoute("a@s"); err == nil {
 		t.Error("expected DeleteRoute error")

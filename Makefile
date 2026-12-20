@@ -3,7 +3,7 @@
 ifeq ($(OS),Windows_NT)
 EXE := .exe
 RACE_FLAGS := -race -p 2 -count=1
-CLEAN_CMD := powershell -NoProfile -Command "foreach ($$p in 'bin','data') { if (Test-Path $$p) { Remove-Item -Recurse -Force $$p } }"
+CLEAN_CMD := powershell -NoProfile -Command "Remove-Item -Recurse -Force -LiteralPath 'bin','data' -ErrorAction Ignore"
 else
 EXE :=
 RACE_FLAGS := -race -count=1

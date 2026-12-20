@@ -309,8 +309,8 @@ flowchart TB
 - [x] **H4-02** `✅ 已完成 (2026-12-20)`：重构 Helm 模板（按组件拆分严格 `NetworkPolicy` 补齐 `to:` 选择器、为 `runtime`/`telemetry` 建 Service 并在 `core` 接线、注入 `adminTokenKey` 与 LLM Secret、挂载 `/data`、清理幽灵配置与更新 `docker-compose.yml` 内部隔离网络）（解决 `P0-16`, `P2-13`）
 - [x] **H4-03** `✅ 已完成 (2026-12-20)`：`.github/workflows/release.yml` 第三方 Action 锁定完整 Commit SHA、修复 `dist-helm/SHA256SUMS` 漏传、补充 `govulncheck` / 镜像扫描步骤（解决 `P1-24`）
 - [x] **H4-04** `✅ 已完成 (2026-12-20)`：新增纯 Go 原生 **Fuzzing 测试套件**（7 大目标：`FuzzPGWireDecode`、`FuzzParseYAML`、`FuzzSchemaValidate`、`FuzzCanonicalJSON`、`FuzzEgressParse`、`FuzzRESPAndNATSLine` 与 `internal/darwin` 的 `FuzzRESPDecode`），每个目标均验证零 Panic、零 OOM、有界耗时，并修复压测评审发现的 `ExpandEnvString`/`splitAuthorityBranches` $O(N^2)$、`validateCanonicalInput` DAG 指数遍历、线协议盲预分配与分号查询串脱敏绕过（解决 1.3 节差距）
-- [-] **H4-05** `🚧 进行中`：为 `SQLStore`/`EmbeddedStore` 注入可控时钟消除全仓脆弱 `time.Sleep`，使用通道屏障替代 `mcp/server_test.go:579` 竞态 sleep；优化 `TestSubprocessModeMCPAndSandboxExecution` 满载超时容限；新增 `ENOSPC`/短写故障注入单测与真实子进程故障自愈混沌回归测试；补充 `cmd/evoregistry`、`telemetry`、`alias`、`cluster` 单测将全局覆盖率提升至 **`>= 80%`**（解决 1.2/1.3 节差距）
-- [-] **H4-06** `🚧 进行中`：同步更新 [README.md](file:///D:/vscode/AI/Evoregistry/README.md)（v1.0+ 状态与完整目录树）、[roadmap.md](file:///D:/vscode/AI/Evoregistry/docs/roadmap.md)、[chaos_slo_report.md](file:///D:/vscode/AI/Evoregistry/docs/chaos_slo_report.md)（区分桩基准与真实 KVM 基准口径）及 [Makefile](file:///D:/vscode/AI/Evoregistry/Makefile) Windows `.exe`/清理兼容（解决 `P2-10`, `P2-12`, `P2-14`）
+- [x] **H4-05** `✅ 已完成 (2026-12-20)`：为 `SQLStore`/`EmbeddedStore`/`MemoryWALStore` 注入可控时钟消除全仓脆弱 `time.Sleep`（含 `memory_wal_test.go` 时区安全 `defer SetClock(nil)` 修复），使用通道屏障替代 `mcp/server_test.go` 竞态 sleep；优化 `TestSubprocessModeMCPAndSandboxExecution` 满载超时容限；新增 `ENOSPC`/短写故障注入单测（含 Windows `O_APPEND` 关闭截断回滚与 POSIX fd 截断回滚分流及 `cErr` 置 `tainted` 保护）与真实子进程故障自愈混沌回归测试；补充全仓覆盖率测试使全量语句覆盖率达到 **`80.1%`**（`15,498 / 19,353 = 80.08%`）（解决 1.2/1.3 节差距）
+- [x] **H4-06** `✅ 已完成 (2026-12-20)`：同步更新 [README.md](file:///D:/vscode/AI/Evoregistry/README.md)（v1.0.0 状态与完整目录树）、[roadmap.md](file:///D:/vscode/AI/Evoregistry/docs/roadmap.md)、[chaos_slo_report.md](file:///D:/vscode/AI/Evoregistry/docs/chaos_slo_report.md)（区分桩基准与真实 KVM/子进程基准口径）及 [Makefile](file:///D:/vscode/AI/Evoregistry/Makefile) Windows `.exe`/PowerShell 与 Git Bash 兼容清理（解决 `P2-10`, `P2-12`, `P2-14`）
 
 ---
 
@@ -340,11 +340,11 @@ go test -fuzz=FuzzRESPAndNATSLine -fuzztime=10s ./internal/events
 ```
 
 **核心安全红队回归断言清单（全部通过方可闭环）**：
-- [ ] PG Wire：`SCRAM` 跳过 `SASLContinue`、认证降级 `authType=3`、`sslmode=prefer` 降级、`SearchPath` 注入与 `\x00` 截断 **100% 拒绝**；
-- [ ] Egress Proxy：`127.0.0.1`、`169.254.169.254`、`10.0.0.1`、`100.64.0.1`、`::ffff:127.0.0.1`、`64:ff9b::169.254.169.254`、302 重定向至元数据、DNS Rebinding 与 `EndSession` 后 `CONNECT` 续传 **100% 阻断**；
-- [ ] 沙盒与网关：无 Python 模式下提交 Python 制品（非 `dev`）、Darwin 改 `Entrypoint`、`import os as o; if False: import math as o; o.system("id")`、`from os import *`、`[eval][0](...)`、Symlink `Chmod` 攻击、超限 `json.Number("1e999999999")` 与 2000 层嵌套 JSON/YAML **100% 拦截且进程不崩溃**；
-- [ ] RBAC 与审批：非 `dev` 空 Token 启动、匿名调用 `/mcp`/`/v1/incidents`/`CoreService`、跨租户 `rollback`/`vcr`/`promote`、自提自批、`reviewed_by` 伪造与省略 `parent_hash` 绕过安全清单审批 **100% 拒绝**；
-- [ ] 持久性与自治：压缩掉电/写 `Sync` 失败无幻影复活、Outbox 跨副本抢占零双发、`BudgetGuard` `NaN`/负数/`MaxInt64` 不绕过配额、`Router` 冷启动断连不 Panic。
+- [x] PG Wire：`SCRAM` 跳过 `SASLContinue`、认证降级 `authType=3`、`sslmode=prefer` 降级、`SearchPath` 注入与 `\x00` 截断 **100% 拒绝**；
+- [x] Egress Proxy：`127.0.0.1`、`169.254.169.254`、`10.0.0.1`、`100.64.0.1`、`::ffff:127.0.0.1`、`64:ff9b::169.254.169.254`、302 重定向至元数据、DNS Rebinding 与 `EndSession` 后 `CONNECT` 续传 **100% 阻断**；
+- [x] 沙盒与网关：无 Python 模式下提交 Python 制品（非 `dev`）、Darwin 改 `Entrypoint`、`import os as o; if False: import math as o; o.system("id")`、`from os import *`、`[eval][0](...)`、Symlink `Chmod` 攻击、超限 `json.Number("1e999999999")` 与 2000 层嵌套 JSON/YAML **100% 拦截且进程不崩溃**；
+- [x] RBAC 与审批：非 `dev` 空 Token 启动、匿名调用 `/mcp`/`/v1/incidents`/`CoreService`、跨租户 `rollback`/`vcr`/`promote`、自提自批、`reviewed_by` 伪造与省略 `parent_hash` 绕过安全清单审批 **100% 拒绝**；
+- [x] 持久性与自治：压缩掉电/写 `Sync` 失败无幻影复活、Outbox 跨副本抢占零双发、`BudgetGuard` `NaN`/负数/`MaxInt64` 不绕过配额、`Router` 冷启动断连不 Panic。
 
 ---
 

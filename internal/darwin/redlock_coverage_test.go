@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"strings"
 	"sync"
@@ -96,7 +97,7 @@ func readFakeRESPArray(br *bufio.Reader) ([]string, error) {
 			return nil, err
 		}
 		buf := make([]byte, n+2)
-		if _, err := br.Read(buf); err != nil {
+		if _, err := io.ReadFull(br, buf); err != nil {
 			return nil, err
 		}
 		args[i] = string(buf[:n])
@@ -148,10 +149,12 @@ func TestRedisRedlockValidationQuorumRenewAndReleaseCoverage(t *testing.T) {
 	if lease.Key() != "evo:lock:test" || lease.ExpiresAt().IsZero() {
 		t.Fatalf("unexpected lease metadata: %v %v", lease.Key(), lease.ExpiresAt())
 	}
-	if ren, isRen := lease.(RenewableLease); isRen {
-		if err := ren.Renew(ctx, 2*time.Second); err != nil {
-			t.Fatalf("Renew failed: %v", err)
-		}
+	ren, isRen := lease.(RenewableLease)
+	if !isRen {
+		t.Fatal("expected Redlock lease to implement RenewableLease")
+	}
+	if err := ren.Renew(ctx, 2*time.Second); err != nil {
+		t.Fatalf("Renew failed: %v", err)
 	}
 	if err := lease.Release(ctx); err != nil {
 		t.Fatalf("Release failed: %v", err)
@@ -159,24 +162,34 @@ func TestRedisRedlockValidationQuorumRenewAndReleaseCoverage(t *testing.T) {
 
 	// Lost quorum on acquire
 	fDial := startFakeRedis(t, true, true)
-	rlFail, _ := NewRedisRedlock([]RedisNodeConfig{
+	rlFail, err := NewRedisRedlock([]RedisNodeConfig{
 		{Addr: "10.0.0.4:6379", DialContext: fDial},
 		{Addr: "10.0.0.5:6379", DialContext: fDial},
 	})
+	if err != nil {
+		t.Fatalf("NewRedisRedlock fail setup failed: %v", err)
+	}
 	if _, ok, _ := rlFail.TryAcquire(ctx, "evo:lock:fail", time.Second); ok {
 		t.Fatal("expected acquire failure when nodes reject")
 	}
 
 	// Renew rejected -> ErrLeaseLost
 	rDial := startFakeRedis(t, false, true)
-	rlRej, _ := NewRedisRedlock([]RedisNodeConfig{
+	rlRej, err := NewRedisRedlock([]RedisNodeConfig{
 		{Addr: "10.0.0.6:6379", DialContext: rDial},
 	})
+	if err != nil {
+		t.Fatalf("NewRedisRedlock rej setup failed: %v", err)
+	}
 	lRej, ok, err := rlRej.TryAcquire(ctx, "evo:lock:rej", time.Second)
 	if err != nil || !ok {
 		t.Fatalf("expected acquire ok for rej test, got ok=%v err=%v", ok, err)
 	}
-	if err := lRej.(RenewableLease).Renew(ctx, time.Second); !errors.Is(err, ErrLeaseLost) {
+	rejRen, ok := lRej.(RenewableLease)
+	if !ok {
+		t.Fatal("expected RenewableLease")
+	}
+	if err := rejRen.Renew(ctx, time.Second); !errors.Is(err, ErrLeaseLost) {
 		t.Fatalf("expected ErrLeaseLost on rejected renew, got %v", err)
 	}
 	_ = lRej.Release(ctx)

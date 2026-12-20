@@ -588,7 +588,23 @@ func TestAppConfigBranchesAndProductionRBACCoverage(t *testing.T) {
 		ParentHash: rec1.Artifact.ContentHash,
 		State:      string(model.RunQuarantined),
 	})
-	// SoD self-unquarantine denied
+	// SoD self-unquarantine denied (same principal requested & attempted unquarantine)
+	_ = a.Store.PutApproval(v1.ApprovalRequest{
+		ID:          "apr-unq-self",
+		ToolName:    rec1.Artifact.Name,
+		AliasURI:    "ns1/tool:alpha@stable",
+		TargetHash:  rec1.Artifact.ContentHash,
+		Action:      "unquarantine",
+		Status:      "pending",
+		RequestedBy: "admin",
+	})
+	if r := doAuth(http.MethodPost, "/v1/routes/unquarantine", "tok-admin", `{"alias_uri":"ns1/tool:alpha@stable","target_hash":"`+rec1.Artifact.ContentHash+`","reason":"self"}`); r.Code != http.StatusForbidden {
+		t.Errorf("SoD self-unquarantine expected 403, got %d (%s)", r.Code, r.Body.String())
+	}
+	if err := a.Store.DeleteApproval("apr-unq-self"); err != nil {
+		t.Fatalf("cleanup apr-unq-self failed: %v", err)
+	}
+	// Cross-actor unquarantine succeeds (RequestedBy dev1, approved by admin)
 	if r := doAuth(http.MethodPost, "/v1/routes/unquarantine", "tok-admin", `{"alias_uri":"ns1/tool:alpha@stable","target_hash":"`+rec1.Artifact.ContentHash+`","reason":"ok"}`); r.Code != http.StatusOK {
 		t.Errorf("admin unquarantine expected 200, got %d (%s)", r.Code, r.Body.String())
 	}
@@ -668,10 +684,12 @@ func TestAppConfigBranchesAndProductionRBACCoverage(t *testing.T) {
 	if recPref.Code != http.StatusCreated {
 		t.Errorf("auto-prefixed namespace submit expected 201, got %d (%s)", recPref.Code, recPref.Body.String())
 	}
-	// Closed audit log triggers CheckWritable / recordAuditStrict check cleanly
+	// Closed audit log triggers ensureAuditWritable failure cleanly
 	_ = a.Audit.Close()
 	recStrict := httptest.NewRecorder()
-	_ = a.ensureAuditWritable(recStrict, "test.strict", "res")
+	if a.ensureAuditWritable(recStrict, "test.strict", "res") {
+		t.Error("expected ensureAuditWritable to return false on closed audit log")
+	}
 	if recStrict.Code != http.StatusInternalServerError {
 		t.Errorf("expected 500 on ensureAuditWritable failure, got %d", recStrict.Code)
 	}
@@ -805,7 +823,7 @@ func TestAppAdditionalRBACAndHelperCoverage(t *testing.T) {
 		t.Errorf("content_hash mismatch expected 400, got %d", r.Code)
 	}
 	if r := doReq(http.MethodPost, "/v1/skills", "tok-adm", `{"name":"ns1_sk_bad","nodes":[{"id":"n1","tool_ref":"ns2/tool:x@stable"}]}`); r.Code != http.StatusCreated {
-		t.Logf("skill create code=%d", r.Code)
+		t.Fatalf("admin POST /v1/skills ns1_sk_bad expected 201, got %d (%s)", r.Code, r.Body.String())
 	}
 	if r := doReq(http.MethodGet, "/v1/incidents", "tok-v", ""); r.Code != http.StatusOK {
 		t.Errorf("viewer GET /v1/incidents expected 200, got %d", r.Code)

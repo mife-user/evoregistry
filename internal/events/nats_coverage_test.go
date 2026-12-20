@@ -3,7 +3,6 @@ package events
 import (
 	"bufio"
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -62,11 +61,18 @@ func startFakeNATSServer(t *testing.T) func(context.Context, string, string) (ne
 					if len(parts) < 4 {
 						continue
 					}
-					var totalN int
+					var hdrLen, totalN int
+					_, _ = fmt.Sscanf(parts[len(parts)-2], "%d", &hdrLen)
 					_, _ = fmt.Sscanf(parts[len(parts)-1], "%d", &totalN)
 					payload := make([]byte, totalN+2)
 					if _, err := io.ReadFull(br, payload); err != nil {
 						return
+					}
+					if hdrLen >= 0 && hdrLen <= totalN {
+						body := payload[hdrLen:totalN]
+						if lastSubSID != "" && (lastSubj == ">" || strings.HasSuffix(lastSubj, ".>") || lastSubj == parts[1]) {
+							_, _ = fmt.Fprintf(s, "MSG %s %s %d\r\n%s\r\n", parts[1], lastSubSID, len(body), body)
+						}
 					}
 				case strings.HasPrefix(line, "UNSUB "):
 					// no-op
@@ -90,7 +96,7 @@ func TestNATSBusPipeLifecycleAndErrorsCoverage(t *testing.T) {
 		URL:           "nats://fake-nats:4222",
 		SubjectPrefix: "evo.cov",
 		QueueGroup:    "workers",
-		DisableEcho:   true,
+		DisableEcho:   false,
 		MaxKeep:       10,
 		DialContext:   dial,
 	})
@@ -114,10 +120,10 @@ func TestNATSBusPipeLifecycleAndErrorsCoverage(t *testing.T) {
 			t.Errorf("expected event id %q, got %q", evt.ID, got.ID)
 		}
 	case <-time.After(2 * time.Second):
-		t.Log("echo skipped or delayed; checking RecentEvents")
+		t.Fatal("timed out waiting for echoed NATS event")
 	}
-	if recent := bus.RecentEvents(5); recent == nil {
-		t.Error("expected non-nil RecentEvents")
+	if recent := bus.RecentEvents(5); len(recent) == 0 {
+		t.Error("expected non-empty RecentEvents")
 	}
 
 	// Publish after Close fails cleanly
@@ -127,5 +133,4 @@ func TestNATSBusPipeLifecycleAndErrorsCoverage(t *testing.T) {
 	if err := bus.Publish(context.Background(), evt); err == nil {
 		t.Error("expected error publishing on closed NATSBus")
 	}
-	_ = errors.New("ok")
 }

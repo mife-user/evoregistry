@@ -91,6 +91,9 @@ func TestWebhookBusPublishRetryAndServeHTTPCoverage(t *testing.T) {
 	if err := bus.Publish(context.Background(), evt2); err == nil {
 		t.Fatal("expected error on 400 webhook response")
 	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("expected 4xx not to retry (1 call), got %d", got)
+	}
 
 	// ServeHTTP matrix: bad method, bad JSON, missing sig, valid sig, replay ignored
 	serve := func(method, body, ts, sig string) *httptest.ResponseRecorder {
@@ -114,18 +117,20 @@ func TestWebhookBusPublishRetryAndServeHTTPCoverage(t *testing.T) {
 	nowTS := strconv.FormatInt(time.Now().UTC().Unix(), 10)
 	goodBody := `{"id":"evt-in-1","type":"io.evoregistry.test","source":"peer","subject":"s"}`
 	goodSig := signWebhook("wb-secret-1", nowTS, []byte(goodBody))
-	if r := serve(http.MethodPost, goodBody, nowTS, goodSig); r.Code != http.StatusAccepted && r.Code != http.StatusOK {
-		t.Errorf("valid ingest expected 200/202, got %d (%s)", r.Code, r.Body.String())
+	if r := serve(http.MethodPost, goodBody, nowTS, goodSig); r.Code != http.StatusAccepted {
+		t.Errorf("valid ingest expected 202, got %d (%s)", r.Code, r.Body.String())
 	}
-	// Replay of same event id -> ignored gracefully (200/202)
-	if r := serve(http.MethodPost, goodBody, nowTS, goodSig); r.Code != http.StatusAccepted && r.Code != http.StatusOK {
-		t.Errorf("replay ingest expected 200/202, got %d", r.Code)
+	// Replay of same event id -> ignored gracefully (200 duplicate_ignored)
+	if r := serve(http.MethodPost, goodBody, nowTS, goodSig); r.Code != http.StatusOK {
+		t.Errorf("replay ingest expected 200, got %d", r.Code)
 	}
 	// NodeID, RemoveEndpoint, RecentEvents, auto node ID
 	if bus.NodeID() != "node-wb-1" {
 		t.Errorf("unexpected NodeID: %q", bus.NodeID())
 	}
-	_ = bus.RecentEvents(5)
+	if len(bus.RecentEvents(5)) == 0 {
+		t.Error("expected non-empty RecentEvents")
+	}
 	bus.RemoveEndpoint("https://peer.example.com/ingest")
 	bus.RemoveEndpoint("https://missing.example.com/ingest")
 	autoBus, err := NewWebhookBus(WebhookConfig{})

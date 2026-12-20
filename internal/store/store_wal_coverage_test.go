@@ -47,7 +47,7 @@ func TestMemoryAndEmbeddedEdgeErrorsAndRecoveryCoverage(t *testing.T) {
 		t.Error("expected negative version error on PutEvolutionRunCAS")
 	}
 	if _, err := m.UpdateArtifactState("missing", model.ArtifactActive, nil, nil); err == nil {
-		t.Log("UpdateArtifactState missing rejected as expected")
+		t.Fatal("expected error updating missing artifact")
 	}
 
 	// EmbeddedStore: corrupt delta tail recovery + auto compaction + CAS
@@ -68,20 +68,37 @@ func TestMemoryAndEmbeddedEdgeErrorsAndRecoveryCoverage(t *testing.T) {
 	if err := e.Close(); err != nil {
 		t.Fatal(err)
 	}
-	// Append corrupt line to delta.jsonl -> reopen handles gracefully or errors deterministically
-	deltaPath := filepath.Join(dir, "delta.jsonl")
-	if f, err := os.OpenFile(deltaPath, os.O_APPEND|os.O_WRONLY, 0o600); err == nil {
-		_, _ = f.WriteString("{corrupt\n")
+	// Append corrupt line to delta.wal -> reopen truncates corrupt tail cleanly
+	deltaPath := filepath.Join(dir, embeddedDeltaFile)
+	f, err := os.OpenFile(deltaPath, os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatalf("open %s failed: %v", deltaPath, err)
+	}
+	if _, err := f.WriteString("{corrupt\n"); err != nil {
 		_ = f.Close()
+		t.Fatalf("write corrupt tail failed: %v", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("close %s failed: %v", deltaPath, err)
 	}
 	e2, err := NewEmbeddedStore(EmbeddedConfig{DataDir: dir, DisableFsync: true})
-	if err == nil {
-		_ = e2.Close()
+	if err != nil {
+		t.Fatalf("reopen EmbeddedStore after corrupt tail failed: %v", err)
 	}
-	// MemoryWALStore WAL corrupt line check
-	walPath := filepath.Join(t.TempDir(), "bad.jsonl")
-	_ = os.WriteFile(walPath, []byte("{bad-json\n"), 0o600)
-	if _, err := NewMemoryWALStore(walPath); err == nil {
-		t.Log("MemoryWALStore tolerated corrupt WAL line")
+	defer func() { _ = e2.Close() }()
+	// MemoryWALStore WAL corrupt trailing line truncates cleanly; mid-file corruption fails
+	walPath := filepath.Join(t.TempDir(), "bad_tail.jsonl")
+	if err := os.WriteFile(walPath, []byte("{bad-json\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewMemoryWALStore(walPath); err != nil {
+		t.Fatalf("expected single trailing corrupt WAL line recovered cleanly, got %v", err)
+	}
+	midWalPath := filepath.Join(t.TempDir(), "bad_mid.jsonl")
+	if err := os.WriteFile(midWalPath, []byte("{bad-json\n{also-bad\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewMemoryWALStore(midWalPath); err == nil {
+		t.Fatal("expected NewMemoryWALStore to reject mid-file corrupt WAL JSON")
 	}
 }

@@ -236,12 +236,17 @@ func TestPolicyEngineThrottleDedupeLiveDeliveryAndCallbacksCoverage(t *testing.T
 		}
 	}
 	eng.registerCallbackLocked(CallbackRecord{DeliveryID: "live-new", Status: callbackStatusPending, CreatedAt: now, ExpiresAt: now.Add(time.Hour)}, now)
+	if len(eng.callbacks) > maxPendingCallbacks {
+		t.Errorf("expected callbacks evicted to <= %d, got %d", maxPendingCallbacks, len(eng.callbacks))
+	}
 	eng.mu.Unlock()
-	if got := truncateRunes("hello world", 5); got != "hello..." && got != "hello" {
-		t.Logf("truncateRunes ascii = %q", got)
+	if got := truncateRunes("hello world", 5); !strings.HasPrefix(got, "hello") {
+		t.Errorf("unexpected truncateRunes ascii = %q", got)
 	}
 	if got := truncateRunes("你好世界测试", 3); got == "" {
 		t.Error("expected non-empty rune truncation")
 	}
-	_ = truncateRunes("short", 100)
+	if got := truncateRunes("short", 100); got != "short" {
+		t.Errorf("expected short string unchanged, got %q", got)
+	}
 }

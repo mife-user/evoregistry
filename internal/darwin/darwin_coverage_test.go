@@ -74,12 +74,20 @@ func TestMemoryLockerAndWorkerEdgeCasesCoverage(t *testing.T) {
 	}
 
 	// Worker auto-heal disabled & LLM error & budget exceeded & Close
-	st, _ := store.NewMemoryWALStore("")
+	st, err := store.NewMemoryWALStore("")
+	if err != nil {
+		t.Fatal(err)
+	}
 	bus := events.NewMemoryBus(32)
 	led := ledger.NewService(st, bus)
 	rt := alias.NewRouter(st, bus)
 	prov := &stubLLM{err: errors.New("llm timeout")}
 	w := NewWorker(prov, st, led, rt, bus)
+	defer func() {
+		if err := w.Close(); err != nil {
+			t.Errorf("Worker.Close failed: %v", err)
+		}
+	}()
 	w.SetLockTTL(50 * time.Millisecond)
 	w.SetLockTTL(0)
 	w.SetMaxAttempts(2)
@@ -129,9 +137,6 @@ func TestMemoryLockerAndWorkerEdgeCasesCoverage(t *testing.T) {
 	bg := NewBudgetGuard(BudgetConfig{MaxTokensPerHour: 100, MaxTokensPerToolPerHour: 50})
 	w.SetBudgetGuard(bg)
 	_ = w.BudgetSnapshot()
-	if err := w.Close(); err != nil {
-		t.Fatalf("Worker.Close failed: %v", err)
-	}
 	// Check PostgresAdvisoryLocker nil guard
 	if _, err := NewPostgresAdvisoryLocker(nil); err == nil {
 		t.Fatal("expected error for nil *sql.DB")

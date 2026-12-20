@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -589,20 +590,29 @@ func (s *EmbeddedStore) commitDeltaLocked(records ...walRecord) error {
 	// 确保写失败后绝不复用 seq，且非 I/O 错误不浪费 seq。
 	s.seq = nextSeq
 	rollback := func(cause error) error {
-		cErr := f.Close()
-		tErr := os.Truncate(s.deltaPath, origSize)
-		var syncErr error
-		if tErr == nil && !s.cfg.DisableFsync {
-			if sf, oErr := os.OpenFile(s.deltaPath, os.O_RDWR, 0o644); oErr == nil {
-				syncErr = sf.Sync()
-				if scErr := sf.Close(); syncErr == nil {
-					syncErr = scErr
+		var cErr, tErr, syncErr error
+		if runtime.GOOS == "windows" {
+			// Windows rejects Truncate on O_APPEND handles; close first, then truncate & reopen-sync.
+			cErr = f.Close()
+			tErr = os.Truncate(s.deltaPath, origSize)
+			if tErr == nil && !s.cfg.DisableFsync {
+				if sf, oErr := os.OpenFile(s.deltaPath, os.O_RDWR, 0o600); oErr == nil {
+					syncErr = sf.Sync()
+					if scErr := sf.Close(); syncErr == nil {
+						syncErr = scErr
+					}
+				} else {
+					syncErr = oErr
 				}
-			} else {
-				syncErr = oErr
 			}
+		} else {
+			tErr = f.Truncate(origSize)
+			if tErr == nil && !s.cfg.DisableFsync {
+				syncErr = f.Sync()
+			}
+			cErr = f.Close()
 		}
-		if tErr != nil || syncErr != nil {
+		if cErr != nil || tErr != nil || syncErr != nil {
 			s.tainted = true
 		}
 		return errors.Join(cause, tErr, syncErr, cErr)

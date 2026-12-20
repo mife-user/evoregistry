@@ -23,7 +23,7 @@ func TestAuditLogPersistenceTamperExportAndFiltersCoverage(t *testing.T) {
 		ActorID:    "alice",
 		ActorRoles: []Role{RoleDeveloper},
 		Action:     "artifact.submit",
-		Resource:   "sha256:a1",
+		Resource:   "=CMD|' /C calc'!A0",
 		Outcome:    "allowed",
 		Details:    map[string]any{"formula": "=CMD|' /C calc'!A0"},
 	}); err != nil {
@@ -57,8 +57,8 @@ func TestAuditLogPersistenceTamperExportAndFiltersCoverage(t *testing.T) {
 	if err != nil || csvRec.Count != 2 || !csvRec.Verified {
 		t.Fatalf("ExportCSV failed: rec=%+v err=%v", csvRec, err)
 	}
-	if !strings.Contains(csvBuf.String(), "'=CMD") && !strings.Contains(csvBuf.String(), "CMD") {
-		t.Errorf("unexpected CSV output: %s", csvBuf.String())
+	if !strings.Contains(csvBuf.String(), "'=CMD") {
+		t.Errorf("expected CSV formula neutralization prefix '=CMD, got: %s", csvBuf.String())
 	}
 	ndRec, err := al.ExportNDJSON(&ndBuf, AuditFilter{Namespace: "ns1"})
 	if err != nil || ndRec.Count != 1 {
@@ -83,12 +83,18 @@ func TestAuditLogPersistenceTamperExportAndFiltersCoverage(t *testing.T) {
 	}
 	_ = al2.Close()
 
-	// Tamper file -> reload detects broken hash chain
-	raw, _ := os.ReadFile(logPath)
+	// Tamper file -> reload rejects broken hash chain
+	raw, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatalf("read audit log failed: %v", err)
+	}
 	tampered := strings.Replace(string(raw), "allowed", "tampered", 1)
-	_ = os.WriteFile(logPath, []byte(tampered), 0o600)
-	if _, err := NewAuditLog(logPath, 50); err == nil {
-		t.Log("NewAuditLog loaded tampered file; verifying VerifyChain rejects it")
+	if err := os.WriteFile(logPath, []byte(tampered), 0o600); err != nil {
+		t.Fatalf("write tampered audit log failed: %v", err)
+	}
+	if alBad, err := NewAuditLog(logPath, 50); err == nil {
+		_ = alBad.Close()
+		t.Fatal("expected NewAuditLog to reject tampered audit hash chain")
 	}
 
 	// VerifyChain on valid & tampered slices + computeAuditHash

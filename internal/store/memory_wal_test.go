@@ -457,6 +457,7 @@ func TestMemoryWALFencedOutboxAndCloneHardening(t *testing.T) {
 	}
 	clk := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
 	st.SetClock(func() time.Time { return clk })
+	defer st.SetClock(nil)
 	if err := st.PutArtifactWithOutboxClaim(ArtifactRecord{Artifact: art, State: model.ArtifactDraft}, &evt, "owner-a", 80*time.Millisecond); err != nil {
 		t.Fatalf("PutArtifactWithOutboxClaim: %v", err)
 	}
@@ -471,7 +472,6 @@ func TestMemoryWALFencedOutboxAndCloneHardening(t *testing.T) {
 	if !st.TryClaimOutboxOwned(evt.ID, "owner-b", time.Second) {
 		t.Fatal("owner-b should acquire expired lease")
 	}
-	st.SetClock(nil)
 	st.ReleaseOutboxClaimOwned(evt.ID, "owner-a")
 	if st.TryClaimOutboxOwned(evt.ID, "owner-a", time.Second) {
 		t.Fatal("stale owner-a must not release owner-b lease")

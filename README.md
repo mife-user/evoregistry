@@ -29,7 +29,7 @@
 - [x] **Phase 2 (`v0.2.0`)**：纯 Go MIT 零依赖 6+1 关系型 DDL/`SQLStore`/崩溃安全 `EmbeddedStore`、YAML 1.2 子集解析器、Transactional Outbox 中继、JSON Schema Draft 2020-12 校验器、Tier 1 `ContainerDriver`、Skill DAG 编排与 MCP SSE/Streamable HTTP —— **`✅ 已完成 (100%, 6/6)`**
 - [x] **Phase 3 (`v0.3.0`)**：PG v3 线协议与 NATS/Webhook 分布式事件总线、六微服务 HTTP/Webhook RPC 拆分布署、Postgres Advisory Lock / RESP2 Redis Redlock 与 `BudgetGuard`、跨重启脱敏 VCR 与审批/解封流、零外链单文件控制台 Diff/DAG 升级 —— **`✅ 已完成 (100%, 5/5)`**
 - [x] **Phase 4 (`v1.0.0` GA)**：Tier 2 Firecracker/Wasmtime MicroVM、企业 BYO Webhook 双向验签与官方插件、多租户 Namespace + 五角色 RBAC 与哈希链审计、OpenTelemetry Metrics/Traces、Helm Chart / Release 流水线与混沌工程 SLO 基准 —— **`✅ 已完成 (100%, 5/5)`**
-- [-] **MySQL 级安全审查与加固（Wave 1–4）**：Wave 1–3 已 100% 闭环；Wave 4 加固 `Dockerfile`（三阶段 digest 固定、UID `65532`）、Helm 按组件 `NetworkPolicy`、CI SHA 锁定与 Trivy 扫描、7 大原生 Go Fuzz 目标已闭环，时钟/故障注入、覆盖率冲刺与文档收口推进中 —— **`🚧 收尾中`**
+- [x] **MySQL 级安全审查与加固（Wave 1–4）**：`H1-01 ~ H4-06` 全部闭环（零信任鉴权/RBAC、PG Wire/SSRF/沙盒/AST、持久性与并发状态机、三阶段 digest 固定 `Dockerfile`、Helm 按组件 `NetworkPolicy`、CI SHA 锁定与 Trivy 扫描、7 大原生 Go Fuzz 目标、可控时钟/故障注入、真实子进程混沌回归及 `80.1%` / `80.08%` 全量语句覆盖率） —— **`✅ 已完成 (100%)`**
 
 ---
 

@@ -305,9 +305,9 @@ flowchart TB
 
 ### Wave 4：云原生部署闭环、MySQL 级 Fuzzing / 故障注入测试与文档同步
 
-- [ ] **H4-01** `⏳ 待启动`：加固 `Dockerfile`（默认非 `--dev` 安全启动、固定基础镜像 `@sha256` digest、对齐 UID `65532`、注入构建 `VERSION`、分离执行器与控制面最小镜像选项）（解决 `P0-16`）
-- [ ] **H4-02** `⏳ 待启动`：重构 Helm 模板（按组件拆分严格 `NetworkPolicy` 补齐 `to:` 选择器、为 `runtime`/`telemetry` 建 Service 并在 `core` 接线、注入 `adminTokenKey` 与 LLM Secret、挂载 `/data`、清理幽灵配置与更新 `docker-compose.yml` 内部隔离网络）（解决 `P0-16`, `P2-13`）
-- [ ] **H4-03** `⏳ 待启动`：`.github/workflows/release.yml` 第三方 Action 锁定完整 Commit SHA、修复 `dist-helm/SHA256SUMS` 漏传、补充 `govulncheck` / 镜像扫描步骤（解决 `P1-24`）
+- [-] **H4-01** `🚧 进行中`：加固 `Dockerfile`（默认非 `--dev` 安全启动、固定基础镜像 `@sha256` digest、对齐 UID `65532`、注入构建 `VERSION`、分离执行器与控制面最小镜像选项）（解决 `P0-16`）
+- [-] **H4-02** `🚧 进行中`：重构 Helm 模板（按组件拆分严格 `NetworkPolicy` 补齐 `to:` 选择器、为 `runtime`/`telemetry` 建 Service 并在 `core` 接线、注入 `adminTokenKey` 与 LLM Secret、挂载 `/data`、清理幽灵配置与更新 `docker-compose.yml` 内部隔离网络）（解决 `P0-16`, `P2-13`）
+- [-] **H4-03** `🚧 进行中`：`.github/workflows/release.yml` 第三方 Action 锁定完整 Commit SHA、修复 `dist-helm/SHA256SUMS` 漏传、补充 `govulncheck` / 镜像扫描步骤（解决 `P1-24`）
 - [ ] **H4-04** `⏳ 待启动`：新增纯 Go 原生 **Fuzzing 测试套件**（6 大目标：`FuzzPGWireDecode`、`FuzzParseYAML`、`FuzzSchemaValidate`、`FuzzCanonicalJSON`、`FuzzEgressParse`、`FuzzRESPAndNATSLine`），每个目标均验证零 Panic、零 OOM、有界耗时（解决 1.3 节差距）
 - [ ] **H4-05** `⏳ 待启动`：为 `SQLStore`/`EmbeddedStore` 注入可控时钟消除全仓脆弱 `time.Sleep`，使用通道屏障替代 `mcp/server_test.go:579` 竞态 sleep；优化 `TestSubprocessModeMCPAndSandboxExecution` 满载超时容限；新增 `ENOSPC`/短写故障注入单测与真实子进程故障自愈混沌回归测试；补充 `cmd/evoregistry`、`telemetry`、`alias`、`cluster` 单测将全局覆盖率提升至 **`>= 80%`**（解决 1.2/1.3 节差距）
 - [ ] **H4-06** `⏳ 待启动`：同步更新 [README.md](file:///D:/vscode/AI/Evoregistry/README.md)（v1.0+ 状态与完整目录树）、[roadmap.md](file:///D:/vscode/AI/Evoregistry/docs/roadmap.md)、[chaos_slo_report.md](file:///D:/vscode/AI/Evoregistry/docs/chaos_slo_report.md)（区分桩基准与真实 KVM 基准口径）及 [Makefile](file:///D:/vscode/AI/Evoregistry/Makefile) Windows `.exe`/清理兼容（解决 `P2-10`, `P2-12`, `P2-14`）

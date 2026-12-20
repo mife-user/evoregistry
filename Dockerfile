@@ -1,5 +1,10 @@
-# EvoRegistry v4.0 — 纯 Go 零第三方依赖多阶段静态镜像构建
-FROM golang:1.24-alpine AS builder
+# EvoRegistry v4.0 — 纯 Go 零第三方依赖三阶段加固镜像构建
+# 1. builder: 静态编译并注入 VERSION
+FROM golang:1.24.0-alpine3.21@sha256:2d40d4fc278dad38be0777d5e2a88a2c6dee51b0b29c97a764fc6c6a11ca893c AS builder
+
+ARG VERSION=1.0.0
+ARG TARGETOS=linux
+ARG TARGETARCH=amd64
 
 WORKDIR /src
 COPY go.mod ./
@@ -9,16 +14,37 @@ COPY pkg ./pkg
 COPY web ./web
 COPY configs ./configs
 
-RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/evoregistry ./cmd/evoregistry
+RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w -X github.com/evoregistry/evoregistry/internal/app.Version=${VERSION}" -o /out/evoregistry ./cmd/evoregistry \
+    && mkdir -p /out-data/embedded \
+    && chown -R 65532:65532 /out-data
 
-FROM alpine:3.21
-RUN apk add --no-cache ca-certificates python3 nodejs && adduser -D -u 10001 evoregistry \
-    && mkdir -p /data/embedded && chown -R evoregistry:evoregistry /data
+# 2. control-plane: 最小零解释器 Distroless 镜像（适用于 core / telemetry / worker）
+FROM gcr.io/distroless/static-debian12:nonroot@sha256:afa5c872c891853ca7fcf1f12c3edb23f7eeef36189728842dd51042ff57f7ab AS control-plane
+
+WORKDIR /app
+COPY --from=builder /out/evoregistry /usr/local/bin/evoregistry
+COPY --from=builder --chown=65532:65532 /out-data /data
+COPY configs /app/configs
+
+USER 65532:65532
+EXPOSE 8080
+ENTRYPOINT ["/usr/local/bin/evoregistry"]
+CMD ["server", "--config", "/app/configs/config.prod.yaml", "--addr", "0.0.0.0:8080"]
+
+# 3. runtime: 默认最终目标，包含 python3 与 nodejs（适用于 gateway / runtime / sandbox / All-in-One）
+FROM alpine:3.21.3@sha256:a8560b36e8b8210634f77d9f7f9efd7ffa463e380b75e2e74aff4511df3ef88c AS runtime
+
+RUN apk add --no-cache ca-certificates python3 nodejs \
+    && addgroup -g 65532 -S evoregistry \
+    && adduser -D -S -u 65532 -G evoregistry evoregistry \
+    && mkdir -p /data/embedded \
+    && chown -R 65532:65532 /data
+
 WORKDIR /app
 COPY --from=builder /out/evoregistry /usr/local/bin/evoregistry
 COPY configs /app/configs
 
-USER evoregistry
+USER 65532:65532
 EXPOSE 8080
 ENTRYPOINT ["/usr/local/bin/evoregistry"]
-CMD ["server", "--dev", "--addr", "0.0.0.0:8080"]
+CMD ["server", "--config", "/app/configs/config.prod.yaml", "--addr", "0.0.0.0:8080"]

@@ -92,8 +92,8 @@ func registerRuntimeFlags(fs *flag.FlagSet) *runtimeFlagSet {
 		natsURL:            fs.String("nats-url", "", "NATS 服务地址（如 nats://127.0.0.1:4222）"),
 		natsStream:         fs.String("nats-stream", "EVOREGISTRY_EVENTS", "NATS JetStream 流名称"),
 		webhookEndpoints:   fs.String("webhook-endpoints", "", "逗号分隔的远端 Webhook 事件接收端点 URL"),
-		webhookSecret:      fs.String("webhook-secret", "", "Webhook 事件总线 HMAC-SHA256 签名密钥"),
-		adminToken:         fs.String("admin-token", "", "可选控制面写接口 Bearer 鉴权令牌"),
+		webhookSecret:      fs.String("webhook-secret", "", "Webhook 事件总线 HMAC-SHA256 签名密钥（推荐优先使用环境变量 EVOREGISTRY_WEBHOOK_SECRET 避免 cmdline 泄露）"),
+		adminToken:         fs.String("admin-token", "", "控制面写接口 Bearer 鉴权令牌（推荐优先使用环境变量 EVOREGISTRY_ADMIN_TOKEN 避免 cmdline 泄露）"),
 		executorMode:        fs.String("executor", "mock", "工具执行驱动模式：mock（演示模拟）、subprocess（Tier 0 子进程）、container（Tier 1 容器沙盒）或 microvm（Tier 2 Firecracker/Wasmtime 沙盒）"),
 		containerEngine:     fs.String("container-engine", "auto", "Tier 1 容器引擎：auto | docker | podman"),
 		containerNetwork:    fs.String("container-network", "", "Tier 1 容器隔离网络名称（留空使用引擎默认网络，无白名单自动强制 --network=none）"),
@@ -226,6 +226,12 @@ func resolveConfigFromFlags(fs *flag.FlagSet, rf *runtimeFlagSet) (config.Config
 	}
 	if setFlags["llm-base-url"] {
 		cfg.LLMBaseURL = *rf.llmBaseURL
+	}
+	if !setFlags["admin-token"] && strings.TrimSpace(cfg.AdminToken) == "" {
+		cfg.AdminToken = strings.TrimSpace(os.Getenv("EVOREGISTRY_ADMIN_TOKEN"))
+	}
+	if !setFlags["webhook-secret"] && strings.TrimSpace(cfg.EventBusWebhookSecret) == "" {
+		cfg.EventBusWebhookSecret = strings.TrimSpace(os.Getenv("EVOREGISTRY_WEBHOOK_SECRET"))
 	}
 	return cfg, setFlags, nil
 }
@@ -375,8 +381,8 @@ func runSplitComponent(component string, args []string) {
 		slog.Error("加载微服务配置失败", "component", component, "error", err)
 		os.Exit(1)
 	}
-	if strings.TrimSpace(*rf.webhookSecret) == "" {
-		cfg.EventBusWebhookSecret = os.Getenv("EVOREGISTRY_WEBHOOK_SECRET")
+	if *rf.configPath == "" {
+		cfg.Mode = "production"
 	}
 
 	var sharedBus events.EventBus

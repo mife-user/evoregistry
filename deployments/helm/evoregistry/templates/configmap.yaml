@@ -10,16 +10,16 @@ data:
     server:
       addr: "0.0.0.0:{{ .Values.service.port }}"
       enable_console: false
+    auth:
+      admin_token: "${EVOREGISTRY_ADMIN_TOKEN}"
     storage:
       driver: {{ .Values.storage.driver | quote }}
       dsn: "${EVOREGISTRY_PG_DSN}"
+      data_dir: {{ .Values.storage.dataDir | quote }}
     event_bus:
       driver: {{ .Values.eventBus.driver | quote }}
       url: {{ .Values.eventBus.url | quote }}
       stream: {{ .Values.eventBus.stream | quote }}
-    sandbox:
-      driver: {{ .Values.sandbox.driver | quote }}
-      microvm_backend: {{ .Values.sandbox.microvmBackend | quote }}
     observability:
       service_name: {{ .Values.observability.serviceName | quote }}
       otlp_traces_endpoint: {{ .Values.observability.otlpTracesEndpoint | quote }}

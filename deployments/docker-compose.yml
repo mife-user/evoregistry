@@ -1,12 +1,17 @@
-# EvoRegistry v4.0 四平面六服务容器化部署清单（单一镜像，按子命令拆分独立扩缩容）
+# EvoRegistry — 四平面六服务容器化部署清单（单一加固镜像，按子命令拆分独立扩缩容与网络隔离）
 services:
   core:
     build:
       context: ..
       dockerfile: Dockerfile
-    image: evoregistry:v4.0
+      target: runtime
+      args:
+        VERSION: "1.0.0"
+    image: evoregistry:1.0.0
     command:
       - "core"
+      - "--config"
+      - "/etc/evoregistry/config.yaml"
       - "--addr"
       - ":8080"
       - "--storage"
@@ -15,6 +20,8 @@ services:
       - "${EVOREGISTRY_PG_DSN:-}"
       - "--data-dir"
       - "/data/embedded"
+      - "--event-bus"
+      - "${EVOREGISTRY_EVENT_BUS:-memory}"
       - "--runtime-url"
       - "http://runtime-pool:8080"
       - "--telemetry-url"
@@ -23,9 +30,23 @@ services:
       - "127.0.0.1:8080:8080" # Control API & MCP Gateway
     volumes:
       - core_data:/data
+      - ../configs/config.prod.yaml:/etc/evoregistry/config.yaml:ro
+    tmpfs:
+      - /tmp
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - internal_net
+      - edge_net
     environment:
+      - EVOREGISTRY_ADMIN_TOKEN=${EVOREGISTRY_ADMIN_TOKEN:?EVOREGISTRY_ADMIN_TOKEN must be set}
       - EVOREGISTRY_INTERNAL_TOKEN=${EVOREGISTRY_INTERNAL_TOKEN:?EVOREGISTRY_INTERNAL_TOKEN must be set}
       - EVOREGISTRY_WEBHOOK_SECRET=${EVOREGISTRY_WEBHOOK_SECRET:?EVOREGISTRY_WEBHOOK_SECRET must be set}
+      - EVOREGISTRY_PG_DSN=${EVOREGISTRY_PG_DSN:-}
+      - EVOREGISTRY_NATS_URL=${EVOREGISTRY_NATS_URL:-}
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/v1/health"]
       interval: 10s
@@ -37,15 +58,32 @@ services:
     build:
       context: ..
       dockerfile: Dockerfile
-    image: evoregistry:v4.0
+      target: runtime
+      args:
+        VERSION: "1.0.0"
+    image: evoregistry:1.0.0
+    depends_on:
+      core:
+        condition: service_healthy
     command:
       - "runtime"
       - "--addr"
       - ":8080"
+      - "--target-core"
+      - "http://core:8080"
       - "--executor"
       - "${EVOREGISTRY_EXECUTOR:-subprocess}"
       - "--egress-addr"
       - "0.0.0.0:18081"
+    tmpfs:
+      - /tmp
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - internal_net
     environment:
       - EVOREGISTRY_INTERNAL_TOKEN=${EVOREGISTRY_INTERNAL_TOKEN:?EVOREGISTRY_INTERNAL_TOKEN must be set}
     healthcheck:
@@ -59,7 +97,10 @@ services:
     build:
       context: ..
       dockerfile: Dockerfile
-    image: evoregistry:v4.0
+      target: runtime
+      args:
+        VERSION: "1.0.0"
+    image: evoregistry:1.0.0
     depends_on:
       core:
         condition: service_healthy
@@ -71,6 +112,15 @@ services:
       - "http://core:8080"
       - "--advertise-url"
       - "http://gateway:8080/v1/events/ingest"
+    tmpfs:
+      - /tmp
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - internal_net
     environment:
       - EVOREGISTRY_INTERNAL_TOKEN=${EVOREGISTRY_INTERNAL_TOKEN:?EVOREGISTRY_INTERNAL_TOKEN must be set}
       - EVOREGISTRY_WEBHOOK_SECRET=${EVOREGISTRY_WEBHOOK_SECRET:?EVOREGISTRY_WEBHOOK_SECRET must be set}
@@ -80,7 +130,10 @@ services:
     build:
       context: ..
       dockerfile: Dockerfile
-    image: evoregistry:v4.0
+      target: runtime
+      args:
+        VERSION: "1.0.0"
+    image: evoregistry:1.0.0
     depends_on:
       core:
         condition: service_healthy
@@ -94,6 +147,15 @@ services:
       - "http://core:8080"
       - "--advertise-url"
       - "http://sandbox-runner:8080/v1/events/ingest"
+    tmpfs:
+      - /tmp
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - internal_net
     environment:
       - EVOREGISTRY_INTERNAL_TOKEN=${EVOREGISTRY_INTERNAL_TOKEN:?EVOREGISTRY_INTERNAL_TOKEN must be set}
       - EVOREGISTRY_WEBHOOK_SECRET=${EVOREGISTRY_WEBHOOK_SECRET:?EVOREGISTRY_WEBHOOK_SECRET must be set}
@@ -103,7 +165,10 @@ services:
     build:
       context: ..
       dockerfile: Dockerfile
-    image: evoregistry:v4.0
+      target: runtime
+      args:
+        VERSION: "1.0.0"
+    image: evoregistry:1.0.0
     depends_on:
       core:
         condition: service_healthy
@@ -116,6 +181,15 @@ services:
       - "--advertise-url"
       - "http://telemetry:8080/v1/events/ingest"
       - "--redact-pii=true"
+    tmpfs:
+      - /tmp
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - internal_net
     environment:
       - EVOREGISTRY_INTERNAL_TOKEN=${EVOREGISTRY_INTERNAL_TOKEN:?EVOREGISTRY_INTERNAL_TOKEN must be set}
       - EVOREGISTRY_WEBHOOK_SECRET=${EVOREGISTRY_WEBHOOK_SECRET:?EVOREGISTRY_WEBHOOK_SECRET must be set}
@@ -125,7 +199,10 @@ services:
     build:
       context: ..
       dockerfile: Dockerfile
-    image: evoregistry:v4.0
+      target: runtime
+      args:
+        VERSION: "1.0.0"
+    image: evoregistry:1.0.0
     depends_on:
       core:
         condition: service_healthy
@@ -141,11 +218,29 @@ services:
       - "http://darwin-worker:8080/v1/events/ingest"
       - "--llm-provider"
       - "${EVOREGISTRY_LLM_PROVIDER:-deterministic_local}"
+    tmpfs:
+      - /tmp
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - internal_net
+      - edge_net
     environment:
       - EVOREGISTRY_INTERNAL_TOKEN=${EVOREGISTRY_INTERNAL_TOKEN:?EVOREGISTRY_INTERNAL_TOKEN must be set}
       - EVOREGISTRY_WEBHOOK_SECRET=${EVOREGISTRY_WEBHOOK_SECRET:?EVOREGISTRY_WEBHOOK_SECRET must be set}
-      - EVOREGISTRY_LLM_API_KEY=${EVOREGISTRY_LLM_API_KEY:-}
+      - OPENAI_API_KEY=${OPENAI_API_KEY:-}
+      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
     restart: unless-stopped
+
+networks:
+  internal_net:
+    driver: bridge
+    internal: true
+  edge_net:
+    driver: bridge
 
 volumes:
   core_data:

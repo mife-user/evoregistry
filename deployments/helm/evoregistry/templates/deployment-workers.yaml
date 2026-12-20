@@ -1,12 +1,23 @@
 {{- $fullname := include "evoregistry.fullname" . -}}
 {{- $coreURL := printf "http://%s:%v" $fullname .Values.service.port -}}
 {{- $ebArgs := list "--event-bus" .Values.eventBus.driver "--nats-url" .Values.eventBus.url "--nats-stream" .Values.eventBus.stream -}}
+{{- $cpRepo := default .Values.image.repository .Values.controlPlaneImage.repository -}}
+{{- $cpTag := default .Values.image.tag .Values.controlPlaneImage.tag -}}
+{{- $rtArgs := list "runtime" "--addr" (printf "0.0.0.0:%v" .Values.service.port) "--target-core" $coreURL "--executor" .Values.workers.runtime.executor "--egress-addr" .Values.workers.runtime.egressAddr -}}
+{{- $sbArgs := concat (list "sandbox" "--addr" (printf "0.0.0.0:%v" .Values.service.port) "--target-core" $coreURL "--driver" .Values.workers.sandbox.driver "--microvm-backend" .Values.workers.sandbox.microvmBackend) $ebArgs -}}
+{{- $wkArgs := concat (list "worker" "--addr" (printf "0.0.0.0:%v" .Values.service.port) "--target-core" $coreURL "--max-attempts" (printf "%v" .Values.workers.darwinWorker.maxAttempts) "--llm-provider" .Values.llm.provider) $ebArgs -}}
+{{- if .Values.llm.model }}
+{{- $wkArgs = concat $wkArgs (list "--llm-model" .Values.llm.model) -}}
+{{- end }}
+{{- if .Values.llm.baseUrl }}
+{{- $wkArgs = concat $wkArgs (list "--llm-base-url" .Values.llm.baseUrl) -}}
+{{- end }}
 {{- $workerList := list
-  (dict "name" "runtime" "enabled" .Values.workers.runtime.enabled "replicas" .Values.workers.runtime.replicaCount "args" (concat (list "runtime" "--addr" (printf "0.0.0.0:%v" .Values.service.port) "--executor" .Values.workers.runtime.executor) $ebArgs))
-  (dict "name" "gateway" "enabled" .Values.workers.gateway.enabled "replicas" .Values.workers.gateway.replicaCount "args" (concat (list "gateway" "--addr" (printf "0.0.0.0:%v" .Values.service.port) "--target-core" $coreURL) $ebArgs))
-  (dict "name" "sandbox" "enabled" .Values.workers.sandbox.enabled "replicas" .Values.workers.sandbox.replicaCount "args" (concat (list "sandbox" "--addr" (printf "0.0.0.0:%v" .Values.service.port) "--target-core" $coreURL "--driver" .Values.workers.sandbox.driver) $ebArgs))
-  (dict "name" "telemetry" "enabled" .Values.workers.telemetry.enabled "replicas" .Values.workers.telemetry.replicaCount "args" (concat (list "telemetry" "--addr" (printf "0.0.0.0:%v" .Values.service.port) "--target-core" $coreURL) $ebArgs))
-  (dict "name" "worker" "enabled" .Values.workers.darwinWorker.enabled "replicas" .Values.workers.darwinWorker.replicaCount "args" (concat (list "worker" "--addr" (printf "0.0.0.0:%v" .Values.service.port) "--target-core" $coreURL "--max-attempts" (printf "%v" .Values.workers.darwinWorker.maxAttempts)) $ebArgs))
+  (dict "name" "runtime" "enabled" .Values.workers.runtime.enabled "replicas" .Values.workers.runtime.replicaCount "useControlPlaneImage" false "args" $rtArgs)
+  (dict "name" "gateway" "enabled" .Values.workers.gateway.enabled "replicas" .Values.workers.gateway.replicaCount "useControlPlaneImage" false "args" (concat (list "gateway" "--addr" (printf "0.0.0.0:%v" .Values.service.port) "--target-core" $coreURL) $ebArgs))
+  (dict "name" "sandbox" "enabled" .Values.workers.sandbox.enabled "replicas" .Values.workers.sandbox.replicaCount "useControlPlaneImage" false "args" $sbArgs)
+  (dict "name" "telemetry" "enabled" .Values.workers.telemetry.enabled "replicas" .Values.workers.telemetry.replicaCount "useControlPlaneImage" true "args" (concat (list "telemetry" "--addr" (printf "0.0.0.0:%v" .Values.service.port) "--target-core" $coreURL) $ebArgs))
+  (dict "name" "worker" "enabled" .Values.workers.darwinWorker.enabled "replicas" .Values.workers.darwinWorker.replicaCount "useControlPlaneImage" true "args" $wkArgs)
 -}}
 {{- range $w := $workerList }}
 {{- if $w.enabled }}
@@ -39,7 +50,11 @@ spec:
       {{- end }}
       containers:
         - name: {{ $w.name }}
+          {{- if $w.useControlPlaneImage }}
+          image: "{{ $cpRepo }}:{{ $cpTag }}"
+          {{- else }}
           image: "{{ $.Values.image.repository }}:{{ $.Values.image.tag }}"
+          {{- end }}
           imagePullPolicy: {{ $.Values.image.pullPolicy }}
           args:
             {{- toYaml $w.args | nindent 12 }}
@@ -58,6 +73,24 @@ spec:
                 secretKeyRef:
                   name: {{ $.Values.auth.existingSecret }}
                   key: {{ $.Values.auth.webhookSecretKey }}
+            {{- if eq $w.name "worker" }}
+            - name: OPENAI_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $.Values.llm.existingSecret }}
+                  key: {{ $.Values.llm.openaiApiKeyKey }}
+                  {{- if and (ne $.Values.llm.provider "openai") (ne $.Values.llm.provider "openai_compatible") }}
+                  optional: true
+                  {{- end }}
+            - name: ANTHROPIC_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $.Values.llm.existingSecret }}
+                  key: {{ $.Values.llm.anthropicApiKeyKey }}
+                  {{- if ne $.Values.llm.provider "anthropic" }}
+                  optional: true
+                  {{- end }}
+            {{- end }}
           livenessProbe:
             httpGet:
               path: /v1/health

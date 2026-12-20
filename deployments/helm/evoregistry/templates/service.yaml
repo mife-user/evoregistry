@@ -1,7 +1,8 @@
+{{- $fullname := include "evoregistry.fullname" . -}}
 apiVersion: v1
 kind: Service
 metadata:
-  name: {{ include "evoregistry.fullname" . }}
+  name: {{ $fullname }}
   labels:
     {{- include "evoregistry.labels" . | nindent 4 }}
     app.kubernetes.io/component: core
@@ -15,3 +16,43 @@ spec:
   selector:
     {{- include "evoregistry.selectorLabels" . | nindent 4 }}
     app.kubernetes.io/component: core
+{{- if .Values.workers.runtime.enabled }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $fullname }}-runtime
+  labels:
+    {{- include "evoregistry.labels" . | nindent 4 }}
+    app.kubernetes.io/component: runtime
+spec:
+  type: ClusterIP
+  ports:
+    - port: {{ .Values.service.port }}
+      targetPort: http
+      protocol: TCP
+      name: http
+  selector:
+    {{- include "evoregistry.selectorLabels" . | nindent 4 }}
+    app.kubernetes.io/component: runtime
+{{- end }}
+{{- if .Values.workers.telemetry.enabled }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $fullname }}-telemetry
+  labels:
+    {{- include "evoregistry.labels" . | nindent 4 }}
+    app.kubernetes.io/component: telemetry
+spec:
+  type: ClusterIP
+  ports:
+    - port: {{ .Values.service.port }}
+      targetPort: http
+      protocol: TCP
+      name: http
+  selector:
+    {{- include "evoregistry.selectorLabels" . | nindent 4 }}
+    app.kubernetes.io/component: telemetry
+{{- end }}

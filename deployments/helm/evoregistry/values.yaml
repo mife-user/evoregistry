@@ -5,6 +5,11 @@ image:
   pullPolicy: IfNotPresent
   tag: "1.0.0"
 
+# 可选：为 core / telemetry / worker 指定基于 --target control-plane 构建的零解释器 Distroless 镜像
+controlPlaneImage:
+  repository: ""
+  tag: ""
+
 imagePullSecrets: []
 nameOverride: ""
 fullnameOverride: ""
@@ -33,17 +38,6 @@ service:
   type: ClusterIP
   port: 8080
 
-ingress:
-  enabled: false
-  className: ""
-  annotations: {}
-  hosts:
-    - host: evoregistry.internal.example
-      paths:
-        - path: /
-          pathType: Prefix
-  tls: []
-
 resources:
   requests:
     cpu: 100m
@@ -65,11 +59,31 @@ podDisruptionBudget:
 networkPolicy:
   enabled: true
   ingressFrom: []
+  dnsPeers:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: kube-system
+  postgresPeers:
+    - podSelector:
+        matchLabels:
+          app.kubernetes.io/name: postgresql
+  natsPeers:
+    - podSelector:
+        matchLabels:
+          app.kubernetes.io/name: nats
+  otlpPeers: []
+  runtimeEgressPeers: []
+  llmEgressPeers: []
 
 storage:
   driver: postgres
+  dataDir: /data/embedded
   existingSecret: evoregistry-secrets
   dsnKey: storage-dsn
+
+persistence:
+  enabled: false
+  existingClaim: ""
 
 eventBus:
   driver: nats_jetstream
@@ -82,9 +96,13 @@ auth:
   adminTokenKey: admin-token
   webhookSecretKey: webhook-secret
 
-sandbox:
-  driver: microvm
-  microvmBackend: wasmtime
+llm:
+  provider: deterministic_local
+  model: ""
+  baseUrl: ""
+  existingSecret: evoregistry-secrets
+  openaiApiKeyKey: openai-api-key
+  anthropicApiKeyKey: anthropic-api-key
 
 observability:
   serviceName: evoregistry
@@ -102,6 +120,7 @@ workers:
     replicaCount: 2
     # 默认使用无特权 subprocess 以兼容非 root 只读根盘 Pod；若需 container 驱动请额外挂载 Docker/Podman socket 或 sidecar
     executor: subprocess
+    egressAddr: "127.0.0.1:0"
   gateway:
     enabled: true
     replicaCount: 2
@@ -109,6 +128,7 @@ workers:
     enabled: true
     replicaCount: 2
     driver: subprocess
+    microvmBackend: wasmtime
   telemetry:
     enabled: true
     replicaCount: 2

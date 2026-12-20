@@ -1,7 +1,10 @@
+{{- $fullname := include "evoregistry.fullname" . -}}
+{{- $cpRepo := default .Values.image.repository .Values.controlPlaneImage.repository -}}
+{{- $cpTag := default .Values.image.tag .Values.controlPlaneImage.tag -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: {{ include "evoregistry.fullname" . }}-core
+  name: {{ $fullname }}-core
   labels:
     {{- include "evoregistry.labels" . | nindent 4 }}
     app.kubernetes.io/component: core
@@ -31,7 +34,7 @@ spec:
       {{- end }}
       containers:
         - name: core
-          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          image: "{{ $cpRepo }}:{{ $cpTag }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           args:
             - "core"
@@ -41,10 +44,22 @@ spec:
             - "0.0.0.0:{{ .Values.service.port }}"
             - "--storage"
             - "{{ .Values.storage.driver }}"
+            - "--data-dir"
+            - "{{ .Values.storage.dataDir }}"
             - "--event-bus"
             - "{{ .Values.eventBus.driver }}"
             - "--nats-url"
             - "{{ .Values.eventBus.url }}"
+            - "--nats-stream"
+            - "{{ .Values.eventBus.stream }}"
+            {{- if .Values.workers.runtime.enabled }}
+            - "--runtime-url"
+            - "http://{{ $fullname }}-runtime:{{ .Values.service.port }}"
+            {{- end }}
+            {{- if .Values.workers.telemetry.enabled }}
+            - "--telemetry-url"
+            - "http://{{ $fullname }}-telemetry:{{ .Values.service.port }}"
+            {{- end }}
           ports:
             - name: http
               containerPort: {{ .Values.service.port }}
@@ -55,6 +70,11 @@ spec:
                 secretKeyRef:
                   name: {{ .Values.auth.existingSecret }}
                   key: {{ .Values.auth.internalTokenKey }}
+            - name: EVOREGISTRY_ADMIN_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.auth.existingSecret }}
+                  key: {{ .Values.auth.adminTokenKey }}
             - name: EVOREGISTRY_WEBHOOK_SECRET
               valueFrom:
                 secretKeyRef:
@@ -88,11 +108,20 @@ spec:
             - name: config
               mountPath: /etc/evoregistry
               readOnly: true
+            - name: data
+              mountPath: /data
             - name: tmp
               mountPath: /tmp
       volumes:
         - name: config
           configMap:
-            name: {{ include "evoregistry.fullname" . }}-config
+            name: {{ $fullname }}-config
+        - name: data
+          {{- if and .Values.persistence.enabled .Values.persistence.existingClaim }}
+          persistentVolumeClaim:
+            claimName: {{ .Values.persistence.existingClaim }}
+          {{- else }}
+          emptyDir: {}
+          {{- end }}
         - name: tmp
           emptyDir: {}

@@ -3,11 +3,14 @@ mode: production
 server:
   addr: "0.0.0.0:8080"
   enable_console: false
-  enable_mcp_http: true
+
+auth:
+  admin_token: "${EVOREGISTRY_ADMIN_TOKEN}"
 
 storage:
   driver: "postgres"
   dsn: "${EVOREGISTRY_PG_DSN}"
+  data_dir: "/data/embedded"
   outbox_poll_interval_ms: 200
 
 event_bus:
@@ -17,8 +20,6 @@ event_bus:
 
 egress_proxy:
   addr: "0.0.0.0:18081"
-  capture_body_limit_bytes: 16384
-  enable_vcr_for_writes: true
 
 telemetry:
   window_size: 100
@@ -26,14 +27,10 @@ telemetry:
   sla_success_rate: 0.85
   probation_window_calls: 20
   probation_max_consecutive_failures: 2
-  redact_pii: true
 
 sandbox:
-  driver: "firecracker" # 可选: container | firecracker
-  default_timeout_ms: 5000
+  driver: "firecracker" # 可选: container | firecracker | wasmtime
 
 darwin:
   provider: "anthropic"
-  model: "claude-3-5-sonnet"
-  max_attempts: 3
-  cooldown_seconds: 300
+  model: "claude-3-5-sonnet-latest"

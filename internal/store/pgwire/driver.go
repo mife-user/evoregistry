@@ -560,11 +560,39 @@ func (c *Conn) readFrameWithLimit(limit int) (byte, []byte, error) {
 	if bodyLen == 0 {
 		return msgType, nil, nil
 	}
-	payload := make([]byte, bodyLen)
-	if _, err := io.ReadFull(c.r, payload); err != nil {
+	payload, err := readExactChunked(c.r, bodyLen)
+	if err != nil {
 		return 0, nil, err
 	}
 	return msgType, payload, nil
+}
+
+const pgReadChunkBytes = 32 * 1024
+
+func readExactChunked(r io.Reader, n int) ([]byte, error) {
+	if n <= pgReadChunkBytes {
+		buf := make([]byte, n)
+		if _, err := io.ReadFull(r, buf); err != nil {
+			return nil, err
+		}
+		return buf, nil
+	}
+	out := make([]byte, 0, pgReadChunkBytes)
+	var scratch [pgReadChunkBytes]byte
+	remaining := n
+	for remaining > 0 {
+		want := remaining
+		if want > len(scratch) {
+			want = len(scratch)
+		}
+		got, err := io.ReadFull(r, scratch[:want])
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, scratch[:got]...)
+		remaining -= got
+	}
+	return out, nil
 }
 
 func writeCString(b *bytes.Buffer, s string) error {

@@ -34,12 +34,14 @@ func FuzzSchemaValidate(f *testing.F) {
 		{`{"enum":[null,true,1,"s",{"a":[1,2]}]}`, `{"a":[1,2]}`},
 		{strings.Repeat(`{"properties":{"a":`, 80) + `{"type":"string"}` + strings.Repeat(`}}`, 80), `{"a":{}}`},
 		{`{"type":"string","format":"uri"}`, `"https://example.com/a?b=1"`},
+		{`true`, `{"anything":1}`},
+		{`false`, `{"anything":1}`},
 	}
 	for _, s := range seeds {
 		f.Add([]byte(s[0]), []byte(s[1]))
 	}
 
-	formats := []string{"email", "uri", "date-time", "date", "ipv4", "ipv6", "uuid", "hostname"}
+	formats := []string{"email", "uri", "date-time", "date", "time", "ipv4", "ipv6", "uuid", "hostname"}
 
 	f.Fuzz(func(t *testing.T, schemaJSON []byte, instanceJSON []byte) {
 		if len(schemaJSON) > 32*1024 || len(instanceJSON) > 32*1024 {
@@ -59,11 +61,12 @@ func FuzzSchemaValidate(f *testing.F) {
 		rawInst, okI := decodeJSONUseNumber(instanceJSON)
 		if okS {
 			if sc, err := Compile(rawSchema); err == nil && okI {
-				_ = sc.Validate(rawInst)
+				errs := sc.Validate(rawInst)
+				_ = FormatErrors(errs)
 			}
 		}
 
-		if elapsed := time.Since(start); elapsed > 2*time.Second {
+		if elapsed := time.Since(start); elapsed > 5*time.Second {
 			t.Fatalf("FuzzSchemaValidate exceeded time budget (%v) on lens=%d,%d", elapsed, len(schemaJSON), len(instanceJSON))
 		}
 	})

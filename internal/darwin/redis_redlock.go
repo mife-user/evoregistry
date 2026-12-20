@@ -471,27 +471,24 @@ func readRESPValue(r *bufio.Reader) (respValue, error) {
 	case '-':
 		return respValue{}, fmt.Errorf("redis error: %s", body)
 	case ':':
-		n, err := strconv.ParseInt(body, 10, 64)
+		n, err := parseStrictRESPInt64(body)
 		if err != nil {
 			return respValue{}, err
 		}
 		return respValue{kind: ':', num: n}, nil
 	case '$':
-		n, err := strconv.Atoi(body)
+		n, err := parseStrictRESPBulkLen(body)
 		if err != nil {
 			return respValue{}, err
 		}
 		if n == -1 {
 			return respValue{kind: '$', isNull: true}, nil
 		}
-		if n < -1 {
-			return respValue{}, fmt.Errorf("invalid resp bulk string length %d", n)
-		}
 		if n > maxRESPBulkBytes {
 			return respValue{}, fmt.Errorf("resp bulk string length %d exceeds limit %d", n, maxRESPBulkBytes)
 		}
-		buf := make([]byte, n+2)
-		if _, err := io.ReadFull(r, buf); err != nil {
+		buf, err := readRESPExactChunked(r, n+2)
+		if err != nil {
 			return respValue{}, err
 		}
 		if buf[n] != '\r' || buf[n+1] != '\n' {
@@ -501,6 +498,72 @@ func readRESPValue(r *bufio.Reader) (respValue, error) {
 	default:
 		return respValue{}, fmt.Errorf("unsupported resp prefix %q", kind)
 	}
+}
+
+func parseStrictRESPInt64(s string) (int64, error) {
+	if s == "" || s[0] == '+' || s == "-0" {
+		return 0, fmt.Errorf("invalid resp integer %q", s)
+	}
+	digits := s
+	if s[0] == '-' {
+		digits = s[1:]
+		if digits == "" {
+			return 0, fmt.Errorf("invalid resp integer %q", s)
+		}
+	}
+	for i := 0; i < len(digits); i++ {
+		if digits[i] < '0' || digits[i] > '9' {
+			return 0, fmt.Errorf("invalid resp integer %q", s)
+		}
+	}
+	return strconv.ParseInt(s, 10, 64)
+}
+
+func parseStrictRESPBulkLen(s string) (int, error) {
+	if s == "-1" {
+		return -1, nil
+	}
+	if s == "" {
+		return 0, fmt.Errorf("invalid resp bulk string length %q", s)
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return 0, fmt.Errorf("invalid resp bulk string length %q", s)
+		}
+	}
+	n, err := strconv.Atoi(s)
+	if err != nil || n < 0 {
+		return 0, fmt.Errorf("invalid resp bulk string length %q", s)
+	}
+	return n, nil
+}
+
+const respReadChunkBytes = 32 * 1024
+
+func readRESPExactChunked(r io.Reader, n int) ([]byte, error) {
+	if n <= respReadChunkBytes {
+		buf := make([]byte, n)
+		if _, err := io.ReadFull(r, buf); err != nil {
+			return nil, err
+		}
+		return buf, nil
+	}
+	out := make([]byte, 0, respReadChunkBytes)
+	var scratch [respReadChunkBytes]byte
+	remaining := n
+	for remaining > 0 {
+		want := remaining
+		if want > len(scratch) {
+			want = len(scratch)
+		}
+		got, err := io.ReadFull(r, scratch[:want])
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, scratch[:got]...)
+		remaining -= got
+	}
+	return out, nil
 }
 
 func newRedlockToken() (string, error) {

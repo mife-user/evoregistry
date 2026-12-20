@@ -125,6 +125,27 @@ func ExpandEnvString(s string) string {
 	}
 	var b strings.Builder
 	b.Grow(len(s))
+	// 预计算每个 '{' 对应的 '}' 下标，消除未闭合或嵌套 "${" 引发的 O(N^2) 重复扫描
+	var matchClose []int
+	if strings.Contains(s, "${") {
+		matchClose = make([]int, len(s))
+		for k := range matchClose {
+			matchClose[k] = -1
+		}
+		var braceStack []int
+		for k := 0; k < len(s); k++ {
+			switch s[k] {
+			case '{':
+				braceStack = append(braceStack, k)
+			case '}':
+				if len(braceStack) > 0 {
+					open := braceStack[len(braceStack)-1]
+					braceStack = braceStack[:len(braceStack)-1]
+					matchClose[open] = k
+				}
+			}
+		}
+	}
 	for i := 0; i < len(s); {
 		if i+2 < len(s) && s[i] == '$' && s[i+1] == '$' && s[i+2] == '{' {
 			b.WriteString("${")
@@ -132,7 +153,7 @@ func ExpandEnvString(s string) string {
 			continue
 		}
 		if i+1 < len(s) && s[i] == '$' && s[i+1] == '{' {
-			end := findEnvCloseBrace(s, i+2)
+			end := matchClose[i+1]
 			if end > i+2 {
 				expr := s[i+2 : end]
 				name := expr
@@ -176,22 +197,6 @@ func isValidEnvIdent(name string) bool {
 		}
 	}
 	return true
-}
-
-func findEnvCloseBrace(s string, start int) int {
-	depth := 1
-	for i := start; i < len(s); i++ {
-		switch s[i] {
-		case '{':
-			depth++
-		case '}':
-			depth--
-			if depth == 0 {
-				return i
-			}
-		}
-	}
-	return -1
 }
 
 type yamlParser struct {

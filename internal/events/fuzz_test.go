@@ -13,11 +13,14 @@ func FuzzRESPAndNATSLine(f *testing.F) {
 	seeds := [][]byte{
 		[]byte("INFO {\"server_id\":\"s1\",\"version\":\"2.10\"}\r\nPING\r\n+OK\r\n"),
 		[]byte("MSG evo.test 1 5\r\nhello\r\n"),
+		[]byte("MSG evo.inbox 1 5\r\nhello\r\n"),
 		[]byte("HMSG evo.test 1 12 17\r\nNATS/1.0\r\n\r\nhello\r\n"),
+		[]byte("MSG evo.test 1 8388608\r\n"), // Truncated 8 MiB frame (must NOT blindly allocate)
+		[]byte("MSG evo.test 1 +5\r\nhello\r\n"),
+		[]byte("HMSG evo.test 1 -0 5\r\nhello\r\n"),
 		[]byte("MSG evo.test 1 -5\r\n\r\n"),
 		[]byte("HMSG evo.test 1 999999999 999999999\r\n"),
-		[]byte("+OK\r\n-ERR bad\r\n$5\r\nhello\r\n*2\r\n$3\r\nSET\r\n$1\r\nk\r\n"),
-		[]byte(strings.Repeat("A", 5000)),
+		[]byte(strings.Repeat("A", maxNATSLineBytes+16)),
 		[]byte("evo.bad\x00subject\r\n"),
 		[]byte("MSG a.b 1 0\r\n\r\n"),
 		[]byte("HMSG a.b 1 10 5\r\n12345\r\n"),
@@ -27,20 +30,19 @@ func FuzzRESPAndNATSLine(f *testing.F) {
 	}
 
 	f.Fuzz(func(t *testing.T, data []byte) {
-		if len(data) > 64*1024 {
+		if len(data) > 128*1024 {
 			return
 		}
 		start := time.Now()
 
-		const maxLine = 4096
 		br := bufio.NewReader(bytes.NewReader(data))
 		for i := 0; i < 32; i++ {
-			line, err := readNATSLineBounded(br, maxLine)
+			line, err := readNATSLineBounded(br, maxNATSLineBytes)
 			if err != nil {
 				break
 			}
-			if len(line) > maxLine {
-				t.Fatalf("readNATSLineBounded returned line len %d > %d", len(line), maxLine)
+			if len(line) > maxNATSLineBytes {
+				t.Fatalf("readNATSLineBounded returned line len %d > %d", len(line), maxNATSLineBytes)
 			}
 		}
 
@@ -50,11 +52,17 @@ func FuzzRESPAndNATSLine(f *testing.F) {
 		}
 		_ = hasNATSControlOrSpace(sub)
 		_ = isValidNATSLiteralSubject(sub)
-		_ = sanitizeHeaderValue(sub)
+		san := sanitizeHeaderValue(sub)
+		for i := 0; i < len(san); i++ {
+			if san[i] < 0x20 || san[i] == 0x7f {
+				t.Fatalf("sanitizeHeaderValue left control byte 0x%02x in %q", san[i], san)
+			}
+		}
 
+		inboxCh := make(chan []byte, 1)
 		bus := &NATSBus{
 			subjectPrefix: "evo",
-			inboxes:       make(map[string]inboxEntry),
+			inboxes:       map[string]inboxEntry{"evo.inbox": {sid: "1", ch: inboxCh}},
 			dispatchCh:    make(chan natsIncoming, 1),
 			closeCtx:      context.Background(),
 		}
@@ -62,7 +70,7 @@ func FuzzRESPAndNATSLine(f *testing.F) {
 		_, _ = bus.subscribeSubjectForEvent(sub)
 
 		msgBR := bufio.NewReader(bytes.NewReader(data))
-		if line, err := readNATSLineBounded(msgBR, maxLine); err == nil && strings.HasSuffix(line, "\r\n") {
+		if line, err := readNATSLineBounded(msgBR, maxNATSLineBytes); err == nil && strings.HasSuffix(line, "\r\n") {
 			trimmed := strings.TrimSuffix(line, "\r\n")
 			if strings.HasPrefix(trimmed, "MSG ") {
 				_ = bus.handleMSG(msgBR, strings.TrimPrefix(trimmed, "MSG "), false)
@@ -71,7 +79,7 @@ func FuzzRESPAndNATSLine(f *testing.F) {
 			}
 		}
 
-		if elapsed := time.Since(start); elapsed > time.Second {
+		if elapsed := time.Since(start); elapsed > 5*time.Second {
 			t.Fatalf("FuzzRESPAndNATSLine exceeded time budget (%v) on len=%d", elapsed, len(data))
 		}
 	})

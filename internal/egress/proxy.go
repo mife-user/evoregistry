@@ -11,6 +11,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/textproto"
 	"net/url"
 	"regexp"
@@ -241,17 +242,25 @@ func redactURLQuery(rawURL string) string {
 		u.User = url.UserPassword("REDACTED", "REDACTED")
 		changed = true
 	}
-	q := u.Query()
-	for k := range q {
-		if isSensitiveQueryParam(k) {
-			q.Set(k, "<REDACTED_SECRET>")
-			changed = true
+	q, qErr := url.ParseQuery(u.RawQuery)
+	if qErr != nil && u.RawQuery != "" {
+		// 畸形查询串（如分号分隔 token=secret）：Fail-Safe 整体脱敏防止绕过
+		u.RawQuery = "<REDACTED_MALFORMED_QUERY>"
+		changed = true
+	} else {
+		for k := range q {
+			if isSensitiveQueryParam(k) {
+				q.Set(k, "<REDACTED_SECRET>")
+				changed = true
+			}
+		}
+		if changed {
+			u.RawQuery = q.Encode()
 		}
 	}
 	if !changed {
 		return rawURL
 	}
-	u.RawQuery = q.Encode()
 	return u.String()
 }
 
@@ -353,10 +362,15 @@ func ValidateEgressURL(rawURL string, allowlist []string) error {
 	return fmt.Errorf("egress denied: url %q does not match any security_manifest allowlist rule", rawURL)
 }
 
+const maxAuthorityBranches = 128
+
 // isLiteralNon443PortAllowed 确保非 443 端口规则中存在明确绑定在 authority 末尾的纯字面 ":<port>"，
 // 拒绝 [0-9]{2,4}、可选后缀 :844(?:3)? 及 user:5432@host 异位子串绕过，并避免多分支前项掩盖合法分支。
 func isLiteralNon443PortAllowed(authPat, hostToken, port string) bool {
 	branches := splitAuthorityBranches(authPat)
+	if len(branches) > maxAuthorityBranches {
+		return false
+	}
 	needle := ":" + port
 	for _, br := range branches {
 		br = strings.TrimSpace(br)
@@ -380,21 +394,70 @@ func isLiteralNon443PortAllowed(authPat, hostToken, port string) bool {
 	return false
 }
 
-// splitAuthorityBranches 展开 authority 正则中的顶层分组与 | 分支（用于结构化验证字面端口）。
+// splitAuthorityBranches 以单遍 O(N) 栈匹配展开 authority 正则中的顶层分组与 | 分支（用于结构化验证字面端口）。
 func splitAuthorityBranches(pat string) []string {
 	p := strings.TrimSpace(pat)
-	for strings.HasPrefix(p, "(") && strings.HasSuffix(p, ")") {
-		// 仅剥离真正包裹整个表达式的最外层括号
-		inner := p
-		if strings.HasPrefix(inner, "(?:") {
-			inner = inner[3 : len(inner)-1]
-		} else {
-			inner = inner[1 : len(inner)-1]
+	if strings.HasPrefix(p, "(") && strings.HasSuffix(p, ")") {
+		matchClose := make([]int, len(p))
+		for i := range matchClose {
+			matchClose[i] = -1
 		}
-		if !isBalancedParens(inner) {
-			break
+		escaped := false
+		inClass := false
+		var stack []int
+		for i := 0; i < len(p); i++ {
+			ch := p[i]
+			if escaped {
+				escaped = false
+				continue
+			}
+			if ch == '\\' {
+				escaped = true
+				continue
+			}
+			if inClass {
+				if ch == ']' {
+					inClass = false
+				}
+				continue
+			}
+			switch ch {
+			case '[':
+				inClass = true
+			case '(':
+				stack = append(stack, i)
+			case ')':
+				if len(stack) > 0 {
+					open := stack[len(stack)-1]
+					stack = stack[:len(stack)-1]
+					matchClose[open] = i
+				}
+			}
 		}
-		p = strings.TrimSpace(inner)
+		lo, hi := 0, len(p)
+		for lo < hi {
+			sub := strings.TrimSpace(p[lo:hi])
+			if sub == "" {
+				break
+			}
+			// 推进 lo/hi 对齐 TrimSpace 后的边界
+			for lo < hi && isASCIIWhitespace(p[lo]) {
+				lo++
+			}
+			for hi > lo && isASCIIWhitespace(p[hi-1]) {
+				hi--
+			}
+			if hi-lo < 2 || p[lo] != '(' || matchClose[lo] != hi-1 {
+				break
+			}
+			if lo+3 <= hi && strings.HasPrefix(p[lo:hi], "(?:") {
+				lo += 3
+			} else {
+				lo++
+			}
+			hi--
+		}
+		p = strings.TrimSpace(p[lo:hi])
 	}
 	var out []string
 	escaped := false
@@ -437,39 +500,8 @@ func splitAuthorityBranches(pat string) []string {
 	return out
 }
 
-func isBalancedParens(s string) bool {
-	escaped := false
-	inClass := false
-	depth := 0
-	for i := 0; i < len(s); i++ {
-		ch := s[i]
-		if escaped {
-			escaped = false
-			continue
-		}
-		if ch == '\\' {
-			escaped = true
-			continue
-		}
-		if inClass {
-			if ch == ']' {
-				inClass = false
-			}
-			continue
-		}
-		switch ch {
-		case '[':
-			inClass = true
-		case '(':
-			depth++
-		case ')':
-			depth--
-			if depth < 0 {
-				return false
-			}
-		}
-	}
-	return depth == 0 && !inClass
+func isASCIIWhitespace(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\r' || b == '\n'
 }
 
 // ValidateConnectAuthority 针对 HTTPS CONNECT 隧道校验目标 host:port：
@@ -536,12 +568,22 @@ func splitHostPortDefault443(hostPort string) (string, string, error) {
 	if hp == "" {
 		return "", "", errors.New("empty host")
 	}
-	if !strings.Contains(hp, ":") || (strings.HasPrefix(hp, "[") && strings.HasSuffix(hp, "]")) {
-		host := strings.TrimSuffix(strings.TrimPrefix(hp, "["), "]")
+	if strings.HasPrefix(hp, "[") && strings.HasSuffix(hp, "]") {
+		host := hp[1 : len(hp)-1]
 		if host == "" {
 			return "", "", errors.New("empty host")
 		}
-		return host, "443", nil
+		addr, err := netip.ParseAddr(host)
+		if err != nil || !addr.Is6() {
+			return "", "", fmt.Errorf("invalid bracketed ipv6 host %q", hp)
+		}
+		return addr.String(), "443", nil
+	}
+	if !strings.Contains(hp, ":") {
+		if strings.ContainsAny(hp, "[]") {
+			return "", "", fmt.Errorf("invalid host %q", hp)
+		}
+		return hp, "443", nil
 	}
 	host, port, err := net.SplitHostPort(hp)
 	if err != nil {

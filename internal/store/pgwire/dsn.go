@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -153,8 +154,17 @@ func parseURI(raw string, cfg *Config) error {
 	if db != "" {
 		cfg.Database = db
 	}
-	q := u.Query()
-	for key, vals := range q {
+	q, qErr := url.ParseQuery(u.RawQuery)
+	if qErr != nil {
+		return errors.New("invalid postgres uri query")
+	}
+	keys := make([]string, 0, len(q))
+	for k := range q {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		vals := q[key]
 		if len(vals) == 0 {
 			continue
 		}

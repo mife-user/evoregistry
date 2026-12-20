@@ -507,7 +507,16 @@ func (b *NATSBus) Publish(ctx context.Context, evt cloudevents.Event) error {
 }
 
 func sanitizeHeaderValue(s string) string {
-	return strings.NewReplacer("\r", "", "\n", "").Replace(s)
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c < 0x20 || c == 0x7f {
+			continue
+		}
+		b.WriteByte(c)
+	}
+	return b.String()
 }
 
 func (b *NATSBus) writeHPUB(subject, replyTo, hdr string, payload []byte) error {
@@ -731,6 +740,50 @@ func (b *NATSBus) readLoop(br *bufio.Reader) error {
 	}
 }
 
+func parseStrictNonNegInt(s string) (int, error) {
+	if s == "" {
+		return 0, fmt.Errorf("invalid non-negative int %q", s)
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return 0, fmt.Errorf("invalid non-negative int %q", s)
+		}
+	}
+	n, err := strconv.Atoi(s)
+	if err != nil || n < 0 {
+		return 0, fmt.Errorf("invalid non-negative int %q", s)
+	}
+	return n, nil
+}
+
+const natsReadChunkBytes = 32 * 1024
+
+func readNATSExactChunked(r io.Reader, n int) ([]byte, error) {
+	if n <= natsReadChunkBytes {
+		buf := make([]byte, n)
+		if _, err := io.ReadFull(r, buf); err != nil {
+			return nil, err
+		}
+		return buf, nil
+	}
+	out := make([]byte, 0, natsReadChunkBytes)
+	var scratch [natsReadChunkBytes]byte
+	remaining := n
+	for remaining > 0 {
+		want := remaining
+		if want > len(scratch) {
+			want = len(scratch)
+		}
+		got, err := io.ReadFull(r, scratch[:want])
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, scratch[:got]...)
+		remaining -= got
+	}
+	return out, nil
+}
+
 func (b *NATSBus) handleMSG(br *bufio.Reader, argsLine string, hasHeaders bool) error {
 	fields := strings.Fields(argsLine)
 	if (!hasHeaders && len(fields) != 3 && len(fields) != 4) || (hasHeaders && len(fields) != 4 && len(fields) != 5) {
@@ -740,23 +793,23 @@ func (b *NATSBus) handleMSG(br *bufio.Reader, argsLine string, hasHeaders bool) 
 	var hdrLen, totalLen int
 	var err error
 	if hasHeaders {
-		hdrLen, err = strconv.Atoi(fields[len(fields)-2])
-		if err != nil || hdrLen < 0 {
+		hdrLen, err = parseStrictNonNegInt(fields[len(fields)-2])
+		if err != nil {
 			return fmt.Errorf("nats invalid HMSG header len")
 		}
-		totalLen, err = strconv.Atoi(fields[len(fields)-1])
+		totalLen, err = parseStrictNonNegInt(fields[len(fields)-1])
 		if err != nil || totalLen < hdrLen || totalLen > maxNATSPayloadBytes {
 			return fmt.Errorf("nats invalid HMSG total len %d", totalLen)
 		}
 	} else {
-		totalLen, err = strconv.Atoi(fields[len(fields)-1])
-		if err != nil || totalLen < 0 || totalLen > maxNATSPayloadBytes {
+		totalLen, err = parseStrictNonNegInt(fields[len(fields)-1])
+		if err != nil || totalLen > maxNATSPayloadBytes {
 			return fmt.Errorf("nats invalid MSG total len %d", totalLen)
 		}
 	}
 
-	buf := make([]byte, totalLen+2)
-	if _, err := io.ReadFull(br, buf); err != nil {
+	buf, err := readNATSExactChunked(br, totalLen+2)
+	if err != nil {
 		return err
 	}
 	if buf[totalLen] != '\r' || buf[totalLen+1] != '\n' {

@@ -1,0 +1,9 @@
+.git
+.github
+dist
+dist-helm
+coverage.out
+*.exe
+*_test.go
+docs
+configs/config.dev.yaml

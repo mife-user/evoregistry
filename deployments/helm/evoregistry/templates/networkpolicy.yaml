@@ -1,6 +1,7 @@
 {{- if .Values.networkPolicy.enabled }}
 {{- $fullname := include "evoregistry.fullname" . -}}
 {{- $port := .Values.service.port -}}
+{{- $isPG := or (eq .Values.storage.driver "postgres") (eq .Values.storage.driver "postgresql") -}}
 {{- $useNATS := or (eq .Values.eventBus.driver "nats") (eq .Values.eventBus.driver "nats_jetstream") -}}
 {{- $useWebhook := eq .Values.eventBus.driver "webhook" -}}
 apiVersion: networking.k8s.io/v1
@@ -29,30 +30,80 @@ spec:
       ports:
         - protocol: TCP
           port: {{ $port }}
+    {{- with .Values.networkPolicy.metricsFrom }}
+    - from:
+        {{- toYaml . | nindent 8 }}
+      ports:
+        - protocol: TCP
+          port: {{ $port }}
+    {{- end }}
   egress:
     {{- with .Values.networkPolicy.dnsPeers }}
     - to:
         {{- toYaml . | nindent 8 }}
       ports:
         - protocol: UDP
-          port: 53
+          port: {{ $.Values.networkPolicy.dnsPort }}
         - protocol: TCP
-          port: 53
+          port: {{ $.Values.networkPolicy.dnsPort }}
     {{- end }}
+    {{- if .Values.workers.runtime.enabled }}
     - to:
         - podSelector:
             matchLabels:
               {{- include "evoregistry.selectorLabels" . | nindent 14 }}
+              app.kubernetes.io/component: runtime
       ports:
         - protocol: TCP
           port: {{ $port }}
-    {{- if eq .Values.storage.driver "postgres" }}
+    {{- end }}
+    {{- if .Values.workers.telemetry.enabled }}
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- include "evoregistry.selectorLabels" . | nindent 14 }}
+              app.kubernetes.io/component: telemetry
+      ports:
+        - protocol: TCP
+          port: {{ $port }}
+    {{- end }}
+    {{- if and $useWebhook .Values.workers.gateway.enabled }}
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- include "evoregistry.selectorLabels" . | nindent 14 }}
+              app.kubernetes.io/component: gateway
+      ports:
+        - protocol: TCP
+          port: {{ $port }}
+    {{- end }}
+    {{- if and $useWebhook .Values.workers.sandbox.enabled }}
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- include "evoregistry.selectorLabels" . | nindent 14 }}
+              app.kubernetes.io/component: sandbox
+      ports:
+        - protocol: TCP
+          port: {{ $port }}
+    {{- end }}
+    {{- if and $useWebhook .Values.workers.darwinWorker.enabled }}
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- include "evoregistry.selectorLabels" . | nindent 14 }}
+              app.kubernetes.io/component: worker
+      ports:
+        - protocol: TCP
+          port: {{ $port }}
+    {{- end }}
+    {{- if $isPG }}
     {{- with .Values.networkPolicy.postgresPeers }}
     - to:
         {{- toYaml . | nindent 8 }}
       ports:
         - protocol: TCP
-          port: 5432
+          port: {{ $.Values.networkPolicy.postgresPort }}
     {{- end }}
     {{- end }}
     {{- if $useNATS }}
@@ -61,17 +112,17 @@ spec:
         {{- toYaml . | nindent 8 }}
       ports:
         - protocol: TCP
-          port: 4222
+          port: {{ $.Values.networkPolicy.natsPort }}
     {{- end }}
     {{- end }}
     {{- with .Values.networkPolicy.otlpPeers }}
     - to:
         {{- toYaml . | nindent 8 }}
       ports:
+        {{- range $.Values.networkPolicy.otlpPorts }}
         - protocol: TCP
-          port: 4317
-        - protocol: TCP
-          port: 4318
+          port: {{ . }}
+        {{- end }}
     {{- end }}
 {{- if .Values.workers.runtime.enabled }}
 ---
@@ -105,9 +156,9 @@ spec:
         {{- toYaml . | nindent 8 }}
       ports:
         - protocol: UDP
-          port: 53
+          port: {{ $.Values.networkPolicy.dnsPort }}
         - protocol: TCP
-          port: 53
+          port: {{ $.Values.networkPolicy.dnsPort }}
     {{- end }}
     - to:
         - podSelector:
@@ -121,8 +172,10 @@ spec:
     - to:
         {{- toYaml . | nindent 8 }}
       ports:
+        {{- range $.Values.networkPolicy.runtimeEgressPorts }}
         - protocol: TCP
-          port: 443
+          port: {{ . }}
+        {{- end }}
     {{- end }}
 {{- end }}
 {{- if .Values.workers.sandbox.enabled }}
@@ -161,9 +214,9 @@ spec:
         {{- toYaml . | nindent 8 }}
       ports:
         - protocol: UDP
-          port: 53
+          port: {{ $.Values.networkPolicy.dnsPort }}
         - protocol: TCP
-          port: 53
+          port: {{ $.Values.networkPolicy.dnsPort }}
     {{- end }}
     - to:
         - podSelector:
@@ -179,15 +232,17 @@ spec:
         {{- toYaml . | nindent 8 }}
       ports:
         - protocol: TCP
-          port: 4222
+          port: {{ $.Values.networkPolicy.natsPort }}
     {{- end }}
     {{- end }}
     {{- with .Values.networkPolicy.runtimeEgressPeers }}
     - to:
         {{- toYaml . | nindent 8 }}
       ports:
+        {{- range $.Values.networkPolicy.runtimeEgressPorts }}
         - protocol: TCP
-          port: 443
+          port: {{ . }}
+        {{- end }}
     {{- end }}
 {{- end }}
 {{- if .Values.workers.gateway.enabled }}
@@ -226,9 +281,9 @@ spec:
         {{- toYaml . | nindent 8 }}
       ports:
         - protocol: UDP
-          port: 53
+          port: {{ $.Values.networkPolicy.dnsPort }}
         - protocol: TCP
-          port: 53
+          port: {{ $.Values.networkPolicy.dnsPort }}
     {{- end }}
     - to:
         - podSelector:
@@ -244,7 +299,7 @@ spec:
         {{- toYaml . | nindent 8 }}
       ports:
         - protocol: TCP
-          port: 4222
+          port: {{ $.Values.networkPolicy.natsPort }}
     {{- end }}
     {{- end }}
 {{- end }}
@@ -280,9 +335,9 @@ spec:
         {{- toYaml . | nindent 8 }}
       ports:
         - protocol: UDP
-          port: 53
+          port: {{ $.Values.networkPolicy.dnsPort }}
         - protocol: TCP
-          port: 53
+          port: {{ $.Values.networkPolicy.dnsPort }}
     {{- end }}
     - to:
         - podSelector:
@@ -298,7 +353,7 @@ spec:
         {{- toYaml . | nindent 8 }}
       ports:
         - protocol: TCP
-          port: 4222
+          port: {{ $.Values.networkPolicy.natsPort }}
     {{- end }}
     {{- end }}
 {{- end }}
@@ -338,9 +393,9 @@ spec:
         {{- toYaml . | nindent 8 }}
       ports:
         - protocol: UDP
-          port: 53
+          port: {{ $.Values.networkPolicy.dnsPort }}
         - protocol: TCP
-          port: 53
+          port: {{ $.Values.networkPolicy.dnsPort }}
     {{- end }}
     - to:
         - podSelector:
@@ -356,15 +411,17 @@ spec:
         {{- toYaml . | nindent 8 }}
       ports:
         - protocol: TCP
-          port: 4222
+          port: {{ $.Values.networkPolicy.natsPort }}
     {{- end }}
     {{- end }}
     {{- with .Values.networkPolicy.llmEgressPeers }}
     - to:
         {{- toYaml . | nindent 8 }}
       ports:
+        {{- range $.Values.networkPolicy.llmEgressPorts }}
         - protocol: TCP
-          port: 443
+          port: {{ . }}
+        {{- end }}
     {{- end }}
 {{- end }}
 {{- end }}

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -744,5 +745,48 @@ func TestClusterFencedOutboxHardening(t *testing.T) {
 	}
 	if _, err := rs.PutEvolutionRunCAS(1, run1); !errors.Is(err, store.ErrEvolutionRunConflict) {
 		t.Fatalf("expected ErrEvolutionRunConflict on stale version via cluster RPC, got %v", err)
+	}
+}
+
+type otlpRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f otlpRoundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+func TestCoreServiceOTLPExporterLifecycle(t *testing.T) {
+	var hits atomic.Int32
+	client := &http.Client{
+		Transport: otlpRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+			hits.Add(1)
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("{}"))}, nil
+		}),
+	}
+
+	cfg := config.DefaultDevConfig()
+	cfg.OTelServiceName = "evoregistry-test"
+	cfg.OTelTracesEndpoint = "http://otel.local/v1/traces"
+	cfg.OTelFlushIntervalSec = 1
+
+	core, err := NewCoreService(CoreServiceConfig{
+		Config:              cfg,
+		ServiceVersion:      "1.0.0",
+		AllowInsecureNoAuth: true,
+		HTTPClient:          client,
+	})
+	if err != nil {
+		t.Fatalf("NewCoreService failed: %v", err)
+	}
+	if core.OTLP == nil {
+		t.Fatal("expected CoreService.OTLP exporter initialized when OTelTracesEndpoint is set")
+	}
+	_, sp := core.Tracer.StartSpan(context.Background(), "core-otlp-test", nil)
+	sp.End()
+
+	if err := core.Close(context.Background()); err != nil {
+		t.Fatalf("CoreService.Close failed: %v", err)
+	}
+	if hits.Load() == 0 {
+		t.Fatalf("expected final OTLP flush on CoreService.Close, hits=0")
 	}
 }

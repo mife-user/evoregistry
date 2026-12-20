@@ -34,6 +34,7 @@ import (
 // CoreServiceConfig 配置独立的控制面 Core 微服务。
 type CoreServiceConfig struct {
 	Config                config.Config
+	ServiceVersion        string
 	InternalToken         string
 	WebhookSecret         string
 	AllowInsecureNoAuth   bool
@@ -58,6 +59,7 @@ type CoreService struct {
 	Policy  *policy.Engine
 	Metrics *observability.MetricsRegistry
 	Tracer  *observability.Tracer
+	OTLP    *observability.OTLPExporter
 	MCP     *mcp.Server
 }
 
@@ -158,6 +160,23 @@ func NewCoreService(cfg CoreServiceConfig) (*CoreService, error) {
 	mcpSrv.RegisterSubscriptions(bus)
 
 	relay := ledger.NewOutboxRelay(st, bus, cfg.Config.Outbox)
+	metrics := observability.NewMetricsRegistry()
+	tracer := observability.NewTracer()
+	var otlp *observability.OTLPExporter
+	if strings.TrimSpace(cfg.Config.OTelTracesEndpoint) != "" || strings.TrimSpace(cfg.Config.OTelMetricsEndpoint) != "" {
+		flushSec := cfg.Config.OTelFlushIntervalSec
+		if flushSec <= 0 {
+			flushSec = 15
+		}
+		otlp = observability.NewOTLPExporter(observability.OTLPExporterConfig{
+			ServiceName:     cfg.Config.OTelServiceName,
+			ServiceVersion:  cfg.ServiceVersion,
+			TracesEndpoint:  cfg.Config.OTelTracesEndpoint,
+			MetricsEndpoint: cfg.Config.OTelMetricsEndpoint,
+			FlushInterval:   time.Duration(flushSec) * time.Second,
+			HTTPClient:      cfg.HTTPClient,
+		}, metrics, tracer)
+	}
 	svc := &CoreService{
 		cfg:     cfg,
 		Store:   st,
@@ -166,8 +185,9 @@ func NewCoreService(cfg CoreServiceConfig) (*CoreService, error) {
 		Relay:   relay,
 		Router:  rt,
 		Policy:  pol,
-		Metrics: observability.NewMetricsRegistry(),
-		Tracer:  observability.NewTracer(),
+		Metrics: metrics,
+		Tracer:  tracer,
+		OTLP:    otlp,
 		MCP:     mcpSrv,
 	}
 
@@ -176,6 +196,9 @@ func NewCoreService(cfg CoreServiceConfig) (*CoreService, error) {
 			_ = svc.Close(context.Background())
 			return nil, err
 		}
+	}
+	if otlp != nil {
+		otlp.Start(context.Background())
 	}
 	relay.Start(context.Background())
 	return svc, nil
@@ -236,6 +259,11 @@ func (s *CoreService) Close(ctx context.Context) error {
 	var errs []error
 	if s.Relay != nil {
 		if err := s.Relay.Stop(ctx); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if s.OTLP != nil {
+		if err := s.OTLP.Stop(ctx); err != nil {
 			errs = append(errs, err)
 		}
 	}

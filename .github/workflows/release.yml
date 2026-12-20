@@ -58,10 +58,23 @@ jobs:
               echo "Unexpected image USER for ${IMG}: ${UID_VAL} (expected 65532:65532)" >&2
               exit 1
             fi
-            if docker run --rm "${IMG}" >/dev/null 2>&1; then
+            if OUT=$(docker run --rm "${IMG}" 2>&1); then
               echo "Expected default non-dev startup without secrets to fail closed for ${IMG}" >&2
               exit 1
             fi
+            if ! printf '%s' "${OUT}" | grep -Eq 'Fail-Closed|AdminToken|EVOREGISTRY_INTERNAL_TOKEN|鉴权|storage'; then
+              echo "Unexpected failure reason for ${IMG}: ${OUT}" >&2
+              exit 1
+            fi
+          done
+
+      - name: Scan container images with digest-pinned Trivy
+        run: |
+          for IMG in evoregistry:control-plane-check evoregistry:runtime-check; do
+            docker run --rm \
+              -v /var/run/docker.sock:/var/run/docker.sock:ro \
+              aquasec/trivy:0.59.1@sha256:029e990b328d149bf0a9ffe355919041e1f86192db2df47e217f8a36dd42ceac \
+              image --exit-code 1 --severity CRITICAL,HIGH --ignore-unfixed "${IMG}"
           done
 
   build:
@@ -148,6 +161,9 @@ jobs:
           helm lint deployments/helm/evoregistry
           helm template evoregistry deployments/helm/evoregistry > /dev/null
           helm template evoregistry deployments/helm/evoregistry --set storage.driver=embedded --set persistence.enabled=true --set persistence.existingClaim=evoregistry-data > /dev/null
+          helm template evoregistry deployments/helm/evoregistry --set storage.driver=postgresql > /dev/null
+          helm template evoregistry deployments/helm/evoregistry --set eventBus.driver=webhook --set workers.gateway.replicaCount=1 --set workers.sandbox.replicaCount=1 --set workers.telemetry.replicaCount=1 --set workers.darwinWorker.replicaCount=1 > /dev/null
+          helm template evoregistry deployments/helm/evoregistry --set controlPlaneImage.repository=ghcr.io/evoregistry/evoregistry-cp --set controlPlaneImage.digest=sha256:0000000000000000000000000000000000000000000000000000000000000000 > /dev/null
           helm template evoregistry deployments/helm/evoregistry --set observability.serviceMonitor.enabled=true --set networkPolicy.enabled=true > /dev/null
           helm template evoregistry deployments/helm/evoregistry --set llm.provider=openai --set llm.model=gpt-4o-mini > /dev/null
           mkdir -p dist-helm

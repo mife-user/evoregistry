@@ -4,6 +4,7 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -32,6 +33,8 @@ func main() {
 		printUsage()
 	case "version":
 		fmt.Printf("evoregistry %s\n", app.Version)
+	case "healthcheck":
+		runHealthcheck(os.Args[2:])
 	case "server":
 		runServer(os.Args[2:])
 	case "mcp-stdio":
@@ -363,6 +366,8 @@ func runSplitComponent(component string, args []string) {
 	advertiseURL := fs.String("advertise-url", "", "当前微服务对外暴露的完整 Webhook 回调地址（如 http://gateway:8080/v1/events/ingest）")
 	runtimeURL := fs.String("runtime-url", "", "Core 委托远程 Runtime 服务地址（如 http://runtime-pool:8080）")
 	telemetryURL := fs.String("telemetry-url", "", "Core 上报远程 Telemetry 服务地址（如 http://telemetry:8080）")
+	allowedSubscribeHosts := fs.String("allowed-subscribe-hosts", "", "Core 允许动态 Webhook 订阅的逗号分隔主机名或后缀白名单")
+	allowPrivateSubscribe := fs.Bool("allow-private-subscribe", false, "允许 Core 接受私网集群内部主机（须命中 --allowed-subscribe-hosts，始终拦截链路本地/云元数据）")
 	internalToken := fs.String("internal-token", os.Getenv("EVOREGISTRY_INTERNAL_TOKEN"), "集群微服务间内部 RPC Bearer Token")
 	allowInsecure := fs.Bool("allow-insecure-no-auth", false, "仅限本地调试：允许内部 RPC 与入站 Webhook 在未配置令牌时运行")
 	driver := fs.String("driver", "", "Sandbox 驱动模式（mock | subprocess | container | microvm | firecracker | wasmtime）")
@@ -371,9 +376,17 @@ func runSplitComponent(component string, args []string) {
 	seedDemo := fs.Bool("seed-demo", true, "Core 空库启动时是否写入示例财务查询工具")
 	_ = fs.Parse(args)
 
-	if strings.TrimSpace(*internalToken) == "" && !*allowInsecure {
+	trimmedInternalToken := strings.TrimSpace(*internalToken)
+	if trimmedInternalToken == "" && !*allowInsecure {
 		slog.Error("微服务模式默认 Fail-Closed：必须设置 --internal-token / EVOREGISTRY_INTERNAL_TOKEN（本地调试可传 --allow-insecure-no-auth）", "component", component)
 		os.Exit(1)
+	}
+
+	var parsedAllowedHosts []string
+	for _, part := range strings.Split(*allowedSubscribeHosts, ",") {
+		if h := strings.TrimSpace(part); h != "" {
+			parsedAllowedHosts = append(parsedAllowedHosts, h)
+		}
 	}
 
 	cfg, _, err := resolveConfigFromFlags(fs, rf)
@@ -405,7 +418,7 @@ func runSplitComponent(component string, args []string) {
 	compCfg := cluster.ComponentServiceConfig{
 		TargetCore:          *targetCore,
 		AdvertiseURL:        *advertiseURL,
-		InternalToken:       *internalToken,
+		InternalToken:       trimmedInternalToken,
 		WebhookSecret:       cfg.EventBusWebhookSecret,
 		AllowInsecureNoAuth: *allowInsecure,
 		NodeID:              cfg.NodeID,
@@ -416,14 +429,17 @@ func runSplitComponent(component string, args []string) {
 	switch component {
 	case "core":
 		svc, err = cluster.NewCoreService(cluster.CoreServiceConfig{
-			Config:              cfg,
-			InternalToken:       *internalToken,
-			WebhookSecret:       cfg.EventBusWebhookSecret,
-			AllowInsecureNoAuth: *allowInsecure,
-			RuntimeURL:          *runtimeURL,
-			TelemetryURL:        *telemetryURL,
-			SeedDemo:            *seedDemo,
-			Bus:                 sharedBus,
+			Config:                cfg,
+			ServiceVersion:        app.Version,
+			InternalToken:         trimmedInternalToken,
+			WebhookSecret:         cfg.EventBusWebhookSecret,
+			AllowInsecureNoAuth:   *allowInsecure,
+			AllowPrivateSubscribe: *allowPrivateSubscribe,
+			AllowedSubscribeHosts: parsedAllowedHosts,
+			RuntimeURL:            *runtimeURL,
+			TelemetryURL:          *telemetryURL,
+			SeedDemo:              *seedDemo,
+			Bus:                   sharedBus,
 		})
 	case "runtime":
 		svc, err = cluster.NewRuntimeService(cluster.RuntimeServiceConfig{
@@ -446,7 +462,7 @@ func runSplitComponent(component string, args []string) {
 				WasmNodeModule:   cfg.WasmNodeModule,
 			},
 			EgressProxyAddr:     cfg.EgressProxyAddr,
-			InternalToken:       *internalToken,
+			InternalToken:       trimmedInternalToken,
 			AllowInsecureNoAuth: *allowInsecure,
 		})
 	case "gateway":
@@ -577,6 +593,47 @@ func withNonSSEWriteTimeout(next http.Handler, timeout time.Duration) http.Handl
 	})
 }
 
+func runHealthcheck(args []string) {
+	fs := flag.NewFlagSet("healthcheck", flag.ExitOnError)
+	targetURL := fs.String("url", "http://127.0.0.1:8080/v1/health", "健康检查 HTTP 端点 URL")
+	timeout := fs.Duration("timeout", 2*time.Second, "健康检查超时时间")
+	_ = fs.Parse(args)
+
+	if err := checkHealth(context.Background(), *targetURL, *timeout); err != nil {
+		fmt.Fprintf(os.Stderr, "healthcheck failed: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+func checkHealth(ctx context.Context, targetURL string, timeout time.Duration) error {
+	return checkHealthWithClient(ctx, targetURL, timeout, nil)
+}
+
+func checkHealthWithClient(ctx context.Context, targetURL string, timeout time.Duration, client *http.Client) error {
+	if timeout <= 0 {
+		timeout = 2 * time.Second
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, strings.TrimSpace(targetURL), nil)
+	if err != nil {
+		return err
+	}
+	if client == nil {
+		client = &http.Client{Timeout: timeout}
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("unexpected status %d from %s", resp.StatusCode, targetURL)
+	}
+	return nil
+}
+
 func printUsage() {
 	fmt.Println(`EvoRegistry (智体工具舱) v4.0 — AI 原生多智能体工具资产账本与有界自愈中心
 
@@ -590,5 +647,7 @@ func printUsage() {
                                          以标准 MCP Stdio JSON-RPC 模式启动（可直接挂载至 Agent）
   core | runtime | gateway | sandbox | telemetry | worker
                                          模式 B：生产微服务拆分入口（同一二进制按职责独立部署）
+  healthcheck [--url http://127.0.0.1:8080/v1/health] [--timeout 2s]
+                                         容器健康检查子命令（兼容零 Shell Distroless 镜像）
   version                                打印构建版本信息`)
 }

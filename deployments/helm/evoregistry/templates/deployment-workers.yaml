@@ -1,11 +1,28 @@
 {{- $fullname := include "evoregistry.fullname" . -}}
 {{- $coreURL := printf "http://%s:%v" $fullname .Values.service.port -}}
-{{- $ebArgs := list "--event-bus" .Values.eventBus.driver "--nats-url" .Values.eventBus.url "--nats-stream" .Values.eventBus.stream -}}
-{{- $cpRepo := default .Values.image.repository .Values.controlPlaneImage.repository -}}
-{{- $cpTag := default .Values.image.tag .Values.controlPlaneImage.tag -}}
+{{- $useNATS := or (eq .Values.eventBus.driver "nats") (eq .Values.eventBus.driver "nats_jetstream") -}}
+{{- $useWebhook := eq .Values.eventBus.driver "webhook" -}}
+{{- $ebArgs := list "--event-bus" .Values.eventBus.driver -}}
+{{- if $useNATS -}}
+{{- $ebArgs = concat $ebArgs (list "--nats-url" .Values.eventBus.url "--nats-stream" .Values.eventBus.stream) -}}
+{{- end -}}
 {{- $rtArgs := list "runtime" "--addr" (printf "0.0.0.0:%v" .Values.service.port) "--target-core" $coreURL "--executor" .Values.workers.runtime.executor "--egress-addr" .Values.workers.runtime.egressAddr -}}
+{{- $gwArgs := concat (list "gateway" "--addr" (printf "0.0.0.0:%v" .Values.service.port) "--target-core" $coreURL) $ebArgs -}}
+{{- if $useWebhook -}}
+{{- $gwArgs = concat $gwArgs (list "--advertise-url" (printf "http://%s-gateway:%v/v1/events/ingest" $fullname .Values.service.port)) -}}
+{{- end -}}
 {{- $sbArgs := concat (list "sandbox" "--addr" (printf "0.0.0.0:%v" .Values.service.port) "--target-core" $coreURL "--driver" .Values.workers.sandbox.driver "--microvm-backend" .Values.workers.sandbox.microvmBackend) $ebArgs -}}
+{{- if $useWebhook -}}
+{{- $sbArgs = concat $sbArgs (list "--advertise-url" (printf "http://%s-sandbox:%v/v1/events/ingest" $fullname .Values.service.port)) -}}
+{{- end -}}
+{{- $telArgs := concat (list "telemetry" "--addr" (printf "0.0.0.0:%v" .Values.service.port) "--target-core" $coreURL) $ebArgs -}}
+{{- if $useWebhook -}}
+{{- $telArgs = concat $telArgs (list "--advertise-url" (printf "http://%s-telemetry:%v/v1/events/ingest" $fullname .Values.service.port)) -}}
+{{- end -}}
 {{- $wkArgs := concat (list "worker" "--addr" (printf "0.0.0.0:%v" .Values.service.port) "--target-core" $coreURL "--max-attempts" (printf "%v" .Values.workers.darwinWorker.maxAttempts) "--llm-provider" .Values.llm.provider) $ebArgs -}}
+{{- if $useWebhook -}}
+{{- $wkArgs = concat $wkArgs (list "--advertise-url" (printf "http://%s-worker:%v/v1/events/ingest" $fullname .Values.service.port)) -}}
+{{- end -}}
 {{- if .Values.llm.model }}
 {{- $wkArgs = concat $wkArgs (list "--llm-model" .Values.llm.model) -}}
 {{- end }}
@@ -14,9 +31,9 @@
 {{- end }}
 {{- $workerList := list
   (dict "name" "runtime" "enabled" .Values.workers.runtime.enabled "replicas" .Values.workers.runtime.replicaCount "useControlPlaneImage" false "args" $rtArgs)
-  (dict "name" "gateway" "enabled" .Values.workers.gateway.enabled "replicas" .Values.workers.gateway.replicaCount "useControlPlaneImage" false "args" (concat (list "gateway" "--addr" (printf "0.0.0.0:%v" .Values.service.port) "--target-core" $coreURL) $ebArgs))
+  (dict "name" "gateway" "enabled" .Values.workers.gateway.enabled "replicas" .Values.workers.gateway.replicaCount "useControlPlaneImage" false "args" $gwArgs)
   (dict "name" "sandbox" "enabled" .Values.workers.sandbox.enabled "replicas" .Values.workers.sandbox.replicaCount "useControlPlaneImage" false "args" $sbArgs)
-  (dict "name" "telemetry" "enabled" .Values.workers.telemetry.enabled "replicas" .Values.workers.telemetry.replicaCount "useControlPlaneImage" true "args" (concat (list "telemetry" "--addr" (printf "0.0.0.0:%v" .Values.service.port) "--target-core" $coreURL) $ebArgs))
+  (dict "name" "telemetry" "enabled" .Values.workers.telemetry.enabled "replicas" .Values.workers.telemetry.replicaCount "useControlPlaneImage" true "args" $telArgs)
   (dict "name" "worker" "enabled" .Values.workers.darwinWorker.enabled "replicas" .Values.workers.darwinWorker.replicaCount "useControlPlaneImage" true "args" $wkArgs)
 -}}
 {{- range $w := $workerList }}
@@ -51,9 +68,9 @@ spec:
       containers:
         - name: {{ $w.name }}
           {{- if $w.useControlPlaneImage }}
-          image: "{{ $cpRepo }}:{{ $cpTag }}"
+          image: {{ include "evoregistry.controlPlaneImage" $ | quote }}
           {{- else }}
-          image: "{{ $.Values.image.repository }}:{{ $.Values.image.tag }}"
+          image: {{ include "evoregistry.image" $ | quote }}
           {{- end }}
           imagePullPolicy: {{ $.Values.image.pullPolicy }}
           args:
@@ -68,11 +85,13 @@ spec:
                 secretKeyRef:
                   name: {{ $.Values.auth.existingSecret }}
                   key: {{ $.Values.auth.internalTokenKey }}
+            {{- if and $useWebhook (ne $w.name "runtime") }}
             - name: EVOREGISTRY_WEBHOOK_SECRET
               valueFrom:
                 secretKeyRef:
                   name: {{ $.Values.auth.existingSecret }}
                   key: {{ $.Values.auth.webhookSecretKey }}
+            {{- end }}
             {{- if eq $w.name "worker" }}
             - name: OPENAI_API_KEY
               valueFrom:
@@ -112,6 +131,7 @@ spec:
               mountPath: /tmp
       volumes:
         - name: tmp
-          emptyDir: {}
+          emptyDir:
+            sizeLimit: {{ $.Values.tmpVolumeSizeLimit }}
 {{- end }}
 {{- end }}

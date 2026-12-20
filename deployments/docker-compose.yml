@@ -1,13 +1,15 @@
-# EvoRegistry — 四平面六服务容器化部署清单（单一加固镜像，按子命令拆分独立扩缩容与网络隔离）
+# EvoRegistry — 四平面六服务容器化部署清单（控制面 Distroless 与执行面 Alpine 分离构建 + 内部隔离网络）
+# 注意：runtime-pool 与 sandbox-runner 仅接入 internal_net（internal: true），默认阻断直连外网；
+# 如需在 container 模式下让沙盒访问宿主机 Egress Proxy，请显式设置 EVOREGISTRY_EGRESS_ADDR=0.0.0.0:18081。
 services:
   core:
     build:
       context: ..
       dockerfile: Dockerfile
-      target: runtime
+      target: control-plane
       args:
         VERSION: "1.0.0"
-    image: evoregistry:1.0.0
+    image: evoregistry-control-plane:1.0.0
     command:
       - "core"
       - "--config"
@@ -26,6 +28,9 @@ services:
       - "http://runtime-pool:8080"
       - "--telemetry-url"
       - "http://telemetry:8080"
+      - "--allowed-subscribe-hosts"
+      - "gateway,sandbox-runner,telemetry,darwin-worker"
+      - "--allow-private-subscribe"
     ports:
       - "127.0.0.1:8080:8080" # Control API & MCP Gateway
     volumes:
@@ -48,7 +53,7 @@ services:
       - EVOREGISTRY_PG_DSN=${EVOREGISTRY_PG_DSN:-}
       - EVOREGISTRY_NATS_URL=${EVOREGISTRY_NATS_URL:-}
     healthcheck:
-      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/v1/health"]
+      test: ["CMD", "/usr/local/bin/evoregistry", "healthcheck", "--url", "http://127.0.0.1:8080/v1/health"]
       interval: 10s
       timeout: 3s
       retries: 5
@@ -61,7 +66,7 @@ services:
       target: runtime
       args:
         VERSION: "1.0.0"
-    image: evoregistry:1.0.0
+    image: evoregistry-runtime:1.0.0
     depends_on:
       core:
         condition: service_healthy
@@ -74,7 +79,7 @@ services:
       - "--executor"
       - "${EVOREGISTRY_EXECUTOR:-subprocess}"
       - "--egress-addr"
-      - "0.0.0.0:18081"
+      - "${EVOREGISTRY_EGRESS_ADDR:-127.0.0.1:0}"
     tmpfs:
       - /tmp
     read_only: true
@@ -87,7 +92,7 @@ services:
     environment:
       - EVOREGISTRY_INTERNAL_TOKEN=${EVOREGISTRY_INTERNAL_TOKEN:?EVOREGISTRY_INTERNAL_TOKEN must be set}
     healthcheck:
-      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/v1/health"]
+      test: ["CMD", "/usr/local/bin/evoregistry", "healthcheck", "--url", "http://127.0.0.1:8080/v1/health"]
       interval: 10s
       timeout: 3s
       retries: 5
@@ -100,7 +105,7 @@ services:
       target: runtime
       args:
         VERSION: "1.0.0"
-    image: evoregistry:1.0.0
+    image: evoregistry-runtime:1.0.0
     depends_on:
       core:
         condition: service_healthy
@@ -124,6 +129,11 @@ services:
     environment:
       - EVOREGISTRY_INTERNAL_TOKEN=${EVOREGISTRY_INTERNAL_TOKEN:?EVOREGISTRY_INTERNAL_TOKEN must be set}
       - EVOREGISTRY_WEBHOOK_SECRET=${EVOREGISTRY_WEBHOOK_SECRET:?EVOREGISTRY_WEBHOOK_SECRET must be set}
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/evoregistry", "healthcheck", "--url", "http://127.0.0.1:8080/v1/health"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
     restart: unless-stopped
 
   sandbox-runner:
@@ -133,7 +143,7 @@ services:
       target: runtime
       args:
         VERSION: "1.0.0"
-    image: evoregistry:1.0.0
+    image: evoregistry-runtime:1.0.0
     depends_on:
       core:
         condition: service_healthy
@@ -159,16 +169,21 @@ services:
     environment:
       - EVOREGISTRY_INTERNAL_TOKEN=${EVOREGISTRY_INTERNAL_TOKEN:?EVOREGISTRY_INTERNAL_TOKEN must be set}
       - EVOREGISTRY_WEBHOOK_SECRET=${EVOREGISTRY_WEBHOOK_SECRET:?EVOREGISTRY_WEBHOOK_SECRET must be set}
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/evoregistry", "healthcheck", "--url", "http://127.0.0.1:8080/v1/health"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
     restart: unless-stopped
 
   telemetry:
     build:
       context: ..
       dockerfile: Dockerfile
-      target: runtime
+      target: control-plane
       args:
         VERSION: "1.0.0"
-    image: evoregistry:1.0.0
+    image: evoregistry-control-plane:1.0.0
     depends_on:
       core:
         condition: service_healthy
@@ -193,16 +208,21 @@ services:
     environment:
       - EVOREGISTRY_INTERNAL_TOKEN=${EVOREGISTRY_INTERNAL_TOKEN:?EVOREGISTRY_INTERNAL_TOKEN must be set}
       - EVOREGISTRY_WEBHOOK_SECRET=${EVOREGISTRY_WEBHOOK_SECRET:?EVOREGISTRY_WEBHOOK_SECRET must be set}
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/evoregistry", "healthcheck", "--url", "http://127.0.0.1:8080/v1/health"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
     restart: unless-stopped
 
   darwin-worker:
     build:
       context: ..
       dockerfile: Dockerfile
-      target: runtime
+      target: control-plane
       args:
         VERSION: "1.0.0"
-    image: evoregistry:1.0.0
+    image: evoregistry-control-plane:1.0.0
     depends_on:
       core:
         condition: service_healthy
@@ -233,6 +253,11 @@ services:
       - EVOREGISTRY_WEBHOOK_SECRET=${EVOREGISTRY_WEBHOOK_SECRET:?EVOREGISTRY_WEBHOOK_SECRET must be set}
       - OPENAI_API_KEY=${OPENAI_API_KEY:-}
       - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/evoregistry", "healthcheck", "--url", "http://127.0.0.1:8080/v1/health"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
     restart: unless-stopped
 
 networks:

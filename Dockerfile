@@ -1,6 +1,6 @@
 # EvoRegistry v4.0 — 纯 Go 零第三方依赖三阶段加固镜像构建
-# 1. builder: 静态编译并注入 VERSION
-FROM golang:1.24.0-alpine3.21@sha256:2d40d4fc278dad38be0777d5e2a88a2c6dee51b0b29c97a764fc6c6a11ca893c AS builder
+# 1. builder: 原生平台交叉静态编译并注入 VERSION（避免 buildx QEMU 模拟降速）
+FROM --platform=$BUILDPLATFORM golang:1.24.0-alpine3.21@sha256:2d40d4fc278dad38be0777d5e2a88a2c6dee51b0b29c97a764fc6c6a11ca893c AS builder
 
 ARG VERSION=1.0.0
 ARG TARGETOS=linux
@@ -12,7 +12,8 @@ COPY cmd ./cmd
 COPY internal ./internal
 COPY pkg ./pkg
 COPY web ./web
-COPY configs ./configs
+COPY configs/config.prod.yaml ./configs/config.prod.yaml
+COPY configs/registry-policy.example.yaml ./configs/registry-policy.example.yaml
 
 RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w -X github.com/evoregistry/evoregistry/internal/app.Version=${VERSION}" -o /out/evoregistry ./cmd/evoregistry \
     && mkdir -p /out-data/embedded \
@@ -24,12 +25,12 @@ FROM gcr.io/distroless/static-debian12:nonroot@sha256:afa5c872c891853ca7fcf1f12c
 WORKDIR /app
 COPY --from=builder /out/evoregistry /usr/local/bin/evoregistry
 COPY --from=builder --chown=65532:65532 /out-data /data
-COPY configs /app/configs
+COPY --from=builder /src/configs /app/configs
 
 USER 65532:65532
 EXPOSE 8080
 ENTRYPOINT ["/usr/local/bin/evoregistry"]
-CMD ["server", "--config", "/app/configs/config.prod.yaml", "--addr", "0.0.0.0:8080"]
+CMD ["core", "--addr", "0.0.0.0:8080", "--storage", "postgres"]
 
 # 3. runtime: 默认最终目标，包含 python3 与 nodejs（适用于 gateway / runtime / sandbox / All-in-One）
 FROM alpine:3.21.3@sha256:a8560b36e8b8210634f77d9f7f9efd7ffa463e380b75e2e74aff4511df3ef88c AS runtime
@@ -42,9 +43,9 @@ RUN apk add --no-cache ca-certificates python3 nodejs \
 
 WORKDIR /app
 COPY --from=builder /out/evoregistry /usr/local/bin/evoregistry
-COPY configs /app/configs
+COPY --from=builder /src/configs /app/configs
 
 USER 65532:65532
 EXPOSE 8080
 ENTRYPOINT ["/usr/local/bin/evoregistry"]
-CMD ["server", "--config", "/app/configs/config.prod.yaml", "--addr", "0.0.0.0:8080"]
+CMD ["server", "--addr", "0.0.0.0:8080", "--executor", "subprocess"]

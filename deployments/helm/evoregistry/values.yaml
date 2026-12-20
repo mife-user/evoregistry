@@ -4,11 +4,13 @@ image:
   repository: ghcr.io/evoregistry/evoregistry
   pullPolicy: IfNotPresent
   tag: "1.0.0"
+  digest: ""
 
 # 可选：为 core / telemetry / worker 指定基于 --target control-plane 构建的零解释器 Distroless 镜像
 controlPlaneImage:
   repository: ""
   tag: ""
+  digest: ""
 
 imagePullSecrets: []
 nameOverride: ""
@@ -46,6 +48,8 @@ resources:
     cpu: "1"
     memory: 512Mi
 
+tmpVolumeSizeLimit: 256Mi
+
 autoscaling:
   enabled: true
   minReplicas: 2
@@ -59,6 +63,18 @@ podDisruptionBudget:
 networkPolicy:
   enabled: true
   ingressFrom: []
+  # 当启用 observability.serviceMonitor.enabled 时，建议显式配置 Prometheus namespaceSelector/podSelector
+  metricsFrom: []
+  dnsPort: 53
+  postgresPort: 5432
+  natsPort: 4222
+  otlpPorts:
+    - 4317
+    - 4318
+  runtimeEgressPorts:
+    - 443
+  llmEgressPorts:
+    - 443
   dnsPeers:
     - namespaceSelector:
         matchLabels:

@@ -1,6 +1,13 @@
 {{- $fullname := include "evoregistry.fullname" . -}}
-{{- $cpRepo := default .Values.image.repository .Values.controlPlaneImage.repository -}}
-{{- $cpTag := default .Values.image.tag .Values.controlPlaneImage.tag -}}
+{{- $isPG := or (eq .Values.storage.driver "postgres") (eq .Values.storage.driver "postgresql") -}}
+{{- $isEmbedded := eq .Values.storage.driver "embedded" -}}
+{{- $useNATS := or (eq .Values.eventBus.driver "nats") (eq .Values.eventBus.driver "nats_jetstream") -}}
+{{- $useWebhook := eq .Values.eventBus.driver "webhook" -}}
+{{- if $useWebhook -}}
+{{- if or (and .Values.workers.gateway.enabled (gt (int .Values.workers.gateway.replicaCount) 1)) (and .Values.workers.sandbox.enabled (gt (int .Values.workers.sandbox.replicaCount) 1)) (and .Values.workers.telemetry.enabled (gt (int .Values.workers.telemetry.replicaCount) 1)) (and .Values.workers.darwinWorker.enabled (gt (int .Values.workers.darwinWorker.replicaCount) 1)) -}}
+{{- fail "eventBus.driver=webhook does not support replicaCount > 1 for gateway/sandbox/telemetry/darwinWorker; set worker replicaCount=1 or use nats_jetstream" -}}
+{{- end -}}
+{{- end -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -9,7 +16,13 @@ metadata:
     {{- include "evoregistry.labels" . | nindent 4 }}
     app.kubernetes.io/component: core
 spec:
+  {{- if $isEmbedded }}
+  replicas: 1
+  strategy:
+    type: Recreate
+  {{- else }}
   replicas: {{ .Values.replicaCount }}
+  {{- end }}
   selector:
     matchLabels:
       {{- include "evoregistry.selectorLabels" . | nindent 6 }}
@@ -34,7 +47,7 @@ spec:
       {{- end }}
       containers:
         - name: core
-          image: "{{ $cpRepo }}:{{ $cpTag }}"
+          image: {{ include "evoregistry.controlPlaneImage" . | quote }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           args:
             - "core"
@@ -48,10 +61,17 @@ spec:
             - "{{ .Values.storage.dataDir }}"
             - "--event-bus"
             - "{{ .Values.eventBus.driver }}"
+            {{- if $useNATS }}
             - "--nats-url"
             - "{{ .Values.eventBus.url }}"
             - "--nats-stream"
             - "{{ .Values.eventBus.stream }}"
+            {{- end }}
+            {{- if $useWebhook }}
+            - "--allow-private-subscribe"
+            - "--allowed-subscribe-hosts"
+            - "{{ $fullname }}-gateway,{{ $fullname }}-sandbox,{{ $fullname }}-telemetry,{{ $fullname }}-worker"
+            {{- end }}
             {{- if .Values.workers.runtime.enabled }}
             - "--runtime-url"
             - "http://{{ $fullname }}-runtime:{{ .Values.service.port }}"
@@ -80,12 +100,15 @@ spec:
                 secretKeyRef:
                   name: {{ .Values.auth.existingSecret }}
                   key: {{ .Values.auth.webhookSecretKey }}
+                  {{- if not $useWebhook }}
+                  optional: true
+                  {{- end }}
             - name: EVOREGISTRY_PG_DSN
               valueFrom:
                 secretKeyRef:
                   name: {{ .Values.storage.existingSecret }}
                   key: {{ .Values.storage.dsnKey }}
-                  {{- if ne .Values.storage.driver "postgres" }}
+                  {{- if not $isPG }}
                   optional: true
                   {{- end }}
           livenessProbe:
@@ -117,11 +140,12 @@ spec:
           configMap:
             name: {{ $fullname }}-config
         - name: data
-          {{- if and .Values.persistence.enabled .Values.persistence.existingClaim }}
+          {{- if .Values.persistence.enabled }}
           persistentVolumeClaim:
-            claimName: {{ .Values.persistence.existingClaim }}
+            claimName: {{ required "persistence.existingClaim is required when persistence.enabled=true" .Values.persistence.existingClaim }}
           {{- else }}
           emptyDir: {}
           {{- end }}
         - name: tmp
-          emptyDir: {}
+          emptyDir:
+            sizeLimit: {{ .Values.tmpVolumeSizeLimit }}

@@ -35,3 +35,27 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- default "default" .Values.serviceAccount.name -}}
 {{- end -}}
 {{- end -}}
+
+{{- define "evoregistry.image" -}}
+{{- $img := default dict .Values.image -}}
+{{- $repo := default "ghcr.io/evoregistry/evoregistry" $img.repository -}}
+{{- if $img.digest -}}
+{{- printf "%s@%s" $repo $img.digest -}}
+{{- else -}}
+{{- printf "%s:%s" $repo (default .Chart.AppVersion $img.tag) -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "evoregistry.controlPlaneImage" -}}
+{{- $img := default dict .Values.image -}}
+{{- $cp := default dict .Values.controlPlaneImage -}}
+{{- if $cp.repository -}}
+{{- if $cp.digest -}}
+{{- printf "%s@%s" $cp.repository $cp.digest -}}
+{{- else -}}
+{{- printf "%s:%s" $cp.repository (default (default .Chart.AppVersion $img.tag) $cp.tag) -}}
+{{- end -}}
+{{- else -}}
+{{- include "evoregistry.image" . -}}
+{{- end -}}
+{{- end -}}

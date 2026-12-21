@@ -39,7 +39,7 @@ jobs:
 
       - name: Configure GitHub Pages
         id: pages
-        uses: actions/configure-pages@983d7736b9b2aa5fc8a731d7cb5bc4236a29ea97 # v5.0.0
+        uses: actions/configure-pages@983d7736d9b0ae728b81ab479565c72886d7745b # v5
 
       - name: Build zero-dependency docs portal
         env:
@@ -48,7 +48,7 @@ jobs:
           go run ./scripts/build_pages.go -out _site -repo-url "${REPO_URL}"
 
       - name: Upload Pages artifact
-        uses: actions/upload-pages-artifact@56afc609e742d7fa8ba0cd1f639fa7bfefcef694 # v3.0.1
+        uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa # v3
         with:
           path: _site
 
@@ -61,4 +61,4 @@ jobs:
     steps:
       - name: Deploy to GitHub Pages
         id: deployment
-        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4.0.5
+        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4

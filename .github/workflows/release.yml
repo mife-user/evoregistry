@@ -62,7 +62,7 @@ jobs:
               echo "Expected default non-dev startup without secrets to fail closed for ${IMG}" >&2
               exit 1
             fi
-            if ! printf '%s' "${OUT}" | grep -iEq 'fail-closed|admin_token|admintoken|evoregistry_internal_token|鉴权|storage'; then
+            if ! printf '%s' "${OUT}" | grep -iEq 'Fail-Closed|AdminToken|admin_token|EVOREGISTRY_INTERNAL_TOKEN|鉴权|storage'; then
               echo "Unexpected failure reason for ${IMG}: ${OUT}" >&2
               exit 1
             fi

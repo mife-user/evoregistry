@@ -21,10 +21,10 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
-      - name: Setup Go 1.24
+      - name: Setup Go 1.27.5
         uses: actions/setup-go@f111f3307d8850f501ac008e886eec1fd1932a34 # v5.3.0
         with:
-          go-version: "1.24.0"
+          go-version: "1.27.5"
 
       - name: Vet and Race Test Suite
         run: |
@@ -38,14 +38,14 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
-      - name: Setup Go 1.24
+      - name: Setup Go 1.27.5
         uses: actions/setup-go@f111f3307d8850f501ac008e886eec1fd1932a34 # v5.3.0
         with:
-          go-version: "1.24.0"
+          go-version: "1.27.5"
 
       - name: Run govulncheck
         run: |
-          go run golang.org/x/vuln/cmd/govulncheck@v1.1.4 ./...
+          go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
 
       - name: Build and verify hardened container images
         run: |
@@ -73,7 +73,7 @@ jobs:
           for IMG in evoregistry:control-plane-check evoregistry:runtime-check; do
             docker run --rm \
               -v /var/run/docker.sock:/var/run/docker.sock:ro \
-              aquasec/trivy:0.59.1@sha256:029e990b328d149bf0a9ffe355919041e1f86192db2df47e217f8a36dd42ceac \
+              aquasec/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36 \
               image --exit-code 1 --severity CRITICAL,HIGH --ignore-unfixed "${IMG}"
           done
 
@@ -103,10 +103,10 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
-      - name: Setup Go 1.24
+      - name: Setup Go 1.27.5
         uses: actions/setup-go@f111f3307d8850f501ac008e886eec1fd1932a34 # v5.3.0
         with:
-          go-version: "1.24.0"
+          go-version: "1.27.5"
 
       - name: Determine release version
         id: ver
@@ -175,3 +175,36 @@ jobs:
         with:
           name: evoregistry-helm-chart
           path: dist-helm/*
+
+  release:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs:
+      - verify
+      - security-scan
+      - build
+      - helm-package
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download all release artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          ls -la release-assets
+          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+            gh release upload "${RELEASE_TAG}" release-assets/* --clobber
+          else
+            gh release create "${RELEASE_TAG}" release-assets/* \
+              --title "EvoRegistry ${RELEASE_TAG}" \
+              --generate-notes
+          fi

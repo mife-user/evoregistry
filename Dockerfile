@@ -1,6 +1,6 @@
 # EvoRegistry v4.0 — 纯 Go 零第三方依赖三阶段加固镜像构建
 # 1. builder: 原生平台交叉静态编译并注入 VERSION（避免 buildx QEMU 模拟降速）
-FROM --platform=$BUILDPLATFORM golang:1.24.0-alpine3.21@sha256:2d40d4fc278dad38be0777d5e2a88a2c6dee51b0b29c97a764fc6c6a11ca893c AS builder
+FROM --platform=$BUILDPLATFORM golang:1.27.5-alpine3.25@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa AS builder
 
 ARG VERSION=1.0.0
 ARG TARGETOS=linux
@@ -33,7 +33,7 @@ ENTRYPOINT ["/usr/local/bin/evoregistry"]
 CMD ["core", "--addr", "0.0.0.0:8080", "--storage", "postgres"]
 
 # 3. runtime: 默认最终目标，包含 python3 与 nodejs（适用于 gateway / runtime / sandbox / All-in-One）
-FROM alpine:3.21.3@sha256:a8560b36e8b8210634f77d9f7f9efd7ffa463e380b75e2e74aff4511df3ef88c AS runtime
+FROM alpine:3.25.1@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e AS runtime
 
 RUN apk add --no-cache ca-certificates python3 nodejs \
     && addgroup -g 65532 -S evoregistry \

@@ -1,0 +1,55 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-labelledby="logoTitle logoDesc">
+  <title id="logoTitle">EvoRegistry Logo</title>
+  <desc id="logoDesc">Hexagonal zero-trust vault enclosing a self-healing evolution orbit and dual-lock core.</desc>
+  <defs>
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0f172a"/>
+      <stop offset="55%" stop-color="#13294b"/>
+      <stop offset="100%" stop-color="#0c3a4c"/>
+    </linearGradient>
+    <linearGradient id="hexStroke" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="50%" stop-color="#3b82f6"/>
+      <stop offset="100%" stop-color="#10b981"/>
+    </linearGradient>
+    <linearGradient id="coreGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#60a5fa"/>
+      <stop offset="100%" stop-color="#34d399"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Rounded icon frame -->
+  <rect x="4" y="4" width="120" height="120" rx="28" fill="url(#bgGrad)"/>
+  <rect x="4.75" y="4.75" width="118.5" height="118.5" rx="27.25" fill="none" stroke="rgba(148,163,184,0.22)" stroke-width="1.5"/>
+
+  <!-- Outer hexagonal registry vault -->
+  <polygon points="64,17 104,40 104,88 64,111 24,88 24,40"
+           fill="rgba(15,23,42,0.55)" stroke="url(#hexStroke)" stroke-width="3.5" stroke-linejoin="round"/>
+
+  <!-- Subtle inner dual-lock hexagon -->
+  <polygon points="64,28 94,45.5 94,82.5 64,100 34,82.5 34,45.5"
+           fill="none" stroke="rgba(56,189,248,0.26)" stroke-width="1.5" stroke-dasharray="5 4" stroke-linejoin="round"/>
+
+  <!-- Self-healing orbit arc -->
+  <path d="M 43 49 A 26 26 0 0 1 85 49" fill="none" stroke="#38bdf8" stroke-width="3" stroke-linecap="round"/>
+  <path d="M 85 79 A 26 26 0 0 1 43 79" fill="none" stroke="#34d399" stroke-width="3" stroke-linecap="round"/>
+
+  <!-- Orbit directional arrows -->
+  <polygon points="88,43 87,52 79,48" fill="#38bdf8"/>
+  <polygon points="40,85 41,76 49,80" fill="#34d399"/>
+
+  <!-- Stylized E / Tool capsule core -->
+  <rect x="47" y="49" width="34" height="6.5" rx="3.25" fill="url(#coreGrad)"/>
+  <rect x="47" y="60.75" width="25" height="6.5" rx="3.25" fill="#e2e8f0"/>
+  <rect x="47" y="72.5" width="34" height="6.5" rx="3.25" fill="url(#coreGrad)"/>
+
+  <!-- Immutable content-hash nodes -->
+  <circle cx="64" cy="17" r="4" fill="#38bdf8"/>
+  <circle cx="104" cy="40" r="3.5" fill="#60a5fa"/>
+  <circle cx="104" cy="88" r="3.5" fill="#10b981"/>
+  <circle cx="64" cy="111" r="4" fill="#34d399"/>
+  <circle cx="24" cy="88" r="3.5" fill="#38bdf8"/>
+  <circle cx="24" cy="40" r="3.5" fill="#60a5fa"/>
+  <!-- Active canary dot on middle bar -->
+  <circle cx="79" cy="64" r="3.75" fill="#10b981"/>
+</svg>

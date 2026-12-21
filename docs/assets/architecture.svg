@@ -1,0 +1,136 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1160 560" width="1160" height="560" role="img" aria-labelledby="archTitle archDesc">
+  <title id="archTitle">EvoRegistry v4.0 Four-Plane Architecture</title>
+  <desc id="archDesc">Control Plane, Data Plane, Verification Plane, and Autonomy &amp; Observability Plane with bounded 3-attempt Darwin self-healing loop.</desc>
+  <defs>
+    <linearGradient id="archBg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0b1220"/>
+      <stop offset="100%" stop-color="#111c33"/>
+    </linearGradient>
+    <marker id="arrowBlue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#38bdf8"/>
+    </marker>
+    <marker id="arrowGreen" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#34d399"/>
+    </marker>
+    <marker id="arrowAmber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#fbbf24"/>
+    </marker>
+    <marker id="arrowPurple" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#a78bfa"/>
+    </marker>
+  </defs>
+
+  <rect width="1160" height="560" rx="18" fill="url(#archBg)"/>
+  <rect x="0.75" y="0.75" width="1158.5" height="558.5" rx="17.25" fill="none" stroke="rgba(148,163,184,0.22)" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <text x="36" y="42" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, sans-serif" font-size="22" font-weight="700" fill="#f8fafc">EvoRegistry v4.0 — Four-Plane Zero-Trust Architecture</text>
+  <text x="36" y="64" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" fill="#94a3b8">Single Static Binary (All-in-One)  |  6-Microservice Split Mode  |  CloudEvents v1.0 Event Bus</text>
+
+  <!-- Plane 1: Control Plane -->
+  <g transform="translate(36, 92)">
+    <rect width="526" height="190" rx="12" fill="rgba(30,64,175,0.16)" stroke="#3b82f6" stroke-width="1.5"/>
+    <rect x="14" y="14" width="132" height="22" rx="11" fill="rgba(59,130,246,0.28)"/>
+    <text x="80" y="29" text-anchor="middle" font-family="-apple-system, 'Segoe UI', sans-serif" font-size="11.5" font-weight="700" fill="#bfdbfe">CONTROL PLANE</text>
+    <text x="158" y="29" font-family="ui-monospace, Consolas, monospace" font-size="11.5" fill="#93c5fd">ledger · alias · policy · authz</text>
+
+    <rect x="14" y="50" width="160" height="58" rx="8" fill="#0f172a" stroke="rgba(96,165,250,0.4)"/>
+    <text x="94" y="73" text-anchor="middle" font-family="-apple-system, 'Segoe UI', sans-serif" font-size="12.5" font-weight="600" fill="#f8fafc">Immutable Ledger</text>
+    <text x="94" y="92" text-anchor="middle" font-family="ui-monospace, Consolas, monospace" font-size="10.5" fill="#94a3b8">RFC 8785 · Outbox</text>
+
+    <rect x="184" y="50" width="160" height="58" rx="8" fill="#0f172a" stroke="rgba(96,165,250,0.4)"/>
+    <text x="264" y="73" text-anchor="middle" font-family="-apple-system, 'Segoe UI', sans-serif" font-size="12.5" font-weight="600" fill="#f8fafc">Lock-Free Router</text>
+    <text x="264" y="92" text-anchor="middle" font-family="ui-monospace, Consolas, monospace" font-size="10.5" fill="#94a3b8">atomic.Pointer · 4 Modes</text>
+
+    <rect x="354" y="50" width="158" height="58" rx="8" fill="#0f172a" stroke="rgba(96,165,250,0.4)"/>
+    <text x="433" y="73" text-anchor="middle" font-family="-apple-system, 'Segoe UI', sans-serif" font-size="12.5" font-weight="600" fill="#f8fafc">RBAC &amp; Audit Chain</text>
+    <text x="433" y="92" text-anchor="middle" font-family="ui-monospace, Consolas, monospace" font-size="10.5" fill="#94a3b8">5 Roles · SoD · SHA-256</text>
+
+    <rect x="14" y="120" width="498" height="54" rx="8" fill="#0f172a" stroke="rgba(96,165,250,0.28)"/>
+    <text x="263" y="143" text-anchor="middle" font-family="-apple-system, 'Segoe UI', sans-serif" font-size="12" font-weight="600" fill="#e2e8f0">Storage &amp; BYO Policy Engine</text>
+    <text x="263" y="161" text-anchor="middle" font-family="ui-monospace, Consolas, monospace" font-size="10.5" fill="#94a3b8">Memory+WAL  |  EmbeddedStore (CRC32)  |  Pure-Go PG v3 SCRAM  |  HMAC Webhooks</text>
+  </g>
+
+  <!-- Plane 2: Data Plane -->
+  <g transform="translate(598, 92)">
+    <rect width="526" height="190" rx="12" fill="rgba(14,165,233,0.14)" stroke="#38bdf8" stroke-width="1.5"/>
+    <rect x="14" y="14" width="114" height="22" rx="11" fill="rgba(56,189,248,0.26)"/>
+    <text x="71" y="29" text-anchor="middle" font-family="-apple-system, 'Segoe UI', sans-serif" font-size="11.5" font-weight="700" fill="#bae6fd">DATA PLANE</text>
+    <text x="140" y="29" font-family="ui-monospace, Consolas, monospace" font-size="11.5" fill="#7dd3fc">mcp · runtime · egress · netsec</text>
+
+    <rect x="14" y="50" width="160" height="58" rx="8" fill="#0f172a" stroke="rgba(56,189,248,0.4)"/>
+    <text x="94" y="73" text-anchor="middle" font-family="-apple-system, 'Segoe UI', sans-serif" font-size="12.5" font-weight="600" fill="#f8fafc">MCP Gateway</text>
+    <text x="94" y="92" text-anchor="middle" font-family="ui-monospace, Consolas, monospace" font-size="10.5" fill="#94a3b8">HTTP / SSE / Stdio</text>
+
+    <rect x="184" y="50" width="160" height="58" rx="8" fill="#0f172a" stroke="rgba(56,189,248,0.4)"/>
+    <text x="264" y="73" text-anchor="middle" font-family="-apple-system, 'Segoe UI', sans-serif" font-size="12.5" font-weight="600" fill="#f8fafc">Skill DAG Engine</text>
+    <text x="264" y="92" text-anchor="middle" font-family="ui-monospace, Consolas, monospace" font-size="10.5" fill="#94a3b8">JSONPath · Fallbacks</text>
+
+    <rect x="354" y="50" width="158" height="58" rx="8" fill="#0f172a" stroke="rgba(56,189,248,0.4)"/>
+    <text x="433" y="73" text-anchor="middle" font-family="-apple-system, 'Segoe UI', sans-serif" font-size="12.5" font-weight="600" fill="#f8fafc">Egress Proxy + VCR</text>
+    <text x="433" y="92" text-anchor="middle" font-family="ui-monospace, Consolas, monospace" font-size="10.5" fill="#94a3b8">SSRF Block · Capture</text>
+
+    <rect x="14" y="120" width="498" height="54" rx="8" fill="#0f172a" stroke="rgba(56,189,248,0.28)"/>
+    <text x="263" y="143" text-anchor="middle" font-family="-apple-system, 'Segoe UI', sans-serif" font-size="12" font-weight="600" fill="#e2e8f0">Agents &amp; Controlled Runtime Execution</text>
+    <text x="263" y="161" text-anchor="middle" font-family="ui-monospace, Consolas, monospace" font-size="10.5" fill="#94a3b8">direct · shadow_mirror · canary_split · probation · quarantined_open</text>
+  </g>
+
+  <!-- Plane 3: Verification Plane -->
+  <g transform="translate(36, 316)">
+    <rect width="526" height="190" rx="12" fill="rgba(16,185,129,0.13)" stroke="#10b981" stroke-width="1.5"/>
+    <rect x="14" y="14" width="158" height="22" rx="11" fill="rgba(16,185,129,0.26)"/>
+    <text x="93" y="29" text-anchor="middle" font-family="-apple-system, 'Segoe UI', sans-serif" font-size="11.5" font-weight="700" fill="#a7f3d0">VERIFICATION PLANE</text>
+    <text x="184" y="29" font-family="ui-monospace, Consolas, monospace" font-size="11.5" fill="#6ee7b7">gateway · sandbox · schema</text>
+
+    <rect x="14" y="50" width="160" height="58" rx="8" fill="#0f172a" stroke="rgba(52,211,153,0.4)"/>
+    <text x="94" y="73" text-anchor="middle" font-family="-apple-system, 'Segoe UI', sans-serif" font-size="12.5" font-weight="600" fill="#f8fafc">Dual-Lock Gateway</text>
+    <text x="94" y="92" text-anchor="middle" font-family="ui-monospace, Consolas, monospace" font-size="10.5" fill="#94a3b8">Permission · Contract</text>
+
+    <rect x="184" y="50" width="160" height="58" rx="8" fill="#0f172a" stroke="rgba(52,211,153,0.4)"/>
+    <text x="264" y="73" text-anchor="middle" font-family="-apple-system, 'Segoe UI', sans-serif" font-size="12.5" font-weight="600" fill="#f8fafc">Isolated Python AST</text>
+    <text x="264" y="92" text-anchor="middle" font-family="ui-monospace, Consolas, monospace" font-size="10.5" fill="#94a3b8">python -I · Fail-Closed</text>
+
+    <rect x="354" y="50" width="158" height="58" rx="8" fill="#0f172a" stroke="rgba(52,211,153,0.4)"/>
+    <text x="433" y="73" text-anchor="middle" font-family="-apple-system, 'Segoe UI', sans-serif" font-size="12.5" font-weight="600" fill="#f8fafc">JSON Schema 2020-12</text>
+    <text x="433" y="92" text-anchor="middle" font-family="ui-monospace, Consolas, monospace" font-size="10.5" fill="#94a3b8">Pure-Go Draft Validator</text>
+
+    <rect x="14" y="120" width="498" height="54" rx="8" fill="#0f172a" stroke="rgba(52,211,153,0.28)"/>
+    <text x="263" y="143" text-anchor="middle" font-family="-apple-system, 'Segoe UI', sans-serif" font-size="12" font-weight="600" fill="#e2e8f0">3-Tier Pluggable Crash-Replay Sandboxes</text>
+    <text x="263" y="161" text-anchor="middle" font-family="ui-monospace, Consolas, monospace" font-size="10.5" fill="#94a3b8">Tier 0: Subprocess  |  Tier 1: Docker / Podman  |  Tier 2: Firecracker / Wasmtime</text>
+  </g>
+
+  <!-- Plane 4: Autonomy & Observability Plane -->
+  <g transform="translate(598, 316)">
+    <rect width="526" height="190" rx="12" fill="rgba(139,92,246,0.14)" stroke="#a78bfa" stroke-width="1.5"/>
+    <rect x="14" y="14" width="214" height="22" rx="11" fill="rgba(167,139,250,0.25)"/>
+    <text x="121" y="29" text-anchor="middle" font-family="-apple-system, 'Segoe UI', sans-serif" font-size="11.5" font-weight="700" fill="#ddd6fe">AUTONOMY &amp; OBSERVABILITY</text>
+    <text x="240" y="29" font-family="ui-monospace, Consolas, monospace" font-size="11.5" fill="#c4b5fd">telemetry · darwin · observability</text>
+
+    <rect x="14" y="50" width="160" height="58" rx="8" fill="#0f172a" stroke="rgba(167,139,250,0.4)"/>
+    <text x="94" y="73" text-anchor="middle" font-family="-apple-system, 'Segoe UI', sans-serif" font-size="12.5" font-weight="600" fill="#f8fafc">PII Redactor &amp; SLA</text>
+    <text x="94" y="92" text-anchor="middle" font-family="ui-monospace, Consolas, monospace" font-size="10.5" fill="#94a3b8">O(1) LRU · Redact Secret</text>
+
+    <rect x="184" y="50" width="160" height="58" rx="8" fill="#0f172a" stroke="rgba(167,139,250,0.4)"/>
+    <text x="264" y="73" text-anchor="middle" font-family="-apple-system, 'Segoe UI', sans-serif" font-size="12.5" font-weight="600" fill="#f8fafc">Darwin Healer (≤3×)</text>
+    <text x="264" y="92" text-anchor="middle" font-family="ui-monospace, Consolas, monospace" font-size="10.5" fill="#94a3b8">Redlock · BudgetGuard</text>
+
+    <rect x="354" y="50" width="158" height="58" rx="8" fill="#0f172a" stroke="rgba(167,139,250,0.4)"/>
+    <text x="433" y="73" text-anchor="middle" font-family="-apple-system, 'Segoe UI', sans-serif" font-size="12.5" font-weight="600" fill="#f8fafc">OTel &amp; Prometheus</text>
+    <text x="433" y="92" text-anchor="middle" font-family="ui-monospace, Consolas, monospace" font-size="10.5" fill="#94a3b8">/metrics · W3C Trace</text>
+
+    <rect x="14" y="120" width="498" height="54" rx="8" fill="#0f172a" stroke="rgba(167,139,250,0.28)"/>
+    <text x="263" y="143" text-anchor="middle" font-family="-apple-system, 'Segoe UI', sans-serif" font-size="12" font-weight="600" fill="#e2e8f0">LLM Patch Providers &amp; Circuit Breaker</text>
+    <text x="263" y="161" text-anchor="middle" font-family="ui-monospace, Consolas, monospace" font-size="10.5" fill="#94a3b8">OpenAI · Anthropic · Compatible · Deterministic Local  →  3× Fail = Quarantine</text>
+  </g>
+
+  <!-- Connecting arrows between planes -->
+  <line x1="562" y1="186" x2="594" y2="186" stroke="#38bdf8" stroke-width="2.2" marker-end="url(#arrowBlue)"/>
+  <line x1="861" y1="282" x2="861" y2="312" stroke="#a78bfa" stroke-width="2.2" marker-end="url(#arrowPurple)"/>
+  <line x1="598" y1="411" x2="566" y2="411" stroke="#fbbf24" stroke-width="2.2" marker-end="url(#arrowAmber)"/>
+  <line x1="299" y1="316" x2="299" y2="286" stroke="#34d399" stroke-width="2.2" marker-end="url(#arrowGreen)"/>
+
+  <!-- Footer flow legend -->
+  <text x="580" y="538" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" fill="#94a3b8">
+    1. Route Resolve (P99 &lt; 1ms)  →  2. SLA Breach &amp; Redacted Snapshot  →  3. Darwin Patch (≤3×)  →  4. Dual-Lock Audit &amp; Replay  →  5. Probation / Quarantine
+  </text>
+</svg>

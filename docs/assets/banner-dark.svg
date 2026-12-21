@@ -1,0 +1,86 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 320" width="1200" height="320" role="img" aria-labelledby="bannerTitleD bannerDescD">
+  <title id="bannerTitleD">EvoRegistry — AI-Native Multi-Agent Tool Registry</title>
+  <desc id="bannerDescD">Zero-dependency Go infrastructure for immutable tool governance, zero-trust execution, and bounded self-healing.</desc>
+  <defs>
+    <linearGradient id="surfaceD" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0b1120"/>
+      <stop offset="55%" stop-color="#0f1f3a"/>
+      <stop offset="100%" stop-color="#0b2a2f"/>
+    </linearGradient>
+    <linearGradient id="accentD" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="55%" stop-color="#60a5fa"/>
+      <stop offset="100%" stop-color="#34d399"/>
+    </linearGradient>
+    <linearGradient id="logoBgD" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#111d36"/>
+      <stop offset="100%" stop-color="#0c3a4c"/>
+    </linearGradient>
+    <pattern id="gridD" width="32" height="32" patternUnits="userSpaceOnUse">
+      <path d="M 32 0 L 0 0 0 32" fill="none" stroke="rgba(56,189,248,0.08)" stroke-width="1"/>
+    </pattern>
+  </defs>
+
+  <rect width="1200" height="320" rx="20" fill="url(#surfaceD)"/>
+  <rect width="1200" height="320" rx="20" fill="url(#gridD)"/>
+  <rect x="0.75" y="0.75" width="1198.5" height="318.5" rx="19.25" fill="none" stroke="rgba(56,189,248,0.28)" stroke-width="1.5"/>
+
+  <!-- Subtle architectural node graphic on right -->
+  <g opacity="0.34" stroke="#38bdf8" stroke-width="1.5" fill="none">
+    <path d="M 880 78 L 970 112 L 1060 72 L 1126 132"/>
+    <path d="M 880 242 L 970 198 L 1060 236 L 1126 176"/>
+    <path d="M 970 112 L 970 198"/>
+    <path d="M 1060 72 L 1060 236"/>
+    <circle cx="880" cy="78" r="5" fill="#60a5fa"/>
+    <circle cx="970" cy="112" r="7" fill="#38bdf8"/>
+    <circle cx="1060" cy="72" r="5" fill="#34d399"/>
+    <circle cx="1126" cy="132" r="6" fill="#38bdf8"/>
+    <circle cx="880" cy="242" r="5" fill="#34d399"/>
+    <circle cx="970" cy="198" r="7" fill="#60a5fa"/>
+    <circle cx="1060" cy="236" r="5" fill="#38bdf8"/>
+    <circle cx="1126" cy="176" r="6" fill="#34d399"/>
+  </g>
+
+  <!-- Emblem -->
+  <g transform="translate(76, 86) scale(1.16)">
+    <rect x="4" y="4" width="120" height="120" rx="28" fill="url(#logoBgD)" stroke="rgba(56,189,248,0.3)" stroke-width="1.5"/>
+    <polygon points="64,17 104,40 104,88 64,111 24,88 24,40"
+             fill="rgba(15,23,42,0.65)" stroke="url(#accentD)" stroke-width="3.5" stroke-linejoin="round"/>
+    <polygon points="64,28 94,45.5 94,82.5 64,100 34,82.5 34,45.5"
+             fill="none" stroke="rgba(56,189,248,0.32)" stroke-width="1.5" stroke-dasharray="5 4" stroke-linejoin="round"/>
+    <path d="M 43 49 A 26 26 0 0 1 85 49" fill="none" stroke="#38bdf8" stroke-width="3" stroke-linecap="round"/>
+    <path d="M 85 79 A 26 26 0 0 1 43 79" fill="none" stroke="#34d399" stroke-width="3" stroke-linecap="round"/>
+    <polygon points="88,43 87,52 79,48" fill="#38bdf8"/>
+    <polygon points="40,85 41,76 49,80" fill="#34d399"/>
+    <rect x="47" y="49" width="34" height="6.5" rx="3.25" fill="#60a5fa"/>
+    <rect x="47" y="60.75" width="25" height="6.5" rx="3.25" fill="#f1f5f9"/>
+    <rect x="47" y="72.5" width="34" height="6.5" rx="3.25" fill="#34d399"/>
+    <circle cx="79" cy="64" r="3.75" fill="#10b981"/>
+  </g>
+
+  <!-- Wordmark & copy -->
+  <text x="260" y="136" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="68" font-weight="800" letter-spacing="-1.5" fill="#f8fafc">
+    Evo<tspan fill="url(#accentD)">Registry</tspan>
+  </text>
+  <text x="262" y="180" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="22" font-weight="500" fill="#cbd5e1">
+    AI-Native Multi-Agent Tool Registry · Zero-Trust Execution · Bounded Self-Healing
+  </text>
+  <text x="262" y="212" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Microsoft YaHei', 'PingFang SC', sans-serif" font-size="16" font-weight="400" fill="#94a3b8">
+    智体工具舱 — The npm + Git + CI/CD control plane for production AI agent tools.
+  </text>
+
+  <!-- Feature pills -->
+  <g font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="600">
+    <rect x="262" y="236" width="168" height="30" rx="15" fill="rgba(59,130,246,0.18)" stroke="rgba(96,165,250,0.45)" stroke-width="1"/>
+    <text x="346" y="255.5" text-anchor="middle" fill="#bfdbfe">Pure Go 1.24 · 0 Deps</text>
+
+    <rect x="442" y="236" width="142" height="30" rx="15" fill="rgba(16,185,129,0.18)" stroke="rgba(52,211,153,0.45)" stroke-width="1"/>
+    <text x="513" y="255.5" text-anchor="middle" fill="#a7f3d0">MCP · OTel Native</text>
+
+    <rect x="596" y="236" width="162" height="30" rx="15" fill="rgba(14,165,233,0.18)" stroke="rgba(56,189,248,0.45)" stroke-width="1"/>
+    <text x="677" y="255.5" text-anchor="middle" fill="#bae6fd">Tier 0 / 1 / 2 Sandbox</text>
+
+    <rect x="770" y="236" width="136" height="30" rx="15" fill="rgba(148,163,184,0.16)" stroke="rgba(148,163,184,0.38)" stroke-width="1"/>
+    <text x="838" y="255.5" text-anchor="middle" fill="#e2e8f0">v1.0.0 GA · MIT</text>
+  </g>
+</svg>

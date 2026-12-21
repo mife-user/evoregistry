@@ -35,7 +35,8 @@ CMD ["core", "--addr", "0.0.0.0:8080", "--storage", "postgres"]
 # 3. runtime: 默认最终目标，包含 python3 与 nodejs（适用于 gateway / runtime / sandbox / All-in-One）
 FROM alpine:3.25.1@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e AS runtime
 
-RUN apk add --no-cache ca-certificates python3 nodejs \
+RUN apk upgrade --no-cache \
+    && apk add --no-cache ca-certificates python3 nodejs \
     && addgroup -g 65532 -S evoregistry \
     && adduser -D -S -u 65532 -G evoregistry evoregistry \
     && mkdir -p /data/embedded \

@@ -24,6 +24,9 @@ telemetry:
 sandbox:
   driver: "local_subprocess"
   default_timeout_ms: 5000
+  # allowed_fs_roots:
+  #   - "C:\\Users\\demo\\Desktop:rw"
+  #   - "/srv/evoregistry-work:ro"
 
 darwin:
   provider: "deterministic_local" # 生产切换为 openai_compatible / anthropic

@@ -30,6 +30,8 @@ telemetry:
 
 sandbox:
   driver: "firecracker" # 可选: container | firecracker | wasmtime
+  # allowed_fs_roots:
+  #   - "/srv/evoregistry-mounts:ro"
 
 darwin:
   provider: "anthropic"

@@ -128,3 +128,28 @@ func TestValidateAliasRefAndTransitionMatrixCoverage(t *testing.T) {
 		t.Error("expected unknown source state rejected")
 	}
 }
+
+func TestValidateMutationLocks_BlocksFSAllowlistChange(t *testing.T) {
+	parent := v1.ToolArtifact{
+		ContentHash:     "sha256:parent-fs",
+		Name:            "tool:fs_demo",
+		ActorRole:       v1.ActorHuman,
+		SideEffectLevel: v1.SideEffectIdempotentWrite,
+		SecurityManifest: v1.SecurityManifest{
+			EgressAllowlist:   []string{},
+			ForbiddenSyscalls: []string{"eval"},
+		},
+		Payload: v1.ToolPayload{Entrypoint: "main:execute", SourceCode: "def execute(p): return {}"},
+	}
+	cand := parent
+	cand.ActorRole = v1.ActorDarwin
+	cand.ParentHash = parent.ContentHash
+	cand.SecurityManifest = v1.SecurityManifest{
+		EgressAllowlist:   []string{},
+		FSAllowlist:       []v1.FSAllowRule{{Alias: "desk", Path: t.TempDir(), Mode: "rw"}},
+		ForbiddenSyscalls: []string{"eval"},
+	}
+	if err := ValidateMutationLocks(parent, cand); err == nil {
+		t.Fatal("expected darwin mutation adding fs_allowlist to be rejected")
+	}
+}

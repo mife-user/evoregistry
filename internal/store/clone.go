@@ -192,6 +192,7 @@ func cloneMap[K comparable, V any](in map[K]V) map[K]V {
 func cloneArtifactRecord(rec ArtifactRecord) ArtifactRecord {
 	cp := rec
 	cp.Artifact.SecurityManifest.EgressAllowlist = cloneSlice(rec.Artifact.SecurityManifest.EgressAllowlist)
+	cp.Artifact.SecurityManifest.FSAllowlist = cloneSlice(rec.Artifact.SecurityManifest.FSAllowlist)
 	cp.Artifact.SecurityManifest.ForbiddenSyscalls = cloneSlice(rec.Artifact.SecurityManifest.ForbiddenSyscalls)
 	if rec.Artifact.Contract.InputSchema != nil {
 		cp.Artifact.Contract.InputSchema = cloneAnyMap(rec.Artifact.Contract.InputSchema)

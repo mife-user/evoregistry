@@ -1238,6 +1238,7 @@ type RuntimeServiceConfig struct {
 	Container           runtime.ContainerConfig
 	MicroVM             runtime.MicroVMConfig
 	EgressProxyAddr     string
+	AllowedFSRoots      []string
 	InternalToken       string
 	AllowInsecureNoAuth bool
 	CoreURL             string
@@ -1285,7 +1286,7 @@ func NewRuntimeService(cfg RuntimeServiceConfig) (*RuntimeService, error) {
 		switch mode {
 		case "mock":
 		case "subprocess":
-			exec = runtime.NewSubprocessExecutor(runtime.SubprocessConfig{Egress: hook})
+			exec = runtime.NewSubprocessExecutor(runtime.SubprocessConfig{Egress: hook, AllowedFSRoots: cfg.AllowedFSRoots})
 		case "container":
 			ctrCfg := cfg.Container
 			if ctrCfg.Engine == "" {
@@ -1296,6 +1297,9 @@ func NewRuntimeService(cfg RuntimeServiceConfig) (*RuntimeService, error) {
 			}
 			if ctrCfg.ProxyHost == "" {
 				ctrCfg.ProxyHost = cfg.ProxyHost
+			}
+			if len(ctrCfg.AllowedFSRoots) == 0 && len(cfg.AllowedFSRoots) > 0 {
+				ctrCfg.AllowedFSRoots = append([]string(nil), cfg.AllowedFSRoots...)
 			}
 			if !strings.EqualFold(strings.TrimSpace(cfg.Mode), "dev") {
 				ctrCfg.RequireIsolatedNetwork = true
@@ -1440,6 +1444,7 @@ type ComponentServiceConfig struct {
 	WebhookSecret       string
 	AllowInsecureNoAuth bool
 	RequirePythonAST    bool
+	AllowedFSRoots      []string
 	NodeID              string
 	HTTPClient          *http.Client
 	Bus                 events.EventBus // 可选直接注入 NATSBus 等
@@ -1463,6 +1468,7 @@ func NewGatewayService(cfg ComponentServiceConfig) (*GatewayService, error) {
 	led := ledger.NewService(st, bus)
 	gw := gateway.NewSecurityGateway(st, led)
 	gw.SetRequirePythonAST(cfg.RequirePythonAST)
+	gw.SetAllowedFSRoots(cfg.AllowedFSRoots)
 	gw.RegisterSubscriptions(bus)
 	stopReg, err := startWebhookSubscriptionLoop(rbus, cfg.AdvertiseURL, []string{cloudevents.EventArtifactDraftCreated}, true)
 	if err != nil {
@@ -1493,6 +1499,7 @@ type SandboxServiceConfig struct {
 	ComponentServiceConfig
 	Mode            string
 	EgressProxyAddr string
+	AllowedFSRoots  []string
 	DriverName      string // mock | subprocess | container | microvm | firecracker | wasmtime
 	Container       runtime.ContainerConfig
 	MicroVM         runtime.MicroVMConfig
@@ -1545,9 +1552,12 @@ func NewSandboxService(cfg SandboxServiceConfig) (*SandboxService, error) {
 		case "", "mock":
 			sbDriver = sandbox.NewLocalDriverWithName(localRunner, "tier0-local-mock")
 		case "subprocess", "local_subprocess":
-			sbDriver = sandbox.NewLocalDriverWithName(runtime.NewSubprocessExecutor(runtime.SubprocessConfig{Egress: egressHook}).WithReplayVCR(true), "tier0-local-subprocess")
+			sbDriver = sandbox.NewLocalDriverWithName(runtime.NewSubprocessExecutor(runtime.SubprocessConfig{Egress: egressHook, AllowedFSRoots: cfg.AllowedFSRoots}).WithReplayVCR(true), "tier0-local-subprocess")
 		case "container":
 			ctrCfg := cfg.Container
+			if len(ctrCfg.AllowedFSRoots) == 0 && len(cfg.AllowedFSRoots) > 0 {
+				ctrCfg.AllowedFSRoots = append([]string(nil), cfg.AllowedFSRoots...)
+			}
 			if !strings.EqualFold(strings.TrimSpace(cfg.Mode), "dev") {
 				ctrCfg.RequireIsolatedNetwork = true
 			}

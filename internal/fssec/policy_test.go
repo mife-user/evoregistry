@@ -120,7 +120,7 @@ func TestValidateRules_SensitiveSystemPaths(t *testing.T) {
 		}
 		return
 	}
-	for _, p := range []string{"/etc", "/proc", "/var/run"} {
+	for _, p := range []string{"/etc", "/proc", "/run", "/var/run"} {
 		if _, err := ParseAllowedRoots([]string{p}); err == nil {
 			t.Fatalf("expected protected unix path %q to be rejected", p)
 		}

@@ -279,7 +279,9 @@ func checkNotRootOrSensitive(resolved, field string) error {
 	}
 
 	unixDenied := []string{
-		"/etc", "/proc", "/sys", "/dev", "/var/run", "/boot", "/sbin", "/usr/bin", "/usr/sbin", "/bin",
+		"/etc", "/proc", "/sys", "/dev", "/run", "/var/run", "/boot",
+		"/sbin", "/usr/bin", "/usr/sbin", "/bin", "/lib", "/lib64",
+		"/private/etc", "/private/var/run",
 	}
 	for _, d := range unixDenied {
 		if slash == d || strings.HasPrefix(slash, d+"/") {

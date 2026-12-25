@@ -43,6 +43,7 @@ type Config struct {
 	WasmNodeModule      string
 	EnableEgressProxy   bool
 	EgressProxyAddr    string
+	AllowedFSRoots     []string // 可选宿主机全局文件系统白名单根路径（如 /srv/work:ro 或 C:\Users\demo\Desktop:rw）
 	LLMProvider         string // "deterministic_local" | "openai" | "openai_compatible" | "anthropic"
 	LLMModel            string
 	LLMBaseURL          string

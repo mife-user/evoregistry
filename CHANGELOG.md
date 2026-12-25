@@ -2,6 +2,21 @@
 
 All notable changes to **EvoRegistry** are documented in this file. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [1.0.1] — 2026-12-25
+
+### Added
+- **Controlled Filesystem Allowlist (`fs_allowlist`)**:
+  - Added optional `fs_allowlist` rules (`alias`, `path`, `mode: "ro" | "rw"`) to `SecurityManifest` with `omitempty` to preserve existing artifact `content_hash` values.
+  - Added pure-Go `internal/fssec` policy validator enforcing host-level `allowed_fs_roots` ceiling (default empty / Fail-Closed), `:ro` / `:rw` caps, real-path symlink resolution, prefix-boundary (`filepath.Rel`) anti-spoofing, sensitive/root directory blocking, and Docker `--mount` delimiter injection guards.
+  - Integrated `fs_allowlist` into Darwin dual-lock mutation checks and RBAC `approve_security_manifest` approval workflows (including first-time non-dev submissions).
+  - Upgraded L1 `SecurityGateway`: validates `fs_allowlist` against host roots, adds `node_static_guard` (blocking `child_process`, `worker_threads`, `vm`, `process.binding`/`dlopen`), and conditionally enables `evoreg_fs` / `posixpath` / `ntpath` and dynamic/write `open()` in Python AST without opening `os`/`sys`/`pathlib`/`io`.
+  - Enforced runtime isolation across tiers:
+    - **Tier 0 (`subprocess`)**: Node.js native `--permission` (or `--experimental-permission` on Node 20–22.12) with per-root `--allow-fs-read`/`--allow-fs-write`; Python harness `_guarded_open` + controlled `evoreg_fs` module with `EVOREG_FS_MOUNTS`.
+    - **Tier 1 (`container`)**: read-only rootfs with exact `--mount type=bind,source=...,target=/workspace/mounts/<alias>[,readonly]` and `EVOREG_FS_MOUNTS` / `EVOREG_FS_POLICY`.
+    - **Tier 2 (`microvm`)**: Fail-Closed rejection (`FSPolicyViolation`) when `fs_allowlist` is declared.
+  - Isolated sandbox/Darwin replay (`ReplayVCR=true`) onto ephemeral per-run shadow directories so tests never touch real host directories.
+  - Added `--allowed-fs-roots` CLI flag, `sandbox.allowed_fs_roots` / `runtime.allowed_fs_roots` YAML keys, `EVOREGISTRY_ALLOWED_FS_ROOTS` env var, microservice wiring, and console status display.
+
 ## [1.0.0] — 2026-12-20 (GA + Waves 1–4 Hardening)
 
 ### Added

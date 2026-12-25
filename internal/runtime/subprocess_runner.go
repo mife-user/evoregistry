@@ -18,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/evoregistry/evoregistry/internal/fssec"
 	v1 "github.com/evoregistry/evoregistry/pkg/api/v1"
 )
 
@@ -59,6 +60,7 @@ type SubprocessConfig struct {
 	DefaultTimeout time.Duration
 	MaxOutputBytes int
 	AllowedEnvKeys []string
+	AllowedFSRoots []string
 	Egress         EgressHook
 	ReplayVCR      bool
 	WorkBaseDir    string
@@ -78,6 +80,7 @@ func NewSubprocessExecutor(cfg SubprocessConfig) *SubprocessExecutor {
 		cfg.MaxOutputBytes = defaultMaxOutputBytes
 	}
 	cfg.AllowedEnvKeys = slices.Clone(cfg.AllowedEnvKeys)
+	cfg.AllowedFSRoots = slices.Clone(cfg.AllowedFSRoots)
 	return &SubprocessExecutor{cfg: cfg}
 }
 
@@ -245,6 +248,26 @@ func (e *SubprocessExecutor) Execute(ctx context.Context, artifact v1.ToolArtifa
 	}
 	defer removeTempDirBestEffort(tmpDir)
 
+	resolvedFS, fsErr := fssec.ValidateRules(artifact.SecurityManifest.FSAllowlist, e.cfg.AllowedFSRoots)
+	if fsErr != nil {
+		return ExecutionResult{
+			Success:      false,
+			ErrorType:    "FSPolicyViolation",
+			ErrorMessage: fsErr.Error(),
+			DurationMS:   MeasureExecution(start),
+		}
+	}
+
+	fsPolicy, fsPrepErr := prepareSubprocessFSPolicy(tmpDir, resolvedFS, e.cfg.ReplayVCR)
+	if fsPrepErr != nil {
+		return ExecutionResult{
+			Success:      false,
+			ErrorType:    "SandboxSetupError",
+			ErrorMessage: fsPrepErr.Error(),
+			DurationMS:   MeasureExecution(start),
+		}
+	}
+
 	hasAllowlist := len(artifact.SecurityManifest.EgressAllowlist) > 0
 	if hasAllowlist && e.cfg.Egress == nil {
 		return ExecutionResult{
@@ -304,6 +327,27 @@ func (e *SubprocessExecutor) Execute(ctx context.Context, artifact v1.ToolArtifa
 		}
 	}
 
+	if lang == "node" {
+		permFlag, permErr := detectNodePermissionFlag(binPath)
+		if permErr != nil {
+			return ExecutionResult{
+				Success:      false,
+				ErrorType:    "RuntimeUnavailable",
+				ErrorMessage: permErr.Error(),
+				DurationMS:   MeasureExecution(start),
+			}
+		}
+		var permArgs []string
+		permArgs = append(permArgs, permFlag)
+		for _, rr := range fsPolicy.ReadRoots {
+			permArgs = append(permArgs, "--allow-fs-read="+rr)
+		}
+		for _, wr := range fsPolicy.WriteRoots {
+			permArgs = append(permArgs, "--allow-fs-write="+wr)
+		}
+		args = append(permArgs, args...)
+	}
+
 	if input == nil {
 		input = map[string]any{}
 	}
@@ -327,7 +371,7 @@ func (e *SubprocessExecutor) Execute(ctx context.Context, artifact v1.ToolArtifa
 	cmd := exec.CommandContext(runCtx, binPath, args...)
 	cmd.Dir = tmpDir
 	cmd.WaitDelay = subprocessWaitDelay
-	cmd.Env = e.buildSanitizedEnv(tmpDir, resolveBinDir(binPath), egressSess)
+	cmd.Env = e.buildSanitizedEnv(tmpDir, resolveBinDir(binPath), egressSess, fsPolicy)
 	cmd.Stdin = bytes.NewReader(inBytes)
 
 	stdoutBuf := newLimitedBuffer(maxOutput)
@@ -471,7 +515,7 @@ func resolveBinDir(binPath string) string {
 	return dir
 }
 
-func (e *SubprocessExecutor) buildSanitizedEnv(tmpDir, binDir string, sess *EgressSession) []string {
+func (e *SubprocessExecutor) buildSanitizedEnv(tmpDir, binDir string, sess *EgressSession, fsPol *runtimeFSPolicy) []string {
 	envMap := make(map[string]string)
 
 	if goruntime.GOOS == "windows" {
@@ -524,6 +568,15 @@ func (e *SubprocessExecutor) buildSanitizedEnv(tmpDir, binDir string, sess *Egre
 	envMap["PYTHONNOUSERSITE"] = "1"
 	envMap["PYTHONUTF8"] = "1"
 	envMap["NODE_DISABLE_COLORS"] = "1"
+
+	if fsPol != nil {
+		if mb, err := json.Marshal(fsPol.Mounts); err == nil {
+			envMap["EVOREG_FS_MOUNTS"] = string(mb)
+		}
+		if pb, err := json.Marshal(fsPol); err == nil {
+			envMap["EVOREG_FS_POLICY"] = string(pb)
+		}
+	}
 
 	if sess != nil && sess.ProxyURL != "" {
 		envMap["HTTP_PROXY"] = sess.ProxyURL
@@ -592,6 +645,7 @@ func isReservedEnvKey(k string) bool {
 		"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "SOCKS_PROXY", "SOCKS5_PROXY", "FTP_PROXY", "NO_PROXY",
 		"GLOBAL_AGENT_HTTP_PROXY", "NPM_CONFIG_PROXY", "NPM_CONFIG_HTTPS_PROXY",
 		"NODE_OPTIONS", "NODE_PATH", "NODE_EXTRA_CA_CERTS", "NODE_TLS_REJECT_UNAUTHORIZED",
+		"EVOREG_FS_MOUNTS", "EVOREG_FS_POLICY",
 		"REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "SSL_CERT_FILE", "SSL_CERT_DIR",
 		"GLIBC_TUNABLES", "GCONV_PATH", "HOSTALIASES",
 		"BASH_ENV", "ENV", "SHELLOPTS", "PS4":
@@ -783,16 +837,111 @@ func (b *limitedBuffer) String() string {
 }
 
 const pythonHarnessScript = `import asyncio
+import builtins
 import importlib.util
 import inspect
+import io
 import json
 import os
 import sys
 import traceback
+import types
+
+_ORIG_OPEN = builtins.open
+_ORIG_OS = os
 
 def write_result(path, payload):
-    with open(path, "w", encoding="utf-8") as f:
+    with _ORIG_OPEN(path, "w", encoding="utf-8") as f:
         json.dump(payload, f, ensure_ascii=False, allow_nan=False)
+
+def _norm_case(p):
+    return _ORIG_OS.path.normcase(_ORIG_OS.path.normpath(p))
+
+def _resolve_target(p):
+    if isinstance(p, int):
+        raise PermissionError("fs_allowlist violation: numeric file descriptor open() is forbidden")
+    raw = _ORIG_OS.fspath(p)
+    if isinstance(raw, bytes):
+        raw = raw.decode("utf-8", errors="surrogateescape")
+    abs_p = _ORIG_OS.path.abspath(raw)
+    return _ORIG_OS.path.realpath(abs_p)
+
+def _install_fs_guard():
+    raw_pol = _ORIG_OS.environ.pop("EVOREG_FS_POLICY", "")
+    try:
+        pol = json.loads(raw_pol) if raw_pol.strip() else {}
+    except Exception:
+        pol = {}
+    read_roots = [_norm_case(_ORIG_OS.path.realpath(p)) for p in (pol.get("read_roots") or [])]
+    write_roots = [_norm_case(_ORIG_OS.path.realpath(p)) for p in (pol.get("write_roots") or [])]
+    mounts_map = dict(pol.get("mounts") or {})
+
+    def _within(target, roots):
+        nt = _norm_case(target)
+        for r in roots:
+            try:
+                if _ORIG_OS.path.commonpath([nt, r]) == r:
+                    return True
+            except ValueError:
+                continue
+        return False
+
+    def _check_access(path, need_write=False):
+        real = _resolve_target(path)
+        roots = write_roots if need_write else read_roots
+        if not _within(real, roots):
+            kind = "write" if need_write else "read"
+            raise PermissionError(f"fs_allowlist violation: {kind} access denied for {real!r}")
+        return real
+
+    def _guarded_open(file, mode="r", *args, **kwargs):
+        if isinstance(mode, str):
+            need_write = any(ch in mode for ch in ("w", "a", "x", "+"))
+        else:
+            need_write = True
+        real = _check_access(file, need_write=need_write)
+        return _ORIG_OPEN(real, mode, *args, **kwargs)
+
+    def _mount_path(alias):
+        if alias not in mounts_map:
+            raise PermissionError(f"fs_allowlist violation: unknown fs mount alias {alias!r}")
+        return mounts_map[alias]
+
+    def _join(alias, *parts):
+        base = _mount_path(alias)
+        for part in parts:
+            if not isinstance(part, str) or "\x00" in part:
+                raise ValueError("path segment must be a valid string")
+        target = _ORIG_OS.path.join(base, *parts) if parts else base
+        return _check_access(target, need_write=False)
+
+    def _mkdir(alias, *parts):
+        base = _mount_path(alias)
+        target = _ORIG_OS.path.join(base, *parts) if parts else base
+        real = _check_access(target, need_write=True)
+        _ORIG_OS.makedirs(real, exist_ok=True)
+        return real
+
+    def _exists(alias, *parts):
+        real = _join(alias, *parts)
+        return _ORIG_OS.path.exists(real)
+
+    def _listdir(alias, *parts):
+        real = _join(alias, *parts)
+        return _ORIG_OS.listdir(real)
+
+    fs_mod = types.ModuleType("evoreg_fs")
+    fs_mod.mounts = lambda: dict(mounts_map)
+    fs_mod.mount_path = _mount_path
+    fs_mod.join = _join
+    fs_mod.open = _guarded_open
+    fs_mod.mkdir = _mkdir
+    fs_mod.exists = _exists
+    fs_mod.listdir = _listdir
+    sys.modules["evoreg_fs"] = fs_mod
+
+    builtins.open = _guarded_open
+    io.open = _guarded_open
 
 def _run_coroutine(coro):
     try:
@@ -827,9 +976,11 @@ def main():
         if not isinstance(params, dict):
             raise TypeError("input payload must be a JSON object")
 
-        user_dir = os.path.dirname(os.path.abspath(user_file))
+        user_dir = _ORIG_OS.path.dirname(_ORIG_OS.path.abspath(user_file))
         if user_dir not in sys.path:
             sys.path.append(user_dir)
+
+        _install_fs_guard()
 
         spec = importlib.util.spec_from_file_location("evoreg_user_tool", user_file)
         if spec is None or spec.loader is None:
@@ -849,10 +1000,14 @@ def main():
 
         write_result(result_file, {"success": True, "output": out})
     except Exception as exc:
+        err_type = type(exc).__name__
+        err_msg = str(exc)
+        if isinstance(exc, PermissionError) and "fs_allowlist violation" in err_msg:
+            err_type = "FSPolicyViolation"
         write_result(result_file, {
             "success": False,
-            "error_type": type(exc).__name__,
-            "error_message": str(exc),
+            "error_type": err_type,
+            "error_message": err_msg,
             "stack_trace": traceback.format_exc(),
         })
         sys.exit(1)
@@ -901,9 +1056,14 @@ async function main() {
     writeResult(resultFile, { success: true, output: out });
     process.exit(0);
   } catch (err) {
+    const code = err && err.code ? String(err.code) : "";
+    let errType = String((err && err.name) || "Error");
+    if (code === "ERR_ACCESS_DENIED") {
+      errType = "FSPolicyViolation";
+    }
     writeResult(resultFile, {
       success: false,
-      error_type: String((err && err.name) || "Error"),
+      error_type: errType,
       error_message: String((err && err.message) || err),
       stack_trace: String((err && err.stack) || err),
     });
@@ -913,3 +1073,80 @@ async function main() {
 
 main();
 `
+
+type runtimeFSPolicy struct {
+	ReadRoots  []string          `json:"read_roots"`
+	WriteRoots []string          `json:"write_roots"`
+	Mounts     map[string]string `json:"mounts"`
+}
+
+func prepareSubprocessFSPolicy(tmpDir string, rules []fssec.ResolvedRule, replayVCR bool) (*runtimeFSPolicy, error) {
+	pol := &runtimeFSPolicy{
+		ReadRoots:  []string{tmpDir},
+		WriteRoots: []string{tmpDir},
+		Mounts:     make(map[string]string, len(rules)),
+	}
+	for _, r := range rules {
+		target := r.HostPath
+		if replayVCR {
+			target = filepath.Join(tmpDir, "_evoreg_fs_shadow", r.Alias)
+			if err := os.MkdirAll(target, 0o700); err != nil {
+				return nil, fmt.Errorf("create fs shadow dir for %q: %w", r.Alias, err)
+			}
+		}
+		pol.Mounts[r.Alias] = target
+		pol.ReadRoots = append(pol.ReadRoots, target)
+		if r.Mode == v1.FSModeReadWrite {
+			pol.WriteRoots = append(pol.WriteRoots, target)
+		}
+	}
+	return pol, nil
+}
+
+var (
+	nodePermFlagMu    sync.Mutex
+	nodePermFlagCache = map[string]string{}
+)
+
+func detectNodePermissionFlag(binPath string) (string, error) {
+	nodePermFlagMu.Lock()
+	if cached, ok := nodePermFlagCache[binPath]; ok {
+		nodePermFlagMu.Unlock()
+		return cached, nil
+	}
+	nodePermFlagMu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), binaryProbeTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, binPath, "-v")
+	cmd.WaitDelay = subprocessWaitDelay
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return "", fmt.Errorf("probe node version failed: %w", err)
+	}
+	ver := strings.TrimPrefix(strings.TrimSpace(stdout.String()), "v")
+	parts := strings.Split(ver, ".")
+	if len(parts) < 2 {
+		return "", fmt.Errorf("unexpected node version string %q", stdout.String())
+	}
+	var major, minor int
+	if _, err := fmt.Sscanf(parts[0], "%d", &major); err != nil {
+		return "", fmt.Errorf("parse node major version %q: %w", ver, err)
+	}
+	_, _ = fmt.Sscanf(parts[1], "%d", &minor)
+	var flag string
+	switch {
+	case major > 22 || (major == 22 && minor >= 13):
+		flag = "--permission"
+	case major >= 20:
+		flag = "--experimental-permission"
+	default:
+		return "", fmt.Errorf("node version %s is too old for permission model (require >= 20.0.0)", ver)
+	}
+	nodePermFlagMu.Lock()
+	nodePermFlagCache[binPath] = flag
+	nodePermFlagMu.Unlock()
+	return flag, nil
+}

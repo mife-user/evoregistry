@@ -29,10 +29,23 @@ type RuntimeFingerprint struct {
 	MemoryLimitMB int    `json:"memory_limit_mb"`
 }
 
-// SecurityManifest 声明最小权限出向白名单与禁令清单。
+const (
+	FSModeReadOnly  = "ro"
+	FSModeReadWrite = "rw"
+)
+
+// FSAllowRule 声明单个受控宿主机目录白名单条目，通过逻辑别名跨平台/跨容器解耦物理路径。
+type FSAllowRule struct {
+	Alias string `json:"alias"`
+	Path  string `json:"path"`
+	Mode  string `json:"mode"` // "ro" | "rw"
+}
+
+// SecurityManifest 声明最小权限出向白名单、文件系统白名单与禁令清单。
 type SecurityManifest struct {
-	EgressAllowlist   []string `json:"egress_allowlist"`
-	ForbiddenSyscalls []string `json:"forbidden_syscalls"`
+	EgressAllowlist   []string      `json:"egress_allowlist"`
+	FSAllowlist       []FSAllowRule `json:"fs_allowlist,omitempty"`
+	ForbiddenSyscalls []string      `json:"forbidden_syscalls"`
 }
 
 // ContractSpec 定义工具的输入输出 JSON Schema 契约及指纹。

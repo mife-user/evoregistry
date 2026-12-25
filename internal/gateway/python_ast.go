@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/evoregistry/evoregistry/internal/fssec"
 	"github.com/evoregistry/evoregistry/internal/runtime"
 	v1 "github.com/evoregistry/evoregistry/pkg/api/v1"
 )
@@ -64,6 +65,8 @@ func (a *PythonASTAnalyzer) Inspect(candidate v1.ToolArtifact) (violations []str
 		"source_code":        candidate.Payload.SourceCode,
 		"forbidden_syscalls": candidate.SecurityManifest.ForbiddenSyscalls,
 		"has_egress":         len(candidate.SecurityManifest.EgressAllowlist) > 0,
+		"has_fs_allowlist":   len(candidate.SecurityManifest.FSAllowlist) > 0,
+		"has_fs_write":       fssec.HasWrite(candidate.SecurityManifest.FSAllowlist),
 	})
 	if err != nil {
 		return []string{fmt.Sprintf("[python_ast] failed to encode scan payload: %v", err)}, true
@@ -177,6 +180,9 @@ ALLOWED_MODULES = {
 # 当且仅当 SecurityManifest.EgressAllowlist 非空（受 L2 透明代理保护）时允许的 HTTP 客户端模块
 ALLOWED_EGRESS_MODULES = {"urllib.request", "http.client"}
 
+# 当且仅当 SecurityManifest.FSAllowlist 非空（受 evoreg_fs 与运行时守卫保护）时允许的受控路径模块
+ALLOWED_FS_MODULES = {"evoreg_fs", "posixpath", "ntpath"}
+
 FORBIDDEN_URLLIB_ATTRS = {"ProxyHandler", "build_opener", "install_opener"}
 
 FORBIDDEN_BUILTINS = {
@@ -210,10 +216,14 @@ def dotted_name(node):
             return base + "." + node.attr
     return ""
 
-def is_allowed_module(name, has_egress):
+def is_allowed_module(name, has_egress, has_fs=False):
     if not name:
         return False
-    allowed = ALLOWED_MODULES | (ALLOWED_EGRESS_MODULES if has_egress else set())
+    allowed = set(ALLOWED_MODULES)
+    if has_egress:
+        allowed |= ALLOWED_EGRESS_MODULES
+    if has_fs:
+        allowed |= ALLOWED_FS_MODULES
     if name in allowed:
         return True
     for mod in allowed:
@@ -250,11 +260,13 @@ class ImportPreCollector(ast.NodeVisitor):
             self._add(asname, target)
 
 class SecurityVisitor(ast.NodeVisitor):
-    def __init__(self, initial_aliases, custom_forbidden, has_egress):
+    def __init__(self, initial_aliases, custom_forbidden, has_egress, has_fs=False, has_fs_write=False):
         self.aliases = {k: set(v) for k, v in initial_aliases.items()}
         self.violations = []
         self.seen = set()
         self.has_egress = bool(has_egress)
+        self.has_fs = bool(has_fs)
+        self.has_fs_write = bool(has_fs_write)
         self.custom_forbidden = {s.strip() for s in custom_forbidden if isinstance(s, str) and s.strip()}
 
     def add_violation(self, msg):
@@ -321,7 +333,7 @@ class SecurityVisitor(ast.NodeVisitor):
             mod = alias.name
             asname = alias.asname or mod.split(".")[0]
             self._bind_alias(asname, mod if alias.asname else mod.split(".")[0])
-            if not is_allowed_module(mod, self.has_egress):
+            if not is_allowed_module(mod, self.has_egress, self.has_fs):
                 self.add_violation(f"line {node.lineno}: forbidden module import {mod!r} (not in allowlist)")
         self.generic_visit(node)
 
@@ -336,7 +348,7 @@ class SecurityVisitor(ast.NodeVisitor):
             target = f"{mod}.{alias.name}" if mod else alias.name
             asname = alias.asname or alias.name
             self._bind_alias(asname, target)
-            if not is_allowed_module(mod, self.has_egress) and not is_allowed_module(target, self.has_egress):
+            if not is_allowed_module(mod, self.has_egress, self.has_fs) and not is_allowed_module(target, self.has_egress, self.has_fs):
                 self.add_violation(f"line {node.lineno}: forbidden import from {mod!r} ({target!r} not in allowlist)")
             if mod == "urllib.request" and alias.name in FORBIDDEN_URLLIB_ATTRS:
                 self.add_violation(f"line {node.lineno}: forbidden proxy override import {target!r}")
@@ -391,7 +403,8 @@ class SecurityVisitor(ast.NodeVisitor):
                             path_node = kw.value
                             break
                 if path_node is None or not (isinstance(path_node, ast.Constant) and isinstance(path_node.value, str)):
-                    self.add_violation(f"line {node.lineno}: dynamic path in open() is forbidden")
+                    if not self.has_fs:
+                        self.add_violation(f"line {node.lineno}: dynamic path in open() is forbidden")
                 else:
                     norm_path = path_node.value.replace("\\", "/").lower()
                     for p in SENSITIVE_PATH_FRAGMENTS:
@@ -408,9 +421,11 @@ class SecurityVisitor(ast.NodeVisitor):
                             break
                 if mode_node is not None:
                     if not (isinstance(mode_node, ast.Constant) and isinstance(mode_node.value, str)):
-                        self.add_violation(f"line {node.lineno}: dynamic mode in open() is forbidden")
+                        if not self.has_fs_write:
+                            self.add_violation(f"line {node.lineno}: dynamic mode in open() is forbidden")
                     elif any(ch in mode_node.value for ch in ("w", "a", "x", "+")):
-                        self.add_violation(f"line {node.lineno}: write mode {mode_node.value!r} in open() is forbidden")
+                        if not self.has_fs_write:
+                            self.add_violation(f"line {node.lineno}: write mode {mode_node.value!r} in open() is forbidden")
 
         self.generic_visit(node)
 
@@ -437,6 +452,8 @@ def main():
     src = payload.get("source_code", "")
     custom = payload.get("forbidden_syscalls") or []
     has_egress = payload.get("has_egress", False)
+    has_fs = payload.get("has_fs_allowlist", False)
+    has_fs_write = payload.get("has_fs_write", False)
 
     try:
         tree = ast.parse(src)
@@ -446,7 +463,7 @@ def main():
 
     pre = ImportPreCollector()
     pre.visit(tree)
-    v = SecurityVisitor(pre.aliases, custom, has_egress)
+    v = SecurityVisitor(pre.aliases, custom, has_egress, has_fs, has_fs_write)
     v.visit(tree)
     print(json.dumps({"violations": v.violations}, ensure_ascii=False))
 

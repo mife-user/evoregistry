@@ -257,6 +257,19 @@ func LoadConfigFile(path string) (Config, error) {
 		if v, ok := asString(sb["wasm_node_module"]); ok {
 			cfg.WasmNodeModule = v
 		}
+		if rawRoots, exists := sb["allowed_fs_roots"]; exists {
+			cfg.AllowedFSRoots = appendFSRoots(cfg.AllowedFSRoots, rawRoots)
+		}
+	}
+	if rtMap, ok := asMap(root["runtime"]); ok {
+		if rawRoots, exists := rtMap["allowed_fs_roots"]; exists {
+			cfg.AllowedFSRoots = appendFSRoots(cfg.AllowedFSRoots, rawRoots)
+		}
+	}
+	if len(cfg.AllowedFSRoots) == 0 {
+		if envRoots := strings.TrimSpace(os.Getenv("EVOREGISTRY_ALLOWED_FS_ROOTS")); envRoots != "" {
+			cfg.AllowedFSRoots = appendFSRoots(nil, envRoots)
+		}
 	}
 	if dw, ok := asMap(root["darwin"]); ok {
 		if prov, ok := asString(dw["provider"]); ok && prov != "" {
@@ -540,4 +553,22 @@ func asFloat(v any) (float64, bool) {
 	default:
 		return 0, false
 	}
+}
+
+func appendFSRoots(dst []string, raw any) []string {
+	switch tv := raw.(type) {
+	case []any:
+		for _, item := range tv {
+			if s, ok := asString(item); ok && strings.TrimSpace(s) != "" {
+				dst = append(dst, strings.TrimSpace(s))
+			}
+		}
+	case string:
+		for _, part := range strings.Split(tv, ",") {
+			if p := strings.TrimSpace(part); p != "" {
+				dst = append(dst, p)
+			}
+		}
+	}
+	return dst
 }

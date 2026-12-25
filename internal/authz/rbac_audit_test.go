@@ -154,6 +154,15 @@ func TestRBACRolesNamespacesAndFailClosed(t *testing.T) {
 	if !HasSecurityManifestChange(m1, m3) {
 		t.Fatal("expected added egress allowlist entry to report change")
 	}
+	dirA := t.TempDir()
+	m4 := v1.SecurityManifest{
+		EgressAllowlist:   []string{"a", "b"},
+		FSAllowlist:       []v1.FSAllowRule{{Alias: "desk", Path: dirA, Mode: "rw"}},
+		ForbiddenSyscalls: []string{"exec"},
+	}
+	if !HasSecurityManifestChange(m1, m4) {
+		t.Fatal("expected added fs_allowlist entry to report change")
+	}
 }
 
 func TestAuditLogHashChainPersistenceAndExport(t *testing.T) {

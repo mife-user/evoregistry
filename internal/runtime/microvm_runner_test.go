@@ -757,3 +757,18 @@ func BenchmarkMicroVMWasmtimeDispatch(b *testing.B) {
 		}
 	}
 }
+
+func TestMicroVMRejectsFSAllowlistFailClosed(t *testing.T) {
+	exec := NewMicroVMExecutor(MicroVMConfig{
+		Backend: "wasmtime",
+		Runner:  &fakeWasmRunner{},
+	})
+	art := sampleMicroVMArtifact(nil)
+	art.SecurityManifest.FSAllowlist = []v1.FSAllowRule{
+		{Alias: "desk", Path: t.TempDir(), Mode: "rw"},
+	}
+	res := exec.Execute(context.Background(), art, nil)
+	if res.Success || res.ErrorType != "FSPolicyViolation" {
+		t.Fatalf("expected Tier 2 microvm to reject fs_allowlist with FSPolicyViolation, got %+v", res)
+	}
+}

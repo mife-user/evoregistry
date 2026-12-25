@@ -309,3 +309,63 @@ func TestSecurityGatewayPythonASTBlocksBypassTechniques(t *testing.T) {
 		t.Fatal("expected space-separated eval ('1+1') to be caught by bare-token lexical guard")
 	}
 }
+
+func TestSecurityGatewayFSAllowlistAndNodeGuard(t *testing.T) {
+	allowedRoot := t.TempDir()
+	gw := newTestGateway(t)
+	gw.SetAllowedFSRoots([]string{allowedRoot})
+
+	// 1. 未配置 allowed_fs_roots 时拒绝 fs_allowlist
+	noRootGW := newTestGateway(t)
+	fsArt := v1.ToolArtifact{
+		Name:      "tool:fs_py",
+		ActorRole: v1.ActorHuman,
+		RuntimeFingerprint: v1.RuntimeFingerprint{BaseImage: "python:3.11-slim"},
+		SecurityManifest: v1.SecurityManifest{
+			FSAllowlist: []v1.FSAllowRule{{Alias: "desk", Path: allowedRoot, Mode: "rw"}},
+		},
+		Payload: v1.ToolPayload{
+			Entrypoint: "main:execute",
+			SourceCode: `import evoreg_fs
+def execute(p):
+    with open(evoreg_fs.join("desk", "a.txt"), "w") as f:
+        f.write("ok")
+    return {"ok": True}
+`,
+		},
+	}
+	if res := noRootGW.Audit(v1.ToolArtifact{}, fsArt); res.Passed {
+		t.Fatal("expected fs_allowlist rejected when gateway allowed_fs_roots is empty")
+	}
+
+	// 2. Python + fs_allowlist(rw) 放行 evoreg_fs 与动态/写 open()，但仍拒绝 import os
+	if _, err := runtime.FindPythonBinary(); err == nil {
+		if res := gw.Audit(v1.ToolArtifact{}, fsArt); !res.Passed {
+			t.Fatalf("expected python evoreg_fs rw artifact to pass, got violations=%v", res.Violations)
+		}
+		roArt := fsArt
+		roArt.SecurityManifest.FSAllowlist = []v1.FSAllowRule{{Alias: "desk", Path: allowedRoot, Mode: "ro"}}
+		if res := gw.Audit(v1.ToolArtifact{}, roArt); res.Passed {
+			t.Fatal("expected python open('w') to be rejected under ro fs_allowlist")
+		}
+		osArt := fsArt
+		osArt.Payload.SourceCode = "import os\ndef execute(p):\n    return {'ok': True}\n"
+		if res := gw.Audit(v1.ToolArtifact{}, osArt); res.Passed {
+			t.Fatal("expected import os to remain forbidden even with fs_allowlist")
+		}
+	}
+
+	// 3. Node.js 静态守卫拦截 child_process 与 worker_threads
+	nodeBad := v1.ToolArtifact{
+		Name:               "tool:node_bad",
+		ActorRole:          v1.ActorHuman,
+		RuntimeFingerprint: v1.RuntimeFingerprint{BaseImage: "node:20-alpine"},
+		Payload: v1.ToolPayload{
+			Entrypoint: "main.mjs:execute",
+			SourceCode: `import cp from "node:child_process"; export function execute() { return {}; }`,
+		},
+	}
+	if res := gw.Audit(v1.ToolArtifact{}, nodeBad); res.Passed {
+		t.Fatal("expected node child_process import blocked by node_static_guard")
+	}
+}

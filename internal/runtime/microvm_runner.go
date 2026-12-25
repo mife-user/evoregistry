@@ -276,6 +276,14 @@ func (e *MicroVMExecutor) Execute(ctx context.Context, artifact v1.ToolArtifact,
 			DurationMS:   1,
 		}
 	}
+	if len(artifact.SecurityManifest.FSAllowlist) > 0 {
+		return ExecutionResult{
+			Success:      false,
+			ErrorType:    "FSPolicyViolation",
+			ErrorMessage: "fs_allowlist is not supported in Tier 2 microvm mode (fail-closed)",
+			DurationMS:   1,
+		}
+	}
 
 	backend, binPath, err := e.resolveBackend()
 	if err != nil {

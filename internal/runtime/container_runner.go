@@ -22,6 +22,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/evoregistry/evoregistry/internal/fssec"
 	v1 "github.com/evoregistry/evoregistry/pkg/api/v1"
 )
 
@@ -73,6 +74,7 @@ type ContainerConfig struct {
 	ProxyHost              string
 	DisableHostGateway     bool
 	AllowedImagePrefixes   []string // 可选允许镜像前缀白名单
+	AllowedFSRoots         []string // 可选宿主机全局文件系统白名单根路径
 	DefaultPythonImage     string
 	DefaultNodeImage       string
 	User                   string
@@ -129,6 +131,11 @@ func normalizeContainerConfig(cfg ContainerConfig) ContainerConfig {
 	}
 	if cfg.Runner == nil {
 		cfg.Runner = execCommandRunner{}
+	}
+	if len(cfg.AllowedFSRoots) > 0 {
+		cp := make([]string, len(cfg.AllowedFSRoots))
+		copy(cp, cfg.AllowedFSRoots)
+		cfg.AllowedFSRoots = cp
 	}
 	return cfg
 }
@@ -388,6 +395,26 @@ func (e *ContainerExecutor) Execute(ctx context.Context, artifact v1.ToolArtifac
 		}
 	}
 
+	resolvedFS, fsErr := fssec.ValidateRules(artifact.SecurityManifest.FSAllowlist, cfg.AllowedFSRoots)
+	if fsErr != nil {
+		return ExecutionResult{
+			Success:      false,
+			ErrorType:    "FSPolicyViolation",
+			ErrorMessage: fsErr.Error(),
+			DurationMS:   MeasureExecution(start),
+		}
+	}
+
+	fsMounts, fsPol, fsPrepErr := prepareContainerFSMounts(tmpDir, resolvedFS, cfg.ReplayVCR)
+	if fsPrepErr != nil {
+		return ExecutionResult{
+			Success:      false,
+			ErrorType:    "SandboxSetupError",
+			ErrorMessage: fsPrepErr.Error(),
+			DurationMS:   MeasureExecution(start),
+		}
+	}
+
 	containerCmd, err := prepareContainerRuntimeFiles(codeDir, lang, modName, funcName, extHint, artifact.Payload.SourceCode)
 	if err != nil {
 		return ExecutionResult{
@@ -445,7 +472,7 @@ func (e *ContainerExecutor) Execute(ctx context.Context, artifact v1.ToolArtifac
 
 	containerName := newContainerName()
 	proxyHost := e.effectiveProxyHost(cfg, engine)
-	args, err := e.buildDockerArgs(cfg, engine, containerName, image, codeDir, outDir, artifact, egressSess, proxyHost, containerCmd)
+	args, err := e.buildDockerArgs(cfg, engine, containerName, image, codeDir, outDir, artifact, egressSess, proxyHost, containerCmd, fsMounts, fsPol)
 	if err != nil {
 		return ExecutionResult{
 			Success:      false,
@@ -644,6 +671,8 @@ func (e *ContainerExecutor) buildDockerArgs(
 	egressSess *EgressSession,
 	proxyHost string,
 	containerCmd []string,
+	fsMounts []containerMountSpec,
+	fsPol *runtimeFSPolicy,
 ) ([]string, error) {
 	memMB := artifact.RuntimeFingerprint.MemoryLimitMB
 	if memMB <= 0 {
@@ -676,6 +705,13 @@ func (e *ContainerExecutor) buildDockerArgs(
 		"--mount", fmt.Sprintf("type=bind,source=%s,target=/workspace/code,readonly", codeDir),
 		"--mount", fmt.Sprintf("type=bind,source=%s,target=/workspace/out", outDir),
 	}
+	for _, m := range fsMounts {
+		mountSpec := fmt.Sprintf("type=bind,source=%s,target=%s", m.HostSource, m.ContainerTarget)
+		if m.ReadOnly {
+			mountSpec += ",readonly"
+		}
+		args = append(args, "--mount", mountSpec)
+	}
 
 	hasAllowlist := len(artifact.SecurityManifest.EgressAllowlist) > 0
 	if !hasAllowlist {
@@ -698,6 +734,14 @@ func (e *ContainerExecutor) buildDockerArgs(
 		"PYTHONNOUSERSITE=1",
 		"PYTHONUTF8=1",
 		"NODE_DISABLE_COLORS=1",
+	}
+	if fsPol != nil {
+		if mb, err := json.Marshal(fsPol.Mounts); err == nil {
+			envVars = append(envVars, "EVOREG_FS_MOUNTS="+string(mb))
+		}
+		if pb, err := json.Marshal(fsPol); err == nil {
+			envVars = append(envVars, "EVOREG_FS_POLICY="+string(pb))
+		}
 	}
 	if hasAllowlist && egressSess != nil && egressSess.ProxyURL != "" {
 		rewritten, err := rewriteProxyHostForContainer(egressSess.ProxyURL, proxyHost)
@@ -834,4 +878,47 @@ func newContainerName() string {
 		return fmt.Sprintf("evoreg-%d", time.Now().UnixNano())
 	}
 	return "evoreg-" + hex.EncodeToString(b[:])
+}
+
+type containerMountSpec struct {
+	Alias           string
+	HostSource      string
+	ContainerTarget string
+	ReadOnly        bool
+}
+
+func prepareContainerFSMounts(tmpDir string, rules []fssec.ResolvedRule, replayVCR bool) ([]containerMountSpec, *runtimeFSPolicy, error) {
+	pol := &runtimeFSPolicy{
+		ReadRoots:  []string{"/workspace/code", "/tmp"},
+		WriteRoots: []string{"/tmp"},
+		Mounts:     make(map[string]string, len(rules)),
+	}
+	mounts := make([]containerMountSpec, 0, len(rules))
+	for _, r := range rules {
+		hostSrc := r.HostPath
+		if replayVCR {
+			hostSrc = filepath.Join(tmpDir, "fs_shadow", r.Alias)
+			if err := os.MkdirAll(hostSrc, 0o777); err != nil {
+				return nil, nil, fmt.Errorf("create container fs shadow dir for %q: %w", r.Alias, err)
+			}
+			_ = os.Chmod(hostSrc, 0o777)
+		}
+		if strings.ContainsAny(hostSrc, ",\"\r\n") {
+			return nil, nil, fmt.Errorf("container fs mount path for %q contains forbidden delimiter", r.Alias)
+		}
+		target := "/workspace/mounts/" + r.Alias
+		ro := r.Mode != v1.FSModeReadWrite
+		mounts = append(mounts, containerMountSpec{
+			Alias:           r.Alias,
+			HostSource:      hostSrc,
+			ContainerTarget: target,
+			ReadOnly:        ro,
+		})
+		pol.Mounts[r.Alias] = target
+		pol.ReadRoots = append(pol.ReadRoots, target)
+		if !ro {
+			pol.WriteRoots = append(pol.WriteRoots, target)
+		}
+	}
+	return mounts, pol, nil
 }

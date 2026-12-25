@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/evoregistry/evoregistry/internal/fssec"
 	v1 "github.com/evoregistry/evoregistry/pkg/api/v1"
 )
 
@@ -380,7 +381,23 @@ func HasNamespaceAccess(p Principal, namespace string) bool {
 // HasSecurityManifestChange 顺序无关地检测父子制品之间 SecurityManifest 是否发生变更。
 func HasSecurityManifestChange(parent, child v1.SecurityManifest) bool {
 	return !equalStringSet(parent.EgressAllowlist, child.EgressAllowlist) ||
-		!equalStringSet(parent.ForbiddenSyscalls, child.ForbiddenSyscalls)
+		!equalStringSet(parent.ForbiddenSyscalls, child.ForbiddenSyscalls) ||
+		!equalFSAllowlist(parent.FSAllowlist, child.FSAllowlist)
+}
+
+func equalFSAllowlist(a, b []v1.FSAllowRule) bool {
+	if len(a) == 0 && len(b) == 0 {
+		return true
+	}
+	na := make([]string, 0, len(a))
+	for _, r := range a {
+		na = append(na, fssec.NormalizeRuleKey(r))
+	}
+	nb := make([]string, 0, len(b))
+	for _, r := range b {
+		nb = append(nb, fssec.NormalizeRuleKey(r))
+	}
+	return equalStringSet(na, nb)
 }
 
 func equalStringSet(a, b []string) bool {

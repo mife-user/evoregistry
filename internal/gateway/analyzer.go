@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 
 	"github.com/evoregistry/evoregistry/internal/events"
+	"github.com/evoregistry/evoregistry/internal/fssec"
 	"github.com/evoregistry/evoregistry/internal/ledger"
 	"github.com/evoregistry/evoregistry/internal/model"
 	"github.com/evoregistry/evoregistry/internal/store"
@@ -44,6 +45,8 @@ type SecurityGateway struct {
 	ledger           *ledger.Service
 	pythonAST        *PythonASTAnalyzer
 	requirePythonAST atomic.Bool
+	fsMu             sync.RWMutex
+	allowedFSRoots   []string
 }
 
 func NewSecurityGateway(st store.Store, led *ledger.Service) *SecurityGateway {
@@ -57,6 +60,30 @@ func NewSecurityGateway(st store.Store, led *ledger.Service) *SecurityGateway {
 // SetRequirePythonAST 控制提交 Python 制品时若宿主缺失 python3 是否 Fail-Closed 拒绝过审。
 func (g *SecurityGateway) SetRequirePythonAST(req bool) {
 	g.requirePythonAST.Store(req)
+}
+
+// SetAllowedFSRoots 设置宿主全局文件系统白名单根路径上限（用于校验制品 fs_allowlist）。
+func (g *SecurityGateway) SetAllowedFSRoots(roots []string) {
+	g.fsMu.Lock()
+	defer g.fsMu.Unlock()
+	if len(roots) == 0 {
+		g.allowedFSRoots = nil
+		return
+	}
+	cp := make([]string, len(roots))
+	copy(cp, roots)
+	g.allowedFSRoots = cp
+}
+
+func (g *SecurityGateway) getAllowedFSRoots() []string {
+	g.fsMu.RLock()
+	defer g.fsMu.RUnlock()
+	if len(g.allowedFSRoots) == 0 {
+		return nil
+	}
+	cp := make([]string, len(g.allowedFSRoots))
+	copy(cp, g.allowedFSRoots)
+	return cp
 }
 
 // RegisterSubscriptions 挂载事件总线监听新提交的 draft 制品。
@@ -198,7 +225,25 @@ func (g *SecurityGateway) Audit(parent, candidate v1.ToolArtifact) AuditResult {
 		}
 	}
 
-	// 4. 隔离态 Python AST 深度静态扫描（拦截别名导入、反射绕过、原始 socket 与语法错误）
+	// 4. 文件系统白名单校验（对照宿主全局 allowed_fs_roots，Fail-Closed）
+	if len(candidate.SecurityManifest.FSAllowlist) > 0 {
+		res.ChecksRun = append(res.ChecksRun, "fs_allowlist")
+		if _, fsErr := fssec.ValidateRules(candidate.SecurityManifest.FSAllowlist, g.getAllowedFSRoots()); fsErr != nil {
+			res.Passed = false
+			res.Violations = append(res.Violations, fmt.Sprintf("[fs_allowlist] %s", fsErr.Error()))
+		}
+	}
+
+	// 5. Node.js 静态高危模块与 API 守卫（补齐非 Python 制品的 L1 防护）
+	if !isPythonArtifact(candidate) {
+		res.ChecksRun = append(res.ChecksRun, "node_static_guard")
+		for _, v := range inspectNodeSource(code) {
+			res.Passed = false
+			res.Violations = append(res.Violations, v)
+		}
+	}
+
+	// 6. 隔离态 Python AST 深度静态扫描（拦截别名导入、反射绕过、原始 socket 与语法错误）
 	reqAST := g.requirePythonAST.Load()
 	if g.pythonAST != nil {
 		astViolations, ran := g.pythonAST.Inspect(candidate)
@@ -240,4 +285,20 @@ func matchesForbiddenToken(code, token string) bool {
 		return re.MatchString(code)
 	}
 	return strings.Contains(code, token)
+}
+
+var (
+	nodeForbiddenModuleRe = regexp.MustCompile(`(?i)(?:require\s*\(\s*['"](?:node:)?(child_process|worker_threads|vm|inspector|cluster|dgram)['"]\s*\)|from\s*['"](?:node:)?(child_process|worker_threads|vm|inspector|cluster|dgram)['"]|import\s*\(\s*['"](?:node:)?(child_process|worker_threads|vm|inspector|cluster|dgram)['"]\s*\))`)
+	nodeForbiddenAPIRe    = regexp.MustCompile(`\bprocess\s*\.\s*(binding|dlopen|_linkedBinding)\b`)
+)
+
+func inspectNodeSource(code string) []string {
+	var out []string
+	if m := nodeForbiddenModuleRe.FindString(code); m != "" {
+		out = append(out, fmt.Sprintf("[node_static_guard] forbidden module import detected: %q", m))
+	}
+	if m := nodeForbiddenAPIRe.FindString(code); m != "" {
+		out = append(out, fmt.Sprintf("[node_static_guard] forbidden process API detected: %q", m))
+	}
+	return out
 }

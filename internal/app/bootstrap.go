@@ -40,7 +40,7 @@ import (
 
 var (
 	// Version 可在 Release 构建时通过 -ldflags "-X github.com/evoregistry/evoregistry/internal/app.Version=..." 注入。
-	Version = "1.0.0"
+	Version = "1.0.1"
 )
 
 const defaultSkillMaxConcurrency = 16
@@ -139,6 +139,10 @@ func (a *Application) runtimeModesSnapshot() map[string]any {
 	if a.Darwin != nil {
 		budget = a.Darwin.BudgetSnapshot()
 	}
+	allowedFSRoots := a.Config.AllowedFSRoots
+	if allowedFSRoots == nil {
+		allowedFSRoots = []string{}
+	}
 	return map[string]any{
 		"modes": map[string]bool{
 			"auto_heal":            autoHeal,
@@ -164,6 +168,7 @@ func (a *Application) runtimeModesSnapshot() map[string]any {
 			"llm_provider":       a.Config.LLMProvider,
 			"darwin_lock_driver": a.Config.DarwinLockDriver,
 			"egress_proxy_addr":  egressAddr,
+			"allowed_fs_roots":   allowedFSRoots,
 		},
 		"budget": budget,
 		"components": map[string]string{
@@ -340,13 +345,15 @@ func NewAllInOneWithDeps(cfg config.Config, customStore store.Store, customBus e
 	}
 
 	subExec := runtime.NewSubprocessExecutor(runtime.SubprocessConfig{
-		Egress: egressHook,
+		Egress:         egressHook,
+		AllowedFSRoots: cfg.AllowedFSRoots,
 	})
 	ctrExec := runtime.NewContainerExecutor(runtime.ContainerConfig{
 		Engine:                 cfg.ContainerEngine,
 		NetworkName:            cfg.ContainerNetwork,
 		RequireIsolatedNetwork: !strings.EqualFold(strings.TrimSpace(cfg.Mode), "dev"),
 		ProxyHost:              cfg.ContainerProxyHost,
+		AllowedFSRoots:         cfg.AllowedFSRoots,
 		Egress:                 egressHook,
 	})
 	microVMExec := runtime.NewMicroVMExecutor(runtime.MicroVMConfig{
@@ -416,6 +423,7 @@ func NewAllInOneWithDeps(cfg config.Config, customStore store.Store, customBus e
 
 	gw := gateway.NewSecurityGateway(st, led)
 	gw.SetRequirePythonAST(!strings.EqualFold(strings.TrimSpace(cfg.Mode), "dev"))
+	gw.SetAllowedFSRoots(cfg.AllowedFSRoots)
 	sb := sandbox.NewRunner(sbDriver, st, led, rt)
 	tel := telemetry.NewCollector(cfg.Telemetry, st, led, rt, bus)
 
@@ -1095,6 +1103,9 @@ func (a *Application) Handler() http.Handler {
 			if baseRec != nil {
 				comparedParentHash = baseRec.Artifact.ContentHash
 				secManifestChanged = authz.HasSecurityManifestChange(baseRec.Artifact.SecurityManifest, art.SecurityManifest)
+			} else if len(art.SecurityManifest.FSAllowlist) > 0 && !strings.EqualFold(strings.TrimSpace(a.Config.Mode), "dev") {
+				comparedParentHash = "<none>"
+				secManifestChanged = true
 			}
 		}
 		// D5 时序护栏：仅在目标制品与工单均不存在、且 content_hash 校验一致时提前建单；失败仅回滚本次新建工单

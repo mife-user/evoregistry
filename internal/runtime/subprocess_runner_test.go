@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -505,7 +506,7 @@ func TestSubprocessSecurityHardening(t *testing.T) {
 	// 3. NO_PROXY=* 与逗号列表中的通配符禁止注入子进程
 	execNoProxy := NewSubprocessExecutor(SubprocessConfig{})
 	for _, raw := range []string{"*", "localhost,*", "*,api.example.com", "foo,*.local"} {
-		env := execNoProxy.buildSanitizedEnv(t.TempDir(), "", &EgressSession{ProxyURL: "http://evoreg:tok@127.0.0.1:8080", NoProxy: raw})
+		env := execNoProxy.buildSanitizedEnv(t.TempDir(), "", &EgressSession{ProxyURL: "http://evoreg:tok@127.0.0.1:8080", NoProxy: raw}, nil)
 		for _, kv := range env {
 			if strings.HasPrefix(strings.ToUpper(kv), "NO_PROXY=") {
 				t.Fatalf("expected wildcard NO_PROXY %q dropped, got %q", raw, kv)
@@ -609,4 +610,162 @@ type egressHookFunc func(v1.ToolArtifact, bool) (*EgressSession, error)
 
 func (f egressHookFunc) Prepare(art v1.ToolArtifact, replayVCR bool) (*EgressSession, error) {
 	return f(art, replayVCR)
+}
+
+func TestSubprocessFSAllowlistPythonAndNode(t *testing.T) {
+	allowedRoot := t.TempDir()
+	outsideDir := t.TempDir()
+	outsideFile := filepath.Join(outsideDir, "escape.txt")
+	rules := []v1.FSAllowRule{{Alias: "desk", Path: allowedRoot, Mode: "rw"}}
+
+	// Python 实跑：允许写白名单目录，拦截写白名单外目录，ReplayVCR 仅写影子目录
+	if _, err := FindPythonBinary(); err == nil {
+		pyExec := NewSubprocessExecutor(SubprocessConfig{AllowedFSRoots: []string{allowedRoot}})
+		pyArt := v1.ToolArtifact{
+			Name:               "tool:py_fs_ok",
+			RuntimeFingerprint: v1.RuntimeFingerprint{BaseImage: "python:3.11-slim", TimeoutMS: 5000},
+			SecurityManifest:   v1.SecurityManifest{FSAllowlist: rules},
+			Payload: v1.ToolPayload{
+				Entrypoint: "main:execute",
+				SourceCode: `import evoreg_fs
+def execute(p):
+    target = evoreg_fs.join("desk", "hello_py.txt")
+    with open(target, "w", encoding="utf-8") as f:
+        f.write("helloworld")
+    return {"path": target}
+`,
+			},
+		}
+		res := pyExec.Execute(context.Background(), pyArt, nil)
+		if !res.Success {
+			t.Fatalf("python allowed write failed: %+v", res)
+		}
+		got, err := os.ReadFile(filepath.Join(allowedRoot, "hello_py.txt"))
+		if err != nil || string(got) != "helloworld" {
+			t.Fatalf("expected helloworld written by python, got data=%q err=%v", string(got), err)
+		}
+
+		// 尝试写白名单外目录必须被 _guarded_open 拦截为 FSPolicyViolation
+		pyEscape := pyArt
+		pyEscape.Payload.SourceCode = `def execute(p):
+    with open(p["target"], "w", encoding="utf-8") as f:
+        f.write("bad")
+    return {"ok": True}
+`
+		escRes := pyExec.Execute(context.Background(), pyEscape, map[string]any{"target": outsideFile})
+		if escRes.Success || escRes.ErrorType != "FSPolicyViolation" {
+			t.Fatalf("expected python outside write FSPolicyViolation, got %+v", escRes)
+		}
+		if _, err := os.Stat(outsideFile); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("outside file should not exist after blocked write, err=%v", err)
+		}
+
+		// ro 规则尝试写必须被拦截
+		pyRO := pyArt
+		pyRO.SecurityManifest.FSAllowlist = []v1.FSAllowRule{{Alias: "desk", Path: allowedRoot, Mode: "ro"}}
+		pyRO.Payload.SourceCode = `import evoreg_fs
+def execute(p):
+    with open(evoreg_fs.join("desk", "ro_nope.txt"), "w", encoding="utf-8") as f:
+        f.write("nope")
+    return {"ok": True}
+`
+		roRes := pyExec.Execute(context.Background(), pyRO, nil)
+		if roRes.Success || roRes.ErrorType != "FSPolicyViolation" {
+			t.Fatalf("expected python ro write FSPolicyViolation, got %+v", roRes)
+		}
+
+		// ReplayVCR=true 只能写入临时影子目录，绝不污染宿主机真实目录
+		shadowRoot := t.TempDir()
+		shadowArt := pyArt
+		shadowArt.SecurityManifest.FSAllowlist = []v1.FSAllowRule{{Alias: "desk", Path: shadowRoot, Mode: "rw"}}
+		shadowExec := NewSubprocessExecutor(SubprocessConfig{AllowedFSRoots: []string{shadowRoot}}).WithReplayVCR(true)
+		shadowRes := shadowExec.Execute(context.Background(), shadowArt, nil)
+		if !shadowRes.Success {
+			t.Fatalf("python shadow replay failed: %+v", shadowRes)
+		}
+		if _, err := os.Stat(filepath.Join(shadowRoot, "hello_py.txt")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("ReplayVCR must not pollute real host directory, err=%v", err)
+		}
+	}
+
+	// Node.js 实跑：原生 --permission 允许写白名单目录，拦截写白名单外目录与 child_process
+	if _, err := FindNodeBinary(); err == nil {
+		nodeExec := NewSubprocessExecutor(SubprocessConfig{AllowedFSRoots: []string{allowedRoot}})
+		nodeArt := v1.ToolArtifact{
+			Name:               "tool:node_fs_ok",
+			RuntimeFingerprint: v1.RuntimeFingerprint{BaseImage: "node:20-alpine", TimeoutMS: 5000},
+			SecurityManifest:   v1.SecurityManifest{FSAllowlist: rules},
+			Payload: v1.ToolPayload{
+				Entrypoint: "main.mjs:execute",
+				SourceCode: `import fs from "node:fs";
+import path from "node:path";
+export function execute() {
+  const mounts = JSON.parse(process.env.EVOREG_FS_MOUNTS || "{}");
+  const filePath = path.join(mounts.desk, "hello_node.txt");
+  fs.writeFileSync(filePath, "helloworld", "utf8");
+  return { path: filePath };
+}
+`,
+			},
+		}
+		res := nodeExec.Execute(context.Background(), nodeArt, nil)
+		if !res.Success {
+			t.Fatalf("node allowed write failed: %+v", res)
+		}
+		got, err := os.ReadFile(filepath.Join(allowedRoot, "hello_node.txt"))
+		if err != nil || string(got) != "helloworld" {
+			t.Fatalf("expected helloworld written by node, got data=%q err=%v", string(got), err)
+		}
+
+		// Node 尝试写白名单外文件必须被 --permission 拦截
+		nodeEscape := nodeArt
+		nodeEscape.Payload.SourceCode = `import fs from "node:fs";
+export function execute(p) {
+  fs.writeFileSync(p.target, "bad", "utf8");
+  return { ok: true };
+}
+`
+		escRes := nodeExec.Execute(context.Background(), nodeEscape, map[string]any{"target": outsideFile})
+		if escRes.Success || escRes.ErrorType != "FSPolicyViolation" {
+			t.Fatalf("expected node outside write FSPolicyViolation, got %+v", escRes)
+		}
+
+		// Node 尝试调用 child_process 必须被 --permission 拦截
+		nodeProc := nodeArt
+		nodeProc.Payload.SourceCode = `import cp from "node:child_process";
+export function execute() {
+  cp.spawnSync("echo", ["hi"]);
+  return { ok: true };
+}
+`
+		procRes := nodeExec.Execute(context.Background(), nodeProc, nil)
+		if procRes.Success || procRes.ErrorType != "FSPolicyViolation" {
+			t.Fatalf("expected node child_process FSPolicyViolation, got %+v", procRes)
+		}
+
+		// ReplayVCR=true 不污染宿主机真实目录
+		shadowRoot := t.TempDir()
+		shadowArt := nodeArt
+		shadowArt.SecurityManifest.FSAllowlist = []v1.FSAllowRule{{Alias: "desk", Path: shadowRoot, Mode: "rw"}}
+		shadowExec := NewSubprocessExecutor(SubprocessConfig{AllowedFSRoots: []string{shadowRoot}}).WithReplayVCR(true)
+		shadowRes := shadowExec.Execute(context.Background(), shadowArt, nil)
+		if !shadowRes.Success {
+			t.Fatalf("node shadow replay failed: %+v", shadowRes)
+		}
+		if _, err := os.Stat(filepath.Join(shadowRoot, "hello_node.txt")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("ReplayVCR must not pollute real host directory for node, err=%v", err)
+		}
+	}
+
+	// 未配置 AllowedFSRoots 时 Fail-Closed
+	unconfiguredExec := NewSubprocessExecutor(SubprocessConfig{})
+	resFail := unconfiguredExec.Execute(context.Background(), v1.ToolArtifact{
+		Name:               "tool:fs_unconfigured",
+		RuntimeFingerprint: v1.RuntimeFingerprint{BaseImage: "node:20-alpine", TimeoutMS: 2000},
+		SecurityManifest:   v1.SecurityManifest{FSAllowlist: rules},
+		Payload:            v1.ToolPayload{Entrypoint: "main.mjs:execute", SourceCode: "export function execute(){return {};}"},
+	}, nil)
+	if resFail.Success || resFail.ErrorType != "FSPolicyViolation" {
+		t.Fatalf("expected FSPolicyViolation without AllowedFSRoots, got %+v", resFail)
+	}
 }

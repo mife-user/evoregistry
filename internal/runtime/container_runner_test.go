@@ -591,3 +591,65 @@ func TestContainerExecutorEdgeCasesFailClosedAndResultGuards(t *testing.T) {
 	}
 }
 
+func TestContainerExecutorFSAllowlistMountsAndShadowReplay(t *testing.T) {
+	hostDir := t.TempDir()
+	okRunner := &fakeContainerRunner{
+		onRun: func(_ context.Context, _ string, args []string, _ []byte, _, _ io.Writer) error {
+			outDir := findMountOutDir(args)
+			raw, _ := json.Marshal(harnessResult{Success: true, Output: map[string]any{"ok": true}})
+			return os.WriteFile(filepath.Join(outDir, resultFileName), raw, 0o600)
+		},
+	}
+
+	art := v1.ToolArtifact{
+		Name:               "tool:ctr_fs",
+		RuntimeFingerprint: v1.RuntimeFingerprint{BaseImage: "python:3.11-slim", TimeoutMS: 5000},
+		SecurityManifest: v1.SecurityManifest{
+			FSAllowlist: []v1.FSAllowRule{
+				{Alias: "desk", Path: hostDir, Mode: "rw"},
+				{Alias: "ref", Path: hostDir, Mode: "ro"},
+			},
+		},
+		Payload: v1.ToolPayload{Entrypoint: "main:execute", SourceCode: "def execute(p): return {'ok': True}"},
+	}
+
+	// 1. 生产模式挂载真实目录（rw 不带 readonly，ro 带 readonly），注入 EVOREG_FS_MOUNTS
+	execProd := NewContainerExecutor(ContainerConfig{
+		Engine:         "docker",
+		AllowedFSRoots: []string{hostDir},
+		Runner:         okRunner,
+	})
+	res := execProd.Execute(context.Background(), art, nil)
+	if !res.Success {
+		t.Fatalf("expected container fs_allowlist run to succeed, got %+v", res)
+	}
+	argsStr := strings.Join(okRunner.calls()[0].Args, " ")
+	if !strings.Contains(argsStr, "target=/workspace/mounts/desk") || !strings.Contains(argsStr, "target=/workspace/mounts/ref,readonly") {
+		t.Fatalf("expected fs bind mounts in args: %s", argsStr)
+	}
+	if !strings.Contains(argsStr, "EVOREG_FS_MOUNTS=") {
+		t.Fatalf("expected EVOREG_FS_MOUNTS env in args: %s", argsStr)
+	}
+
+	// 2. ReplayVCR=true 时挂载影子目录，绝不挂载真实宿主机目录
+	execShadow := execProd.WithReplayVCR(true)
+	resShadow := execShadow.Execute(context.Background(), art, nil)
+	if !resShadow.Success {
+		t.Fatalf("expected container shadow replay to succeed, got %+v", resShadow)
+	}
+	shadowArgs := strings.Join(okRunner.calls()[1].Args, " ")
+	if strings.Contains(shadowArgs, "source="+hostDir+",target=/workspace/mounts/") {
+		t.Fatalf("ReplayVCR must mount shadow dir instead of host dir: %s", shadowArgs)
+	}
+	if !strings.Contains(shadowArgs, "fs_shadow") {
+		t.Fatalf("expected fs_shadow path in ReplayVCR mount args: %s", shadowArgs)
+	}
+
+	// 3. 未配置 AllowedFSRoots 时 Fail-Closed
+	execDeny := NewContainerExecutor(ContainerConfig{Engine: "docker", Runner: okRunner})
+	resDeny := execDeny.Execute(context.Background(), art, nil)
+	if resDeny.Success || resDeny.ErrorType != "FSPolicyViolation" {
+		t.Fatalf("expected FSPolicyViolation without AllowedFSRoots, got %+v", resDeny)
+	}
+}
+

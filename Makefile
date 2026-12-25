@@ -11,7 +11,7 @@ CLEAN_CMD := rm -rf bin data
 endif
 
 BINARY := bin/evoregistry$(EXE)
-VERSION ?= 1.0.0
+VERSION ?= 1.0.1
 FUZZTIME ?= 10s
 LDFLAGS := -s -w -X github.com/evoregistry/evoregistry/internal/app.Version=$(VERSION)
 

@@ -1178,6 +1178,7 @@
           executor_mode: "工具执行驱动模式",
           llm_provider: "Darwin 代码修复模型提供方",
           darwin_lock_driver: "Darwin 分布式演化互斥锁",
+          allowed_fs_roots: "宿主机全局文件系统白名单根路径上限",
           darwin_budget: "有界自愈 Token 与运行配额",
           ledger_core: "不可变制品账本与签名 Attestation",
           alias_router: "无锁语义别名路由器",
@@ -1356,6 +1357,7 @@
           executor_mode: "Tool execution runtime mode",
           llm_provider: "Darwin code repair LLM provider",
           darwin_lock_driver: "Darwin distributed evolution lock driver",
+          allowed_fs_roots: "Host-level filesystem allowlist root ceiling",
           darwin_budget: "Bounded auto-heal token & run quota",
           ledger_core: "Immutable artifact ledger & attestations",
           alias_router: "Lock-free semantic alias router",
@@ -1478,7 +1480,7 @@
           egress_proxy: false, policy_live_delivery: false, demo_upstream_v2: false, demo_force_unsafe: false
         },
         capabilities: { egress_proxy_toggleable: false, demo_runner_available: true, demo_provider_available: true },
-        engine: { mode: "offline-demo", version: "1.0.0", storage_driver: "browser_memory", event_bus_driver: "none", executor_mode: "mock", llm_provider: "deterministic_local", darwin_lock_driver: "memory", egress_proxy_addr: "" },
+        engine: { mode: "offline-demo", version: "1.0.1", storage_driver: "browser_memory", event_bus_driver: "none", executor_mode: "mock", llm_provider: "deterministic_local", darwin_lock_driver: "memory", egress_proxy_addr: "", allowed_fs_roots: [] },
         budget: {},
         components: { ledger_core: "ready", outbox_relay: "ready", alias_router: "ready", mcp_gateway: "ready", egress_proxy: "disabled" }
       }
@@ -2651,7 +2653,8 @@
         ["event_bus_driver", eng.event_bus_driver || "—", "ready", tStatusNote("event_bus_driver")],
         ["executor_mode", eng.executor_mode || "—", "ready", tStatusNote("executor_mode")],
         ["llm_provider", eng.llm_provider || "—", "ready", tStatusNote("llm_provider")],
-        ["darwin_lock_driver", eng.darwin_lock_driver || "—", "ready", tStatusNote("darwin_lock_driver")]
+        ["darwin_lock_driver", eng.darwin_lock_driver || "—", "ready", tStatusNote("darwin_lock_driver")],
+        ["allowed_fs_roots", Array.isArray(eng.allowed_fs_roots) && eng.allowed_fs_roots.length ? eng.allowed_fs_roots.join(", ") : "[] (fail-closed)", "ready", tStatusNote("allowed_fs_roots")]
       ];
       Object.keys(comps).sort().forEach(k => {
         const val = comps[k];

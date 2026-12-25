@@ -77,6 +77,7 @@ type runtimeFlagSet struct {
 	wasmPythonModule    *string
 	wasmNodeModule      *string
 	egressAddr          *string
+	allowedFSRoots      *string
 	llmProvider        *string
 	llmModel           *string
 	llmBaseURL         *string
@@ -112,6 +113,7 @@ func registerRuntimeFlags(fs *flag.FlagSet) *runtimeFlagSet {
 		wasmPythonModule:    fs.String("wasm-python-module", "", "Wasmtime Python WASI 运行时 .wasm 模块路径"),
 		wasmNodeModule:      fs.String("wasm-node-module", "", "Wasmtime Node/JS WASI 运行时 .wasm 模块路径"),
 		egressAddr:          fs.String("egress-addr", "127.0.0.1:0", "透明出向代理监听地址（subprocess/container/microvm 模式自动启用）"),
+		allowedFSRoots:      fs.String("allowed-fs-roots", "", "可选宿主机全局文件系统白名单根路径（逗号分隔，支持末尾 :ro 或 :rw，如 C:\\Users\\demo\\Desktop:rw）"),
 		llmProvider:        fs.String("llm-provider", "deterministic_local", "Darwin 修复模型提供方：deterministic_local | openai | openai_compatible | anthropic"),
 		llmModel:           fs.String("llm-model", "", "Darwin 修复使用的模型名称（留空使用对应提供方默认模型）"),
 		llmBaseURL:         fs.String("llm-base-url", "", "Darwin OpenAI 兼容或 Anthropic 自定义 API BaseURL"),
@@ -220,6 +222,22 @@ func resolveConfigFromFlags(fs *flag.FlagSet, rf *runtimeFlagSet) (config.Config
 	}
 	if setFlags["egress-addr"] {
 		cfg.EgressProxyAddr = *rf.egressAddr
+	}
+	if setFlags["allowed-fs-roots"] {
+		cfg.AllowedFSRoots = nil
+		for _, part := range strings.Split(*rf.allowedFSRoots, ",") {
+			if p := strings.TrimSpace(part); p != "" {
+				cfg.AllowedFSRoots = append(cfg.AllowedFSRoots, p)
+			}
+		}
+	} else if len(cfg.AllowedFSRoots) == 0 {
+		if envRoots := strings.TrimSpace(os.Getenv("EVOREGISTRY_ALLOWED_FS_ROOTS")); envRoots != "" {
+			for _, part := range strings.Split(envRoots, ",") {
+				if p := strings.TrimSpace(part); p != "" {
+					cfg.AllowedFSRoots = append(cfg.AllowedFSRoots, p)
+				}
+			}
+		}
 	}
 	if setFlags["llm-provider"] {
 		cfg.LLMProvider = *rf.llmProvider
@@ -421,6 +439,7 @@ func runSplitComponent(component string, args []string) {
 		InternalToken:       trimmedInternalToken,
 		WebhookSecret:       cfg.EventBusWebhookSecret,
 		AllowInsecureNoAuth: *allowInsecure,
+		AllowedFSRoots:      cfg.AllowedFSRoots,
 		NodeID:              cfg.NodeID,
 		Bus:                 sharedBus,
 	}
@@ -462,6 +481,7 @@ func runSplitComponent(component string, args []string) {
 				WasmNodeModule:   cfg.WasmNodeModule,
 			},
 			EgressProxyAddr:     cfg.EgressProxyAddr,
+			AllowedFSRoots:      cfg.AllowedFSRoots,
 			InternalToken:       trimmedInternalToken,
 			AllowInsecureNoAuth: *allowInsecure,
 		})
@@ -476,6 +496,7 @@ func runSplitComponent(component string, args []string) {
 			ComponentServiceConfig: compCfg,
 			Mode:                   cfg.Mode,
 			EgressProxyAddr:        cfg.EgressProxyAddr,
+			AllowedFSRoots:         cfg.AllowedFSRoots,
 			DriverName:             drv,
 			Container: runtime.ContainerConfig{
 				Engine:                 cfg.ContainerEngine,

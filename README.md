@@ -21,6 +21,7 @@
   <img src="https://img.shields.io/badge/MCP-HTTP%20%7C%20SSE%20%7C%20Stdio-0284c7?style=flat-square" alt="MCP Native" />
   <img src="https://img.shields.io/badge/OpenTelemetry-Prometheus%20%7C%20OTLP-8b5cf6?style=flat-square" alt="OpenTelemetry Native" />
   <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue?style=flat-square" alt="MIT License" /></a>
+  <a href="https://m8ven.ai/mcp/mife-user-evoregistry-fd67zg?s=readme"><img src="https://m8ven.ai/badge/mcp/mife-user-evoregistry-fd67zg?v=4c1698590ad923e2a9ffcfdb9069fd1d" alt="M8ven Score" /></a>
 </p>
 
 <p>

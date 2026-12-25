@@ -19,6 +19,7 @@
   <img src="https://img.shields.io/badge/Go-1.24%20%7C%20外部依存%200-00ADD8?style=flat-square&logo=go&logoColor=white" alt="Go 1.24 Zero Dependencies" />
   <img src="https://img.shields.io/badge/coverage-80.1%25-10b981?style=flat-square" alt="Coverage 80.1%" />
   <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue?style=flat-square" alt="MIT License" /></a>
+  <a href="https://m8ven.ai/mcp/mife-user-evoregistry-fd67zg?s=readme"><img src="https://m8ven.ai/badge/mcp/mife-user-evoregistry-fd67zg?v=4c1698590ad923e2a9ffcfdb9069fd1d" alt="M8ven Score" /></a>
 </p>
 
 <p>
